@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
@@ -79,32 +80,25 @@ func ParsePlan(data []byte) (*Plan, error) {
 	return &plan, nil
 }
 
-// ToolVersions returns the versions of the tools that run in dir.
-func ToolVersions(ctx context.Context, dir string, log io.Writer) (Versions, error) {
-	var versions Versions
-	text, err := output(ctx, dir, log, "terragrunt", "--version")
-	if err != nil {
-		return versions, err
-	}
-	// For example "terragrunt version v1.2.0".
-	fields := strings.Fields(string(text))
-	if len(fields) != 3 {
-		return versions, errors.New("terragrunt --version: unrecognised output")
-	}
-	versions.Terragrunt = strings.TrimPrefix(fields[2], "v")
+var versionNumber = regexp.MustCompile(`\bv?(\d+\.\d+\.\d+\S*)`)
 
-	text, err = output(ctx, dir, log, "tofu", "version", "-json")
-	if err != nil {
-		return versions, err
+// ToolVersions returns the versions of the tools that run in dir, without a leading v. If it can't tell the version of
+// one, it leaves that empty, still looks for the other and returns an error.
+func ToolVersions(ctx context.Context, dir string, log io.Writer) (Versions, error) {
+	find := func(tool string) (string, error) {
+		text, err := output(ctx, dir, log, tool, "--version")
+		if err != nil {
+			return "", err
+		}
+		match := versionNumber.FindSubmatch(text)
+		if match == nil {
+			return "", fmt.Errorf("%s --version: unrecognised output", tool)
+		}
+		return string(match[1]), nil
 	}
-	var tofu struct {
-		Version string `json:"terraform_version"`
-	}
-	if err := json.Unmarshal(text, &tofu); err != nil {
-		return versions, fmt.Errorf("tofu version: %w", err)
-	}
-	versions.OpenTofu = tofu.Version
-	return versions, nil
+	terragrunt, terragruntErr := find("terragrunt")
+	tofu, tofuErr := find("tofu")
+	return Versions{Terragrunt: terragrunt, OpenTofu: tofu}, errors.Join(terragruntErr, tofuErr)
 }
 
 // PlanAll plans every unit under dir and returns them sorted by name. A unit that fails to plan is not an error.

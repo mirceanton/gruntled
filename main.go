@@ -28,15 +28,22 @@ func main() {
 		fmt.Fprintln(os.Stderr, "gruntled:", err)
 		os.Exit(1)
 	}
-	kind, full, err := parseArgs(os.Args[1:])
+	command, full, err := parseArgs(os.Args[1:])
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "gruntled:", err)
-		fmt.Fprintln(os.Stderr, "usage: gruntled plan|drift [--output full]")
+		fmt.Fprintln(os.Stderr, "usage: gruntled plan|drift [--output full] | gruntled version")
 		os.Exit(1)
+	}
+	if command == "version" {
+		if err := printVersions(os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, "gruntled:", err)
+			os.Exit(1)
+		}
+		return
 	}
 	// Never restore the default handling: a second signal must not stop the cleanup after the first.
 	ctx, _ := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
-	outcome, err := plan(ctx, os.Stdout, kind, full || printsFullByDefault(os.Stdout))
+	outcome, err := plan(ctx, os.Stdout, result.Kind(command), full || printsFullByDefault(os.Stdout))
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "gruntled:", err)
 		os.Exit(1)
@@ -56,24 +63,28 @@ func exitCode(outcome *run.Outcome) int {
 	}
 }
 
-// parseArgs returns the kind of run, and whether private output was requested.
-func parseArgs(args []string) (kind result.Kind, full bool, err error) {
-	if len(args) == 0 || args[0] != "plan" && args[0] != "drift" {
-		return "", false, errors.New("the command must be plan or drift")
+// parseArgs returns the command, and reports whether private output was requested.
+func parseArgs(args []string) (command string, full bool, err error) {
+	if len(args) == 0 || args[0] != "plan" && args[0] != "drift" && args[0] != "version" {
+		return "", false, errors.New("the command must be plan, drift or version")
 	}
-	flags := flag.NewFlagSet(args[0], flag.ContinueOnError)
+	command = args[0]
+	flags := flag.NewFlagSet(command, flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
-	output := flags.String("output", "", "")
+	var output string
+	if command != "version" {
+		flags.StringVar(&output, "output", "", "")
+	}
 	if err := flags.Parse(args[1:]); err != nil {
 		return "", false, err
 	}
 	if flags.NArg() > 0 {
 		return "", false, fmt.Errorf("unexpected argument %q", flags.Arg(0))
 	}
-	if *output != "" && *output != "full" {
-		return "", false, fmt.Errorf("--output must be full, not %q", *output)
+	if output != "" && output != "full" {
+		return "", false, fmt.Errorf("--output must be full, not %q", output)
 	}
-	return result.Kind(args[0]), *output == "full", nil
+	return command, output == "full", nil
 }
 
 // printsFullByDefault reports whether private output is safe to print without being requested: only on a terminal,
