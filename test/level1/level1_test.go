@@ -473,11 +473,13 @@ func runCommand(t *testing.T, command, project string, env ...string) (*planRun,
 	return run, exit
 }
 
-// planRun is one gruntled plan or drift check with its own results and scratch directories.
+// planRun is one gruntled plan, apply or drift check with its own results and scratch directories.
 type planRun struct {
 	cmd              *exec.Cmd
 	stdout, stderr   bytes.Buffer
 	results, scratch string
+	// oldDownloads holds what earlier applies left behind.
+	oldDownloads []string
 }
 
 func newPlan(t *testing.T, project string, args ...string) *planRun {
@@ -487,7 +489,7 @@ func newPlan(t *testing.T, project string, args ...string) *planRun {
 
 func newRun(t *testing.T, command, project string, args ...string) *planRun {
 	t.Helper()
-	run := &planRun{results: t.TempDir(), scratch: t.TempDir()}
+	run := &planRun{results: t.TempDir(), scratch: t.TempDir(), oldDownloads: listDownloads(t, project)}
 	run.cmd = exec.Command("gruntled", append([]string{command}, args...)...)
 	run.cmd.Dir = project
 	// CI is unset, because safe output must not depend on it.
@@ -517,7 +519,7 @@ func (r *planRun) checkScratch(t *testing.T) {
 	if left, err := os.ReadDir(r.scratch); err != nil || len(left) > 0 {
 		t.Errorf("plan files were not deleted: %v %v", left, err)
 	}
-	if left, _ := filepath.Glob(filepath.Join(r.cmd.Dir, "infrastructure/.terragrunt-cache/gruntled-*")); len(left) > 0 {
+	if left := r.downloads(t); len(left) > 0 {
 		t.Errorf("downloads were not deleted: %v", left)
 	}
 }

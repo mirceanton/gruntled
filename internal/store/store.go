@@ -43,6 +43,8 @@ type record struct {
 	Status    Status      `json:"status"`
 	StartedAt time.Time   `json:"started_at"`
 	EndedAt   *time.Time  `json:"ended_at,omitempty"`
+	// LockIdentity is the name in the locks that an apply takes. Other runs take none.
+	LockIdentity string `json:"lock_identity,omitempty"`
 }
 
 // Start creates a run's directory under root and records it as running. commit can be empty.
@@ -68,6 +70,9 @@ func Start(root string, kind result.Kind, commit string, now time.Time) (*Run, e
 		ID:     id,
 		Dir:    filepath.Join(runs, id),
 		record: record{RunID: id, Kind: kind, Commit: commit, Attempt: 1, Status: Running, StartedAt: now},
+	}
+	if kind == result.KindApply {
+		run.record.LockIdentity = terragrunt.LockIdentity()
 	}
 	return run, run.saveJSON("run.json", run.record)
 }

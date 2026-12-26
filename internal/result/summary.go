@@ -23,19 +23,21 @@ type PublicUnit struct {
 	Provisional bool   `json:"provisional"`
 	// Counts is nil if the unit wasn't planned, because zeros would look like a unit without changes.
 	Counts *Counts `json:"counts,omitempty"`
+	// PlannedCounts replaces Counts in an apply. It is what the plan before the apply found, not what was applied.
+	PlannedCounts *Counts `json:"planned_counts,omitempty"`
 }
 
 // Completion says whether a run covered every unit and, for a drift check that did, what it found.
 type Completion string
 
 const (
-	// Complete means that every unit was planned. A drift check says Clean or Drifted instead.
+	// Complete means that every unit was planned, or applied by an apply. A drift check says Clean or Drifted instead.
 	Complete Completion = "complete"
 	// Clean means that no unit has changes.
 	Clean Completion = "clean"
 	// Drifted means that at least one unit has changes.
 	Drifted Completion = "drifted"
-	// Incomplete means that at least one unit wasn't planned, whatever the others show.
+	// Incomplete means that at least one unit wasn't planned or applied, whatever the others show.
 	Incomplete Completion = "incomplete"
 )
 
@@ -46,7 +48,7 @@ func completion(kind Kind, units []Unit) Completion {
 	}
 	changed := false
 	for _, unit := range units {
-		if !unit.Status.Planned() {
+		if kind == KindApply && unit.Status != Applied || kind != KindApply && !unit.Status.Planned() {
 			return Incomplete
 		}
 		changed = changed || unit.Status == Changes
@@ -66,7 +68,11 @@ func Summarise(runID string, kind Kind, commit string, tools terragrunt.Versions
 	summary := PublicSummary{Schema: 1, RunID: runID, Kind: kind, Commit: commit, Result: completion(kind, units), Risk: RunRisk(units), Tools: tools}
 	for _, unit := range units {
 		public := PublicUnit{Name: unit.Name, Status: unit.Status, Provisional: unit.Provisional}
-		if unit.Status.Planned() {
+		switch {
+		case !unit.planned():
+		case kind == KindApply:
+			public.PlannedCounts = &unit.Counts
+		default:
 			public.Counts = &unit.Counts
 		}
 		summary.Units = append(summary.Units, public)

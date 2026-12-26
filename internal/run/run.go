@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/mirceanton/gruntled/internal/git"
@@ -45,9 +46,16 @@ func (o *Outcome) Unexplained() bool {
 	return false
 }
 
-// Execute plans every unit and saves the run. A unit that isn't planned makes the run's status failed, but isn't an
-// error, and neither is drift. If ctx is cancelled, Execute stops Terragrunt, deletes the scratch files and records the
-// run as interrupted.
+// Locked reports whether a unit wasn't applied because someone else holds the lock of its state. Its ErrorText says who.
+func (o *Outcome) Locked() bool {
+	return slices.ContainsFunc(o.Units, terragrunt.Unit.Locked)
+}
+
+// Execute plans every unit, applies them all if kind is an apply, and saves the run. A unit that isn't planned or applied
+// makes the run's status failed, but isn't an error, and neither is drift. If ctx is cancelled, Execute stops Terragrunt,
+// deletes the scratch files and records the run as interrupted.
+//
+// Once an apply has started, Execute always returns what is known about the units, even along with an error.
 func Execute(ctx context.Context, config Config, kind result.Kind) (*Outcome, error) {
 	// Terragrunt creates files in the repo, so this must come first.
 	commit := git.Commit(ctx, config.Repo)
@@ -56,15 +64,32 @@ func Execute(ctx context.Context, config Config, kind result.Kind) (*Outcome, er
 		return nil, err
 	}
 
-	units, tools, err := planAll(ctx, config, saved)
+	units, tools, err := runUnits(ctx, config, kind, saved)
+	classify := result.Classify
+	if kind == result.KindApply {
+		classify = result.ClassifyApply
+	}
 	outcome := &Outcome{
 		Status:  store.Failed,
-		Summary: result.Summarise(saved.ID, kind, commit, tools, result.Classify(units)),
+		Summary: result.Summarise(saved.ID, kind, commit, tools, classify(units)),
 		Units:   units,
 		Dir:     saved.Dir,
 		LogFile: saved.LogFile(),
 	}
+	applied := kind == result.KindApply && len(units) > 0
 	switch {
+	case applied:
+		// Something may have changed, so what is known must be saved whatever else happened.
+		if err != nil {
+			outcome.Summary.Result = result.Incomplete
+		}
+		if errors.Is(err, context.Canceled) {
+			outcome.Status, err = store.Interrupted, errors.New("interrupted")
+		}
+		err = errors.Join(err, saved.SaveResults(units, outcome.Summary))
+		if err == nil && outcome.Summary.Result == result.Complete {
+			outcome.Status = store.Succeeded
+		}
 	case ctx.Err() != nil:
 		outcome.Status, err = store.Interrupted, errors.New("interrupted")
 	case err == nil:
@@ -74,13 +99,17 @@ func Execute(ctx context.Context, config Config, kind result.Kind) (*Outcome, er
 		}
 	}
 	if err := errors.Join(err, saved.Finish(outcome.Status, time.Now())); err != nil {
+		if applied {
+			return outcome, err
+		}
 		return nil, err
 	}
 	return outcome, nil
 }
 
-// planAll plans every unit and saves the log. It deletes everything else Terragrunt wrote for the run.
-func planAll(ctx context.Context, config Config, saved *store.Run) (units []terragrunt.Unit, tools terragrunt.Versions, err error) {
+// runUnits plans every unit, applies them all if kind is an apply, and saves the log. It deletes everything else Terragrunt
+// wrote for the run, except the downloads of an apply that didn't fully succeed.
+func runUnits(ctx context.Context, config Config, kind result.Kind, saved *store.Run) (units []terragrunt.Unit, tools terragrunt.Versions, err error) {
 	if err := os.MkdirAll(config.Scratch, 0o700); err != nil {
 		return nil, tools, err
 	}
@@ -117,5 +146,12 @@ func planAll(ctx context.Context, config Config, saved *store.Run) (units []terr
 		return nil, tools, err
 	}
 	units, err = terragrunt.PlanAll(ctx, dir, scratch, missing, log)
+	if kind != result.KindApply {
+		return units, tools, err
+	}
+	if err != nil {
+		return nil, tools, err
+	}
+	units, err = terragrunt.ApplyAll(ctx, dir, scratch, missing, units, log)
 	return units, tools, err
 }

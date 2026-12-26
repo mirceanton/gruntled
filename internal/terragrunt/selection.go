@@ -25,9 +25,12 @@ var coverageSettings = []string{
 	"QUEUE_INCLUDE_DIR", "QUEUE_INCLUDE_EXTERNAL", "QUEUE_INCLUDE_UNITS_READING", "QUEUE_STRICT_INCLUDE", "UNITS_THAT_INCLUDE",
 	"WORKING_DIR",
 	"SOURCE", "SOURCE_MAP", "CAS_OFFLINE", "CAS_PROBE_TTL",
+	// These matter for an apply. They use saved plans or mock values, ignore failed dependencies or the order, or delete state
+	// that couldn't be saved.
+	"OUT_DIR", "JSON_OUT_DIR", "NO_DEPENDENCY_OUTPUTS", "QUEUE_IGNORE_ERRORS", "QUEUE_IGNORE_DAG_ORDER", "SOURCE_UPDATE",
 	// These exist only with the TERRAGRUNT_ prefix.
 	"EXCLUDES_FILE", "EXCLUDE_DIR", "IGNORE_EXTERNAL_DEPENDENCIES", "INCLUDE_DIR", "INCLUDE_EXTERNAL_DEPENDENCIES",
-	"MODULES_THAT_INCLUDE", "STRICT_INCLUDE",
+	"MODULES_THAT_INCLUDE", "STRICT_INCLUDE", "IGNORE_DEPENDENCY_ERRORS", "IGNORE_DEPENDENCY_ORDER",
 }
 
 // withoutCoverageSettings returns an environment without those variables, and without TF_DATA_DIR, which can make OpenTofu

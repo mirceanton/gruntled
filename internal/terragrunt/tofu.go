@@ -24,9 +24,10 @@ import (
 const StandInName = "tofu"
 
 const (
-	standInDir = "bin"
-	plansDir   = "plans"
-	planFile   = "tfplan.tfplan"
+	standInDir   = "bin"
+	plansDir     = "plans"
+	jsonPlansDir = "json"
+	planFile     = "tfplan.tfplan"
 	// checkSuffix makes the name of the file that says whether a plan is full. It is empty if so, and otherwise says why not.
 	checkSuffix = ".check"
 )
@@ -44,8 +45,8 @@ func createStandIn(scratch string) (string, error) {
 	return path, os.Symlink(self, path)
 }
 
-// StandIn becomes the real OpenTofu, after recording whether a plan is full. It takes the whole command line, and
-// returns only if that fails.
+// StandIn becomes the real OpenTofu, after recording whether a plan is full. An apply is different, see runApply. It takes
+// the whole command line, and returns only if that fails.
 func StandIn(args []string) error {
 	if len(args) > 1 && args[1] == "plan" {
 		plans := filepath.Join(filepath.Dir(filepath.Dir(args[0])), plansDir)
@@ -61,11 +62,18 @@ func StandIn(args []string) error {
 	if os.Getenv(standInMarker) != "" {
 		return errStandInLoop
 	}
-	return syscall.Exec(tofu, append([]string{tofu}, args[1:]...), append(os.Environ(), standInMarker+"=1"))
+	if len(args) > 1 && args[1] == "apply" {
+		return runApply(filepath.Dir(filepath.Dir(args[0])), tofu, args[2:])
+	}
+	return syscall.Exec(tofu, append([]string{tofu}, args[1:]...), standInEnvironment())
 }
 
 // standInMarker is a variable that is set for whatever the stand-in runs.
 const standInMarker = "GRUNTLED_STAND_IN"
+
+func standInEnvironment() []string {
+	return append(os.Environ(), standInMarker+"=1")
+}
 
 var errStandInLoop = errors.New("the tofu on the PATH is gruntled: put the real OpenTofu there")
 
@@ -125,63 +133,14 @@ func planCheck(file string) error {
 }
 
 // checkPlanArguments returns the file that a tofu plan command saves its plan to, and an error if the plan isn't full.
-// It includes the arguments in TF_CLI_ARGS and TF_CLI_ARGS_plan, like OpenTofu does.
 //
 // An argument that narrows the plan counts even if a later one undoes it. One that isn't recognised counts too.
 func checkPlanArguments(args []string) (file string, err error) {
-	var added []string
-	for _, name := range []string{"TF_CLI_ARGS_plan", "TF_CLI_ARGS"} {
-		words, parseErr := shellwords.Parse(os.Getenv(name))
-		if parseErr != nil {
-			err = errors.Join(err, fmt.Errorf("the plan may not cover the whole unit: %s can't be read: %w", name, parseErr))
-		}
-		added = append(added, words...)
+	flags, err := checkArguments("plan", args)
+	if out := flags.Lookup("out"); out != nil {
+		file = out.Value.String()
 	}
-
-	flags := flag.NewFlagSet("plan", flag.ContinueOnError)
-	flags.SetOutput(io.Discard)
-	narrowed := func(argument string) {
-		err = errors.Join(err, fmt.Errorf("the plan doesn't cover the whole unit, because of the argument %s", argument))
-	}
-	for _, name := range []string{"target", "target-file", "exclude", "exclude-file", "state"} {
-		flags.Func(name, "", func(string) error {
-			narrowed("-" + name)
-			return nil
-		})
-	}
-	for _, setting := range []struct {
-		name    string
-		narrows bool
-	}{{"refresh", false}, {"refresh-only", true}, {"destroy", true}} {
-		flags.BoolFunc(setting.name, "", func(text string) error {
-			value, err := strconv.ParseBool(text)
-			if err == nil && value == setting.narrows {
-				narrowed(fmt.Sprintf("-%s=%t", setting.name, value))
-			}
-			return err
-		})
-	}
-	// The rest can't hide a change.
-	for _, name := range []string{
-		"compact-warnings", "concise", "consolidate-errors", "consolidate-warnings", "detailed-exitcode", "input", "json",
-		"lock", "no-color", "show-sensitive",
-	} {
-		flags.Bool(name, false, "")
-	}
-	for _, name := range []string{
-		"backup", "deprecation", "generate-config-out", "json-into", "lint", "lock-timeout", "parallelism", "replace",
-		"state-out", "var", "var-file",
-	} {
-		flags.String(name, "", "")
-	}
-	flags.StringVar(&file, "out", "", "")
-
-	parseErr := flags.Parse(append(added, args...))
-	if parseErr == nil && flags.NArg() > 0 {
-		parseErr = fmt.Errorf("unexpected argument %q", flags.Arg(0))
-	}
-	if parseErr != nil {
-		err = errors.Join(err, fmt.Errorf("the plan may not cover the whole unit: %w", parseErr))
+	if err != nil {
 		// Parsing may have stopped before -out, which Terragrunt writes like this.
 		for _, arg := range args {
 			if path, found := strings.CutPrefix(arg, "-out="); found {
@@ -190,4 +149,77 @@ func checkPlanArguments(args []string) (file string, err error) {
 		}
 	}
 	return file, err
+}
+
+// checkArguments parses the arguments of a tofu plan or apply command, and returns an error unless it is known to cover
+// the whole unit. It includes the arguments in TF_CLI_ARGS and the command's own variable, like OpenTofu does.
+func checkArguments(command string, args []string) (flags *flag.FlagSet, err error) {
+	var added []string
+	for _, name := range []string{"TF_CLI_ARGS_" + command, "TF_CLI_ARGS"} {
+		words, parseErr := shellwords.Parse(os.Getenv(name))
+		if parseErr != nil {
+			err = errors.Join(err, fmt.Errorf("the %s may not cover the whole unit: %s can't be read: %w", command, name, parseErr))
+		}
+		added = append(added, words...)
+	}
+
+	flags = flag.NewFlagSet(command, flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	narrowed := func(argument string) {
+		err = errors.Join(err, fmt.Errorf("the %s doesn't cover the whole unit, because of the argument %s", command, argument))
+	}
+	narrowing := []string{"target", "target-file", "exclude", "exclude-file", "state"}
+	settings := []struct {
+		name    string
+		narrows bool
+	}{{"refresh", false}, {"refresh-only", true}, {"destroy", true}}
+	// The rest can't hide a change.
+	harmless := []string{
+		"compact-warnings", "concise", "consolidate-errors", "consolidate-warnings", "input", "json", "no-color", "show-sensitive",
+	}
+	harmlessValues := []string{
+		"backup", "deprecation", "json-into", "lint", "lock-timeout", "parallelism", "replace", "var", "var-file",
+	}
+	if command == "apply" {
+		// These don't narrow an apply, but it must be locked and its state must be where the next one looks.
+		narrowing = append(narrowing, "state-out")
+		settings = append(settings, struct {
+			name    string
+			narrows bool
+		}{"lock", false})
+		harmless = append(harmless, "auto-approve", "suppress-forget-errors")
+	} else {
+		harmless = append(harmless, "detailed-exitcode", "lock")
+		harmlessValues = append(harmlessValues, "generate-config-out", "out", "state-out")
+	}
+	for _, name := range narrowing {
+		flags.Func(name, "", func(string) error {
+			narrowed("-" + name)
+			return nil
+		})
+	}
+	for _, setting := range settings {
+		flags.BoolFunc(setting.name, "", func(text string) error {
+			value, err := strconv.ParseBool(text)
+			if err == nil && value == setting.narrows {
+				narrowed(fmt.Sprintf("-%s=%t", setting.name, value))
+			}
+			return err
+		})
+	}
+	for _, name := range harmless {
+		flags.Bool(name, false, "")
+	}
+	for _, name := range harmlessValues {
+		flags.String(name, "", "")
+	}
+
+	parseErr := flags.Parse(append(added, args...))
+	if parseErr == nil && flags.NArg() > 0 {
+		parseErr = fmt.Errorf("unexpected argument %q", flags.Arg(0))
+	}
+	if parseErr != nil {
+		err = errors.Join(err, fmt.Errorf("the %s may not cover the whole unit: %w", command, parseErr))
+	}
+	return flags, err
 }

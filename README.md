@@ -2,7 +2,7 @@
 
 A private GitOps runner for [Terragrunt](https://terragrunt.gruntwork.io) and [OpenTofu](https://opentofu.org).
 
-> **Status:** early development. Only first versions of `gruntled plan` and `gruntled drift` exist.
+> **Status:** early development. Only first versions of `gruntled plan`, `gruntled apply` and `gruntled drift` exist.
 
 Running Terragrunt from a public repo's CI tends to put full plans in public logs. `gruntled` runs it on your own
 hardware instead. GitHub gets unit names, change counts, a risk level and a link. Full plans and errors stay in a
@@ -103,6 +103,35 @@ count as drift too. It plans every unit and prints the same output, plus a resul
 | `clean` | Every unit was planned, and none has changes | 0 |
 | `drifted` | Every unit was planned, and at least one has changes | 2 |
 | `incomplete` | A unit failed, was blocked or is unknown, even if others have changes | 1 |
+
+### Applying
+
+`gruntled apply` plans every unit for the record, and then applies them all in the order of their dependencies. **It doesn't ask
+for confirmation.** The apply never uses the plans, because those can contain mock values.
+
+```sh
+docker run --rm -it --stop-timeout 900 --tmpfs /scratch --volume "$PWD:/repo" --volume gruntled-cache:/root/.cache \
+  --volume "$HOME/.local/state/gruntled:/data/results" ghcr.io/mirceanton/gruntled:<version> apply
+```
+
+| Status | Meaning |
+|---|---|
+| `applied` | The whole unit was applied |
+| `failed` | The apply failed, was interrupted or was refused. Part of the unit may have been applied |
+| `blocked` | Not applied, because a unit it depends on failed |
+| `unknown` | Nobody knows. For example, Terragrunt didn't report it, or its configuration ignored an error |
+
+It exits 0 only if every unit was applied. Otherwise fix the cause and run it again, which applies the rest. The counts are
+labelled "planned", because they come from the plan before the apply.
+
+- **Interrupting it:** press Ctrl-C once and wait. OpenTofu gets all the time it needs to save its state, and more signals don't
+  speed it up. Don't kill `gruntled`. Docker does that 10 seconds after `docker stop`, unless you set `--stop-timeout`.
+- **Locks:** an apply waits up to 5 minutes for a state that someone else has locked, and then fails. The private error text of
+  the unit says who holds the lock.
+- **Unsaved state:** unless every unit was applied, the downloads stay in `infrastructure/.terragrunt-cache/gruntled-apply-*`.
+  If OpenTofu couldn't save a state, it is in a file called `errored.tfstate` in there. Look for one before you delete them.
+- **Refused units:** each unit needs a backend that keeps its state outside Terragrunt's cache, and can't be applied with
+  arguments such as `-target`, `-destroy` or `-lock=false`.
 
 ## Development
 

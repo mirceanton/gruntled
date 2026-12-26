@@ -69,6 +69,9 @@ func TestWithoutCoverageSettings(t *testing.T) {
 		"TERRAGRUNT_WORKING_DIR=network", "TERRAGRUNT_CONFIG=other.hcl",
 		"TG_SOURCE=/old", "TG_SOURCE_MAP=git::x=/old", "TERRAGRUNT_SOURCE=/old", "TERRAGRUNT_SOURCE_MAP=git::x=/old",
 		"TG_CAS_OFFLINE=true", "TG_CAS_PROBE_TTL=24h", "TF_DATA_DIR=/old",
+		"TG_OUT_DIR=/plans", "TERRAGRUNT_OUT_DIR=/plans", "TG_JSON_OUT_DIR=/plans", "TG_NO_DEPENDENCY_OUTPUTS=true",
+		"TG_QUEUE_IGNORE_ERRORS=true", "TERRAGRUNT_IGNORE_DEPENDENCY_ERRORS=true", "TG_QUEUE_IGNORE_DAG_ORDER=true",
+		"TERRAGRUNT_IGNORE_DEPENDENCY_ORDER=true", "TG_SOURCE_UPDATE=true", "TERRAGRUNT_SOURCE_UPDATE=true",
 	}
 	if got := withoutCoverageSettings(append(slices.Clone(dropped), kept...)); !slices.Equal(got, kept) {
 		t.Errorf("got %q, want %q", got, kept)

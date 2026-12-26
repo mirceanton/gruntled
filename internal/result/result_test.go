@@ -119,3 +119,45 @@ func TestProvisional(t *testing.T) {
 		})
 	}
 }
+
+// The plan must never make an apply look better than it was.
+func TestClassifyApply(t *testing.T) {
+	plan, err := terragrunt.ParsePlan([]byte(resources(`["update"]`)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		name    string
+		planned bool
+		applied terragrunt.Result
+		want    Status
+		risk    Risk
+	}{
+		{"applied", true, terragrunt.Succeeded, Applied, Medium},
+		{"applied without a plan", false, terragrunt.Succeeded, Applied, High},
+		{"failed", true, terragrunt.Failed, Failed, High},
+		{"blocked", true, terragrunt.EarlyExit, Blocked, High},
+		{"nothing known about the apply", true, "", Unknown, High},
+		{"unrecognised result", true, "excluded", Unknown, High},
+		{"nothing known at all", false, "", Unknown, High},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			unit := terragrunt.Unit{Name: "unit", Result: terragrunt.Failed, Applied: test.applied}
+			if test.planned {
+				unit.Result, unit.Plan = terragrunt.Succeeded, plan
+			}
+			units := ClassifyApply([]terragrunt.Unit{unit})
+			if units[0].Status != test.want || RunRisk(units) != test.risk {
+				t.Errorf("got %s with %s risk, want %s with %s", units[0].Status, RunRisk(units), test.want, test.risk)
+			}
+			summary := Summarise("", KindApply, "", terragrunt.Versions{}, units)
+			if complete := summary.Result == Complete; complete != (test.want == Applied) {
+				t.Errorf("got result %s", summary.Result)
+			}
+			public := summary.Units[0]
+			if public.Counts != nil || (public.PlannedCounts != nil) != test.planned || test.planned && public.PlannedCounts.Update != 1 {
+				t.Errorf("got counts %v and planned counts %v", public.Counts, public.PlannedCounts)
+			}
+		})
+	}
+}
