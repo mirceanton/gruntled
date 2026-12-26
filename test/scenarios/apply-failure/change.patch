@@ -1,0 +1,18 @@
+diff --git a/infrastructure/database/main.tf b/infrastructure/database/main.tf
+index 03fd757..3dffa1d 100644
+--- a/infrastructure/database/main.tf
++++ b/infrastructure/database/main.tf
+@@ -41,3 +41,13 @@ resource "terraform_data" "database" {
+ output "host" {
+   value = "database-${random_id.suffix.hex}.example.invalid"
+ }
++
++resource "terraform_data" "before_failure" {}
++
++resource "terraform_data" "fails" {
++  depends_on = [terraform_data.before_failure]
++
++  provisioner "local-exec" {
++    command = "echo 'This resource fails to apply on purpose.' && exit 1"
++  }
++}

@@ -1,0 +1,10 @@
+diff --git a/infrastructure/globals.hcl b/infrastructure/globals.hcl
+index 16a64fd..d208d5e 100644
+--- a/infrastructure/globals.hcl
++++ b/infrastructure/globals.hcl
+@@ -1,4 +1,4 @@
+ # Values shared by every unit. Units declare a variable for the ones they use.
+ locals {
+-  environment = "test"
++  environment = "staging"
+ }

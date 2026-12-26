@@ -1,0 +1,39 @@
+diff --git a/infrastructure/dns/main.tf b/infrastructure/dns/main.tf
+deleted file mode 100644
+index c62564a..0000000
+--- a/infrastructure/dns/main.tf
++++ /dev/null
+@@ -1,15 +0,0 @@
+-variable "environment" {
+-  type = string
+-}
+-
+-variable "target" {
+-  type = string
+-}
+-
+-resource "terraform_data" "apex" {
+-  input = "${var.environment}.example.invalid -> ${var.target}"
+-}
+-
+-resource "terraform_data" "www" {
+-  input = "www.${var.environment}.example.invalid -> ${var.target}"
+-}
+diff --git a/infrastructure/dns/terragrunt.hcl b/infrastructure/dns/terragrunt.hcl
+deleted file mode 100644
+index f5dc6e7..0000000
+--- a/infrastructure/dns/terragrunt.hcl
++++ /dev/null
+@@ -1,12 +0,0 @@
+-include "root" {
+-  path = find_in_parent_folders("root.hcl")
+-}
+-
+-# No mock outputs on purpose: this unit can't be planned until app/web has been applied.
+-dependency "web" {
+-  config_path = "../app/web"
+-}
+-
+-inputs = {
+-  target = dependency.web.outputs.hostname
+-}

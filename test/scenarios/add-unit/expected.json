@@ -1,0 +1,14 @@
+{
+  "run": "plan",
+  "exit_code": 0,
+  "units": {
+    "app/api": { "status": "no_changes" },
+    "app/web": { "status": "no_changes" },
+    "app/worker": { "status": "changes", "create": 1, "output": 1 },
+    "database": { "status": "no_changes" },
+    "dns": { "status": "no_changes" },
+    "network": { "status": "no_changes" },
+    "secrets": { "status": "no_changes" },
+    "standalone": { "status": "no_changes" }
+  }
+}

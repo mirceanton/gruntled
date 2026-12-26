@@ -1,0 +1,13 @@
+{
+  "run": "plan",
+  "exit_code": 1,
+  "units": {
+    "app/api": { "status": "blocked" },
+    "app/web": { "status": "blocked" },
+    "database": { "status": "failed" },
+    "dns": { "status": "blocked" },
+    "network": { "status": "no_changes" },
+    "secrets": { "status": "no_changes" },
+    "standalone": { "status": "no_changes" }
+  }
+}

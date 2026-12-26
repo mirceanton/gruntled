@@ -1,0 +1,5 @@
+.state/
+.terraform/
+.terragrunt-cache/
+backend.tf
+slow-started

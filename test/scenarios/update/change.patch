@@ -1,0 +1,13 @@
+diff --git a/infrastructure/database/main.tf b/infrastructure/database/main.tf
+index 03fd757..e306502 100644
+--- a/infrastructure/database/main.tf
++++ b/infrastructure/database/main.tf
+@@ -34,7 +34,7 @@ resource "terraform_data" "database" {
+     network_name = var.network_name
+     network_cidr = var.network_cidr
+     password     = var.password
+-    size         = "small"
++    size         = "large"
+   }
+ }
+ 
