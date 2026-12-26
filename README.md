@@ -69,6 +69,7 @@ can change its own plan.
 ```sh
 go test ./...    # unit tests
 test/level1.sh   # builds the image and tests it against test/project, needs only Docker
+test/level2.sh   # the same tests and a few more, with encrypted state in an S3 container
 test/check.sh    # checks test/project itself, without gruntled
 ```
 

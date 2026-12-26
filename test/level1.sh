@@ -7,18 +7,9 @@
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
-prefix=${GRUNTLED_TEST_PREFIX:-gruntled-test-$$-}
-if [[ $prefix != gruntled-test-* ]]; then
-  echo "GRUNTLED_TEST_PREFIX must start with gruntled-test-, got: $prefix" >&2
-  exit 2
-fi
-
-cleanup() {
-  docker rm --force --volumes "${prefix}image" "${prefix}level1" >/dev/null 2>&1 || true
-  docker image rm "${prefix}image" "${prefix}level1" >/dev/null 2>&1 || true
-}
-trap cleanup EXIT
-trap 'exit 130' INT TERM
+# shellcheck source=test/common.sh
+source "$root/test/common.sh"
+remove_on_exit image level1
 
 if [[ -n ${GRUNTLED_TEST_IMAGE:-} ]]; then
   docker tag "$GRUNTLED_TEST_IMAGE" "${prefix}image"
