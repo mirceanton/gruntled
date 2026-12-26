@@ -34,7 +34,8 @@ jobs:
       - run: test/level1.sh
         env:
           GRUNTLED_TEST_IMAGE: gruntled
-      # Later jobs use this archive, so what they publish is what was tested.
+      # Later jobs use this archive, so what they publish is what was tested. It is kept for a week, so that a release
+      # that failed can be continued with "Re-run failed jobs".
       - run: docker save --output "image-$ARCH.tar" gruntled
         env:
           ARCH: ${{ matrix.arch }}
@@ -43,7 +44,7 @@ jobs:
           name: image-${{ matrix.arch }}
           path: image-${{ matrix.arch }}.tar
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 7
 
   binary:
     name: Binary (${{ matrix.os }}, ${{ matrix.arch }})
@@ -80,7 +81,7 @@ jobs:
           name: ${{ env.BINARY }}
           path: ${{ env.BINARY }}
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 7
 
   rehearsal:
     name: Publish to a local registry
@@ -108,6 +109,22 @@ jobs:
           echo "$platforms"
           [[ $platforms == "linux/amd64 linux/arm64" ]]
       - run: docker run --rm "$IMAGE" version
+      - name: Check that a published tag is never replaced
+        run: |
+          # refuse <image> <reason>: publishing to the image must fail for that reason, before it pushes anything.
+          refuse() {
+            if output=$(.github/publish-image.sh "$1" image-amd64.tar 2>&1); then
+              echo "publishing $1 should have failed: $output"
+              exit 1
+            fi
+            echo "$output"
+            [[ $output == *"$2"* && $output != *Copying* ]]
+          }
+          before=$(docker buildx imagetools inspect --raw "$IMAGE")
+          refuse "$IMAGE" "already exists"
+          [[ $(docker buildx imagetools inspect --raw "$IMAGE") == "$before" ]]
+          # Nothing listens on this port.
+          refuse localhost:5001/gruntled:new "can't tell whether"
 
   publish-image:
     name: Publish the image

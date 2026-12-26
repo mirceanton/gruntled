@@ -126,6 +126,18 @@ func TestVersion(t *testing.T) {
 	}
 }
 
+func TestPlanNeedsToolVersions(t *testing.T) {
+	t.Parallel()
+	run := newPlan(t, newProject(t))
+	run.cmd.Env = append(run.cmd.Env, replaceCommand(t, "tofu", `[ "$1" = --version ]`, "echo latest; exit 0"))
+	if exit := run.run(t); exit != 1 || !strings.Contains(run.stderr.String(), "gruntled: tofu --version: ") {
+		t.Errorf("exit code %d and %q, want 1 and an error about tofu", exit, &run.stderr)
+	}
+	if status := run.status(t); status != "failed" {
+		t.Errorf("status %q, want failed", status)
+	}
+}
+
 // Before the first apply, units with mock outputs can be planned. dns has none, so it fails.
 func TestFirstPlan(t *testing.T) {
 	t.Parallel()

@@ -38,6 +38,7 @@ the versions that the image has:
 ```sh
 curl -fLo gruntled https://github.com/mirceanton/gruntled/releases/download/<version>/gruntled_darwin_arm64
 chmod +x gruntled
+sudo mkdir -p /usr/local/bin
 sudo mv gruntled /usr/local/bin/
 ```
 
