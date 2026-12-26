@@ -5,6 +5,7 @@ package level1
 import (
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -133,6 +134,33 @@ func TestServe(t *testing.T) {
 		t.Errorf("the first commit has %d checks, want 1", len(hub.Checks(first)))
 	}
 
+	t.Log("a new commit while the last one is planned, and a pull request that is closed")
+	hub.Checkout(t, "outdated")
+	hang(t, hub.Work)
+	outdated := push(5)
+	hanging := func() bool {
+		found, err := filepath.Glob("/data/work/plan/infrastructure/standalone/hanging")
+		return err == nil && len(found) == 1
+	}
+	waitFor(t, "the plan to hang", hanging)
+	hub.Checkout(t, "outdated-again")
+	hang(t, hub.Work)
+	closed := push(5)
+	waitFor(t, "the next plan to hang", func() bool { return len(runs(t, "pr5")) == 2 && hanging() })
+	hub.ClosePullRequest(5)
+	hub.Checkout(t, "after")
+	expect(push(6), "success")
+	for _, commit := range []string{outdated, closed} {
+		if checks := hub.Checks(commit); len(checks) > 0 {
+			t.Errorf("a cancelled plan was posted: %+v", checks)
+		}
+	}
+	for _, dir := range runs(t, "pr5") {
+		if data, err := os.ReadFile(filepath.Join(dir, "run.json")); err != nil || !strings.Contains(string(data), `"interrupted"`) {
+			t.Errorf("a cancelled plan is recorded as %s %v", data, err)
+		}
+	}
+
 	received := hub.Received()
 	for _, private := range []string{
 		marker, "fails to plan on purpose", "terraform_data", "random_", "database_password", "mock-", "PRIVATE KEY",
@@ -175,6 +203,71 @@ func TestFullVolume(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	read := serve(t, hub, "GRUNTLED_WORK_DIR=/small/work")
+	waitFor(t, "a failed checkout", func() bool { return strings.Contains(read(), "could not update") })
+	if len(hub.Checks(commit)) > 0 {
+		t.Error("the pull request was blamed for a full volume")
+	}
+	if err := os.Remove(filler); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "a check", func() bool { return len(hub.Checks(commit)) > 0 })
+	if check := hub.Checks(commit)[0]; check.Conclusion != "success" {
+		t.Errorf("got check %+v", check)
+	}
+}
+
+// TestTimeLimit runs a server of its own, with a unit whose plan never ends.
+func TestTimeLimit(t *testing.T) {
+	hub := github.Start(t, "127.0.0.1:0")
+	if err := os.CopyFS(hub.Work, os.DirFS(appliedProject(t))); err != nil {
+		t.Fatal(err)
+	}
+	hub.Push(t)
+	hub.Checkout(t, "hang")
+	hang(t, hub.Work)
+	commit := hub.Push(t)
+	hub.SetPullRequest(1, commit)
+	scratch := t.TempDir()
+	read := serve(t, hub, "GRUNTLED_RUN_TIMEOUT=30s", "GRUNTLED_SCRATCH_DIR="+scratch)
+	waitFor(t, "a check", func() bool { return len(hub.Checks(commit)) > 0 })
+	if check := hub.Checks(commit)[0]; check.Conclusion != "failure" || check.Output.Title != "The run failed" {
+		t.Errorf("got check %+v", check)
+	}
+	if !strings.Contains(read(), "GRUNTLED_RUN_TIMEOUT") {
+		t.Error("the log doesn't say why")
+	}
+	if left, err := os.ReadDir(scratch); err != nil || len(left) > 0 {
+		t.Errorf("scratch files were left behind: %v %v", left, err)
+	}
+	if left, err := exec.Command("pgrep", "-f", "sleep 600|terragrunt|tofu").Output(); err == nil {
+		t.Errorf("processes were left behind: %s", left)
+	}
+}
+
+// hang makes a unit's plan wait for 10 minutes after creating a file called hanging.
+func hang(t *testing.T, project string) {
+	t.Helper()
+	file, err := os.OpenFile(filepath.Join(project, "infrastructure/standalone/terragrunt.hcl"), os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = file.WriteString(`
+terraform {
+  before_hook "hang" {
+    commands = ["plan"]
+    execute  = ["sh", "-c", "touch '${get_terragrunt_dir()}/hanging' && sleep 600"]
+  }
+}
+`)
+	if err := errors.Join(err, file.Close()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// serve runs a server of its own in this container until the test ends. read returns its log.
+func serve(t *testing.T, hub *github.Server, env ...string) (read func() string) {
+	t.Helper()
 	secrets := t.TempDir()
 	for _, dir := range []string{"app", "terragrunt"} {
 		if err := os.Mkdir(filepath.Join(secrets, dir), 0o700); err != nil {
@@ -197,18 +290,20 @@ func TestFullVolume(t *testing.T) {
 		"GRUNTLED_REPO="+github.Repo, "GRUNTLED_GITHUB_APP_ID="+github.AppID, "GRUNTLED_GITHUB_API_URL="+hub.URL,
 		"GRUNTLED_GIT_URL="+hub.GitURL, "GRUNTLED_PUBLIC_URL=https://gruntled.example.invalid", "GRUNTLED_POLL_INTERVAL=1s",
 		"GRUNTLED_SECRETS_DIR="+secrets, "GRUNTLED_RESULTS_DIR="+t.TempDir(), "GRUNTLED_SCRATCH_DIR="+t.TempDir(),
-		"GRUNTLED_WORK_DIR=/small/work", "GRUNTLED_CACHE_DIR=/data/cache")
+		"GRUNTLED_WORK_DIR="+filepath.Join(t.TempDir(), "work"), "GRUNTLED_CACHE_DIR=/data/cache",
+		"GRUNTLED_STATE_DIR="+t.TempDir())
+	server.Env = append(server.Env, env...)
 	if err := server.Start(); err != nil {
 		t.Fatal(err)
 	}
-	read := func() string {
+	read = func() string {
 		data, err := os.ReadFile(log.Name())
 		if err != nil {
 			t.Fatal(err)
 		}
 		return string(data)
 	}
-	defer func() {
+	t.Cleanup(func() {
 		_ = server.Process.Signal(syscall.SIGTERM)
 		if err := server.Wait(); err != nil {
 			t.Errorf("the server failed: %v", err)
@@ -216,19 +311,8 @@ func TestFullVolume(t *testing.T) {
 		if t.Failed() {
 			t.Logf("server log:\n%s", read())
 		}
-	}()
-
-	waitFor(t, "a failed checkout", func() bool { return strings.Contains(read(), "could not update") })
-	if len(hub.Checks(commit)) > 0 {
-		t.Error("the pull request was blamed for a full volume")
-	}
-	if err := os.Remove(filler); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, "a check", func() bool { return len(hub.Checks(commit)) > 0 })
-	if check := hub.Checks(commit)[0]; check.Conclusion != "success" {
-		t.Errorf("got check %+v", check)
-	}
+	})
+	return read
 }
 
 func waitFor(t *testing.T, what string, done func() bool) {

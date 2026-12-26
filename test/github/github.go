@@ -21,6 +21,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -258,6 +259,13 @@ func (s *Server) setPull(number int, sha, into string, from *repo) {
 		}
 	}
 	s.pulls = append(s.pulls, opened)
+}
+
+// ClosePullRequest closes an open pull request.
+func (s *Server) ClosePullRequest(number int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pulls = slices.DeleteFunc(s.pulls, func(pull pull) bool { return pull.Number == number })
 }
 
 // Checks returns the checks posted on a commit.

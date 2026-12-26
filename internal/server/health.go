@@ -29,8 +29,13 @@ const (
 var errForeign = errors.New("GRUNTLED_WORK_DIR already has a repo.git, plan or last-problem.txt that gruntled didn't create. " +
 	"Use an empty directory, because gruntled deletes these")
 
+// claiming keeps a claim from taking the files of another one, which goes on at the same time, for someone else's.
+var claiming sync.Mutex
+
 // claim makes the work directory gruntled's own, unless what is in it belongs to someone else.
 func (c config) claim() error {
+	claiming.Lock()
+	defer claiming.Unlock()
 	if err := os.MkdirAll(c.workDir, 0o700); err != nil {
 		return err
 	}

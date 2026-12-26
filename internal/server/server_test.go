@@ -12,9 +12,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -92,6 +94,7 @@ func setUp(t *testing.T) *environment {
 		"GRUNTLED_SCRATCH_DIR":     filepath.Join(dir, "scratch"),
 		"GRUNTLED_WORK_DIR":        e.work,
 		"GRUNTLED_CACHE_DIR":       filepath.Join(dir, "cache"),
+		"GRUNTLED_STATE_DIR":       filepath.Join(dir, "state"),
 		"UNRELATED_SERVER_SETTING": "must-not-reach-terragrunt",
 	} {
 		t.Setenv(name, value)
@@ -472,7 +475,8 @@ func TestResultIsPostedOnceGitHubIsBack(t *testing.T) {
 	if err := os.Remove(hold); err != nil {
 		t.Fatal(err)
 	}
-	eventually(t, "a failed post", func() bool { return strings.Contains(e.log.String(), "will be posted later") })
+	eventually(t, "the result", func() bool { return strings.Contains(e.log.String(), "msg=planned") })
+	time.Sleep(100 * time.Millisecond)
 	run := e.runs(t)[0]
 	if run["status"] != "succeeded" || run["posted_at"] != nil {
 		t.Errorf("got run %v", run)
@@ -1073,11 +1077,218 @@ func TestStoppedPlanIsRepeated(t *testing.T) {
 	e.check(t, commit)
 }
 
+// hold makes every plan wait until release is called.
+func (e *environment) hold(t *testing.T) (release func()) {
+	t.Helper()
+	hold := filepath.Join(e.calls, "hold")
+	write(t, hold, "")
+	return func() {
+		t.Helper()
+		if err := os.Remove(hold); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// waitForPlan waits until Terragrunt has started a plan since the last call.
+func (e *environment) waitForPlan(t *testing.T) {
+	t.Helper()
+	eventually(t, "a plan", func() bool { return os.Remove(filepath.Join(e.calls, "started")) == nil })
+}
+
+// checkCleanedUp checks that no plan has left files or processes behind.
+func (e *environment) checkCleanedUp(t *testing.T) {
+	t.Helper()
+	for _, pattern := range []string{
+		filepath.Join(filepath.Dir(e.work), "scratch", "*"),
+		filepath.Join(e.work, "plan", "infrastructure", ".terragrunt-cache", "gruntled-*"),
+	} {
+		if left, err := filepath.Glob(pattern); err != nil || len(left) > 0 {
+			t.Errorf("left behind: %v %v", left, err)
+		}
+	}
+	calls, err := filepath.Glob(filepath.Join(e.calls, "*-t*"))
+	if err != nil || len(calls) == 0 {
+		t.Fatalf("no calls: %v", err)
+	}
+	for _, call := range calls {
+		id, _, _ := strings.Cut(filepath.Base(call), "-")
+		pid, err := strconv.Atoi(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := syscall.Kill(pid, 0); err == nil {
+			t.Errorf("%s is still running", filepath.Base(call))
+		}
+	}
+}
+
+func TestOutdatedPlanIsCancelled(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		// outdate returns the commit that is planned next.
+		outdate func(t *testing.T, e *environment, commit string) (next string)
+	}{
+		{"new commit", func(t *testing.T, e *environment, _ string) string { return e.open(t, 1) }},
+		{"closed", func(t *testing.T, e *environment, _ string) string {
+			e.github.ClosePullRequest(1)
+			return e.open(t, 2)
+		}},
+		{"other target", func(t *testing.T, e *environment, commit string) string {
+			e.github.SetPullRequestInto("develop", 1, commit)
+			return e.open(t, 2)
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			e := setUp(t)
+			release := e.hold(t)
+			outdated := e.open(t, 1)
+			e.start(t)
+			e.waitForPlan(t)
+			next := test.outdate(t, e, outdated)
+			eventually(t, "the plan to be cancelled", func() bool { return e.runs(t)[0]["status"] == "interrupted" })
+			e.waitForPlan(t)
+			release()
+			e.check(t, next)
+			eventually(t, "the run to be marked", func() bool { return e.runs(t)[1]["posted_at"] != nil })
+
+			runs := e.runs(t)
+			if len(runs) != 2 || runs[0]["head"] != outdated || runs[1]["head"] != next {
+				t.Errorf("got runs %v", runs)
+			}
+			if checks := e.github.Checks(outdated); len(checks) > 0 {
+				t.Errorf("the outdated commit got checks %+v", checks)
+			}
+			// That is what a failed attempt logs.
+			if strings.Contains(e.log.String(), "level=ERROR") {
+				t.Error("the cancelled plan counts as a problem")
+			}
+			e.checkCleanedUp(t)
+
+			// The old commit can become the newest again, and then it still needs a plan.
+			e.github.SetPullRequest(1, outdated)
+			if check := e.check(t, outdated); check.Conclusion != "success" {
+				t.Errorf("got check %+v", check)
+			}
+		})
+	}
+}
+
+func TestOnlyTheNewestCommitWaits(t *testing.T) {
+	e := setUp(t)
+	release := e.hold(t)
+	first := e.open(t, 1)
+	e.start(t)
+	e.waitForPlan(t)
+	var second string
+	for range 3 {
+		second = e.open(t, 2)
+		polls := func() int { return strings.Count(e.github.Received(), "/pulls?") }
+		before := polls()
+		eventually(t, "the commit to be noticed", func() bool { return polls() > before+1 })
+	}
+	closed := e.open(t, 3)
+	e.github.ClosePullRequest(3)
+	release()
+	e.check(t, second)
+	runs := e.runs(t)
+	if len(runs) != 2 || runs[0]["head"] != first || runs[1]["head"] != second {
+		t.Errorf("got runs %v, want one for %s and one for %s", runs, first, second)
+	}
+	if len(e.github.Checks(first)) != 1 || len(e.github.Checks(closed)) > 0 {
+		t.Errorf("got checks %+v and %+v", e.github.Checks(first), e.github.Checks(closed))
+	}
+}
+
+// Repeating it would take as long again, so it fails and other pull requests have their turn.
+func TestTimeLimit(t *testing.T) {
+	e := setUp(t)
+	t.Setenv("GRUNTLED_RUN_TIMEOUT", "2s")
+	release := e.hold(t)
+	slow := e.open(t, 1)
+	e.start(t)
+	if check := e.check(t, slow); check.Conclusion != "failure" || check.Output.Title != "The run failed" {
+		t.Errorf("got check %+v", check)
+	}
+	e.checkCleanedUp(t)
+	run := e.runs(t)[0]
+	log, err := os.ReadFile(filepath.Join(e.results, "runs", fmt.Sprint(run["run_id"]), "private", "log.txt"))
+	if run["status"] != "failed" || err != nil || !strings.Contains(string(log), "time limit") {
+		t.Errorf("got run %v with log %q and error %v", run, log, err)
+	}
+	if !strings.Contains(e.log.String(), "it took longer than GRUNTLED_RUN_TIMEOUT") {
+		t.Error("the log doesn't say why")
+	}
+	release()
+	e.check(t, e.open(t, 2))
+	if runs := e.runs(t); len(runs) != 2 {
+		t.Errorf("got runs %v, want one for each commit", runs)
+	}
+}
+
+// Before Terragrunt starts, the server may be the one that is slow. So there are more attempts, but not endless ones.
+func TestTimeLimitOfCheckout(t *testing.T) {
+	e := setUp(t)
+	t.Setenv("GRUNTLED_RUN_TIMEOUT", "1s")
+	real, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := fmt.Sprintf("#!/bin/sh\ncase \"$*\" in *\"worktree add\"*) sleep 60 ;; esac\nexec %q \"$@\"\n", real)
+	if err := os.WriteFile(filepath.Join(filepath.Dir(e.work), "bin", "git"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	commit := e.open(t, 1)
+	e.start(t)
+	if check := e.check(t, commit); check.Conclusion != "failure" {
+		t.Errorf("got check %+v", check)
+	}
+	if attempts := strings.Count(e.log.String(), "msg=planning"); attempts != 5 {
+		t.Errorf("got %d attempts, want 5", attempts)
+	}
+	if runs := e.runs(t); len(runs) != 1 {
+		t.Errorf("got runs %v, want one", runs)
+	}
+}
+
+func TestSecondServerOnTheSameVolume(t *testing.T) {
+	e := setUp(t)
+	stop := e.start(t)
+	e.check(t, e.open(t, 1))
+	second := &syncBuffer{}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := server.Run(ctx, second); err == nil || !strings.HasPrefix(err.Error(), "another gruntled server is using GRUNTLED_STATE_DIR") {
+		t.Errorf("got error %v", err)
+	}
+	if second.String() != "" {
+		t.Errorf("the second server did something:\n%s", second)
+	}
+	e.check(t, e.open(t, 2))
+
+	// The file is still there, but nobody holds the lock on it.
+	stop()
+	e.start(t)
+	e.check(t, e.open(t, 3))
+}
+
+func TestStateDirectoryThatCannotBeLocked(t *testing.T) {
+	e := setUp(t)
+	file := filepath.Join(filepath.Dir(e.work), "file")
+	write(t, file, "")
+	t.Setenv("GRUNTLED_STATE_DIR", file)
+	err := server.Run(t.Context(), e.log)
+	if err == nil || !strings.HasPrefix(err.Error(), "GRUNTLED_STATE_DIR can't be locked") || strings.Contains(err.Error(), file) {
+		t.Errorf("got error %v", err)
+	}
+}
+
 func TestInvalidConfiguration(t *testing.T) {
 	setUp(t)
 	for name, value := range map[string]string{
 		"GRUNTLED_REPO": "", "GRUNTLED_GITHUB_APP_ID": "", "GRUNTLED_PUBLIC_URL": "gruntled.example.invalid", "GRUNTLED_POLL_INTERVAL": "0s",
-		"GRUNTLED_BRANCH": "not a branch",
+		"GRUNTLED_RUN_TIMEOUT": "30",
+		"GRUNTLED_BRANCH":      "not a branch",
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Setenv(name, value)

@@ -74,9 +74,13 @@ func (o *Outcome) Unexplained() bool {
 	return false
 }
 
+// ErrTimeLimit means that a run was stopped because the deadline of its context had passed.
+var ErrTimeLimit = errors.New("the run was stopped at its time limit")
+
 // Execute plans every unit and saves the run. A unit that isn't planned makes the run's status failed, but isn't an
 // error, and neither is drift. If ctx is cancelled, Execute stops Terragrunt, deletes the scratch files and records the
-// run as interrupted.
+// run as interrupted. If the deadline of ctx passes, it does the same but records the run as failed, because an
+// interrupted run is worth repeating and this one would only take as long again. Excuse isn't asked about it.
 func Execute(ctx context.Context, config Config, kind result.Kind) (*Outcome, error) {
 	saved, err := start(ctx, config, kind)
 	if err != nil {
@@ -91,8 +95,10 @@ func Execute(ctx context.Context, config Config, kind result.Kind) (*Outcome, er
 		Dir:     saved.Dir,
 		LogFile: saved.LogFile(),
 	}
+	tooLong := errors.Is(err, ErrTimeLimit)
 	switch {
-	case ctx.Err() != nil:
+	case tooLong:
+	case errors.Is(ctx.Err(), context.Canceled):
 		outcome.Status, err = store.Interrupted, errors.New("interrupted")
 	case err == nil:
 		err = saved.SaveResults(units, outcome.Summary)
@@ -100,7 +106,7 @@ func Execute(ctx context.Context, config Config, kind result.Kind) (*Outcome, er
 			outcome.Status = store.Succeeded
 		}
 	}
-	if outcome.Status == store.Failed && config.Excuse != nil {
+	if outcome.Status == store.Failed && config.Excuse != nil && !tooLong {
 		if problem := config.Excuse(err); problem != nil {
 			return nil, errors.Join(problem, err, saved.Discard())
 		}
@@ -128,6 +134,9 @@ func planAll(ctx context.Context, config Config, saved *store.Run) (units []terr
 		return nil, tools, err
 	}
 	defer func() {
+		if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			err = fmt.Errorf("%w: %w", ErrTimeLimit, err)
+		}
 		if err != nil {
 			fmt.Fprintln(log, err)
 		}

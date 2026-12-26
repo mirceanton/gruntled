@@ -125,6 +125,7 @@ Both containers use the same image.
 /data/work/last-problem.txt        details of the server's last problem, private
 /data/work/.gruntled               says that gruntled created the files above and can delete them
 /data/cache/providers              provider cache
+/data/state/runner.lock            locked while a server runs, see "Deployment"
 /data/state/last-applied.json      last commit applied successfully
 /data/state/blocked.json           present when applies are blocked
 /scratch/<run-id>/                 saved plans and plan JSON
@@ -161,8 +162,13 @@ The app needs environment variables, a secrets directory, a persistent volume an
 | Time to shut down | `stop_grace_period: 15m` | `terminationGracePeriodSeconds: 900` |
 | UI access | Published on `127.0.0.1`, or behind a proxy with login | OIDC at the ingress, plus a NetworkPolicy |
 
-The runner also takes an exclusive file lock on `/data/state` at startup and exits if another runner holds it. This
-protects the volume on any platform.
+The runner also takes an exclusive lock on the file `runner.lock` in `/data/state` at startup, before it touches anything
+else, and exits with an error if another runner holds it or the file can't be locked. The kernel holds the lock (`flock`) and
+releases it when the runner ends, even after SIGKILL. So it works between containers on one host, which can't see each other's
+processes, and a runner that was killed never blocks the next one. The file itself stays and means nothing.
+
+This protects a volume on any platform where its containers share a kernel, or a file system that passes `flock` on to other
+hosts, as NFS usually does. Runners with separate volumes don't notice each other.
 
 ### Releases
 
@@ -188,8 +194,8 @@ published, without another build. Pull requests run every step except publishing
 | `store` | Writes and prunes run directories, and owns their layout |
 | `run` | Carries out a run: scratch files, Terragrunt, classification, saving and the run's status |
 | `forge` | Interface plus the GitHub implementation |
-| `queue` | Ordering, replacement, retries and shutdown |
-| `server`, `ui` | Polling and schedules; read-only web pages |
+| `queue` | Ordering, replacement, cancelling and shutdown |
+| `server`, `ui` | Polling, schedules, retries and the volume's lock; read-only web pages |
 
 All GitHub access goes through the `forge` package, including git fetches, because they need the App's token. It accepts results only as the `PublicSummary` type. That type has no field for error text, resource names or plan contents, so private data can't be passed to GitHub by mistake.
 
@@ -229,7 +235,27 @@ Comparing `main` with the *last successful apply*, not the previous commit, mean
 - Order: applies, then PR plans, then drift checks.
 - Each PR has at most one queued plan, always for its newest commit.
 - At most one apply is queued, always for the newest `main`.
-- A running apply is never cancelled. A running plan is cancelled if its PR gets a new commit or is closed.
+- A running apply is never cancelled by new work, and neither is a drift check. A running plan is cancelled if its PR gets a
+  new commit, is closed or targets another branch.
+- A PR that gets a new commit keeps its place in the queue.
+
+Polling goes on while something runs, because that is how the server notices that a plan is outdated. While GitHub is
+unavailable, nothing is cancelled.
+
+A cancelled plan posts nothing and doesn't count as a failed attempt. It stops like after an interrupt: its scratch files,
+downloads and processes are gone before the next run starts. Its run stays on disk as `interrupted`, so the commit is planned
+again if it becomes the PR's newest one again.
+
+Only polling posts results. When a plan ends, the server polls right away instead of waiting for the interval, so a result is
+posted only if the commit is still the PR's newest.
+
+**Time limit.** An attempt that takes longer than `RUN_TIMEOUT` is stopped, so nothing blocks the queue forever. For a plan:
+
+- If Terragrunt was running, the run is recorded as `failed`, not `interrupted`, because an interrupted plan is repeated and
+  this one would only take as long again. The check fails like that of any run without units ("The run failed"), and only the
+  private log and the server's log name the time limit. The commit isn't planned again. A new commit starts another plan.
+- If the commit was still being fetched or checked out, it counts as one of its 5 attempts, see below.
+- If the server was still checking itself, no PR is to blame, and the next poll tries again.
 
 ### Plan
 
@@ -256,8 +282,8 @@ Comparing `main` with the *last successful apply*, not the previous commit, mean
 7. Delete `/scratch/<id>` and the download directory, including after a failure.
 8. Write `summary.json`, then update the check and comment.
 
-A commit is planned once. The run records on disk say which commits are done, so a restart repeats nothing except an
-interrupted plan.
+A commit is planned once. The run records on disk say which commits are done, so a restart repeats nothing except a plan
+that was cancelled or interrupted.
 
 A plan can also fail because of the server. The two are told apart without looking at error texts, because a PR controls
 some of them:
@@ -534,7 +560,7 @@ Applies post a check on the `main` commit. Failed units never include the error 
 
 | Failure | Response |
 |---|---|
-| Plan fails | Check fails. No automatic retry; a new commit starts another plan |
+| Plan fails or takes too long | Check fails. No automatic retry; a new commit starts another plan |
 | Apply fails | Retry with backoff, re-reading secrets and using the newest `main` |
 | All apply attempts fail | Alert once. The next push or schedule tries again |
 | State can't be saved | No retry. Write `blocked.json`, keep the checkout, alert |
@@ -593,7 +619,7 @@ All variables use the `GRUNTLED_` prefix.
 | `APPLY_SCHEDULE` | empty | Cron schedule for full applies |
 | `DRIFT_SCHEDULE` | empty | Cron schedule for drift checks |
 | `DRIFT_ISSUE` | `false` | Keep one GitHub issue updated |
-| `RUN_TIMEOUT` | `30m` | Limit for one attempt |
+| `RUN_TIMEOUT` | `30m` | Limit for one attempt, see section 5. The CLI has no limit |
 | `RETRY_MAX_ATTEMPTS` | `3` | Apply attempts, including the first |
 | `RETRY_INITIAL_BACKOFF` | `1m` | First wait |
 | `RETRY_MAX_BACKOFF` | `15m` | Longest wait |
@@ -606,6 +632,7 @@ All variables use the `GRUNTLED_` prefix.
 | `SCRATCH_DIR` | `/scratch` in the image, see section 4 | Where saved plans and plan JSON are kept during a run |
 | `WORK_DIR` | `/data/work` | Where the server keeps its clone and checkouts |
 | `CACHE_DIR` | `/data/cache` | Where the server keeps providers |
+| `STATE_DIR` | `/data/state` | Where the server keeps its lock and what it has applied |
 | `GITHUB_API_URL` | `https://api.github.com` | Lets tests use a fake GitHub |
 | `GIT_URL` | from `REPO` | Lets tests use a local git remote |
 
@@ -815,6 +842,8 @@ Levels 1 to 3 are self-contained: one command starts the containers, runs the te
 They also run in CI. Level 3 must cover:
 
 - A container killed mid-apply, and one stopped normally mid-apply.
+- A second container on the same volume, and one that starts after another was killed.
+- A plan that is outdated, and one that never ends.
 - A failed state save, then `unblock`.
 - A credential replaced while the server is running.
 - A lock held by someone else.

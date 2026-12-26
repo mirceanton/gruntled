@@ -135,6 +135,9 @@ func (r *Run) Commit() string { return r.record.Commit }
 // PR returns the number of the run's pull request, or 0.
 func (r *Run) PR() int { return r.record.PR }
 
+// Head returns the full hash of the pull request's commit, or nothing if the run isn't for one.
+func (r *Run) Head() string { return r.record.Head }
+
 // Posted reports whether the run's result has reached GitHub.
 func (r *Run) Posted() bool { return r.record.PostedAt != nil }
 
