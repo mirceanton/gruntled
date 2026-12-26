@@ -13,6 +13,7 @@ export TF_CLI_ARGS_init=-lockfile=readonly
 export TF_PLUGIN_CACHE_DIR=$work/providers
 export TG_NO_COLOR=true TG_NON_INTERACTIVE=true
 mkdir "$TF_PLUGIN_CACHE_DIR"
+git init --quiet --bare "$work/git"
 
 # check <name> <expected JSON> <actual JSON>
 check() {
@@ -27,10 +28,13 @@ check() {
   fi
 }
 
-# Copies the project, plus local state from an earlier copy if one is given.
+# Copies the project without its gitignored files, plus local state from an earlier copy if one is given.
 copy_project() {
   rm -rf "$1"
-  cp -R "$here/project" "$1"
+  mkdir "$1"
+  # The empty repo is only there so that git lists every file and applies the project's .gitignore.
+  (cd "$here/project" && git --git-dir="$work/git" --work-tree=. ls-files --others --exclude-standard) >"$work/files"
+  tar -C "$here/project" -cf - -T "$work/files" | tar -C "$1" -xf -
   if [[ -d ${2:-}/.state ]]; then
     cp -R "$2/.state" "$1/.state"
   fi
@@ -88,6 +92,13 @@ all_units() {
   }'
 }
 
+# Every scenario the project must offer. Others can be added without listing them here.
+required='["add-unit", "apply-failure", "create", "destroy", "drift", "edit-globals", "edit-module", "forget", "import",
+  "move", "output-only", "plan-failure", "remove-unit", "replace-create-first", "replace-delete-first", "slow-apply",
+  "update"]'
+present=$(find "$here/scenarios" -name expected.json | while read -r file; do basename "$(dirname "$file")"; done | jq -R . | jq -s .)
+check "required scenarios: none missing" '[]' "$(jq -n --argjson required "$required" --argjson present "$present" '$required - $present')"
+
 base=$work/base
 copy_project "$base"
 
@@ -96,8 +107,26 @@ check "units and dependencies" '{
   "app/api": ["database"], "app/web": ["database"], "dns": ["app/web"], "standalone": []
 }' "$(find_units "$base" | jq 'map({(.path): (.dependencies // [] | sort)}) | add')"
 
+# Before the first apply, units with mock outputs can be planned. dns has none, so it fails.
+copy_project "$work/fresh"
+check "clean copy: first plan" '{
+  "exit_code": 1,
+  "units": {
+    "app/api": { "status": "changes", "create": 1, "output": 1 },
+    "app/web": { "status": "changes", "create": 1, "output": 1 },
+    "database": { "status": "changes", "create": 2, "output": 1 },
+    "dns": { "status": "failed" },
+    "network": { "status": "changes", "create": 2, "output": 2 },
+    "secrets": { "status": "changes", "create": 2, "output": 2 },
+    "standalone": { "status": "changes", "output": 1 }
+  }
+}' "$(run plan "$work/fresh")"
+
 check "clean copy: apply" "$(all_units applied)" "$(run apply "$base")"
 check "clean copy: second plan" "$(all_units no_changes)" "$(run plan "$base")"
+
+check "secrets state contains the marker" true "$(jq '[.. | strings | select(. == "FAKE-SENSITIVE-MARKER-DO-NOT-PUBLISH")] != []' \
+  "$base/.state/infrastructure/secrets/terraform.tfstate")"
 
 for scenario in "$here"/scenarios/*/; do
   name=$(basename "$scenario")

@@ -1,10 +1,15 @@
 #!/usr/bin/env bash
 # Checks the throwaway project and every scenario with Terragrunt alone, then removes everything it created.
-# Needs only Docker. Set GRUNTLED_TEST_PREFIX to choose the prefix of the containers, network and image.
+# Needs only Docker. Set GRUNTLED_TEST_PREFIX to choose the prefix of the containers, network and image. It must start
+# with gruntled-test-, because cleanup removes resources by name.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
 prefix=${GRUNTLED_TEST_PREFIX:-gruntled-test-$$-}
+if [[ $prefix != gruntled-test-* ]]; then
+  echo "GRUNTLED_TEST_PREFIX must start with gruntled-test-, got: $prefix" >&2
+  exit 2
+fi
 rustfs_image=rustfs/rustfs:1.1.0@sha256:2b7ab5b97481d4670de29826b09999ec809ad94e1825cec39642023477742620
 # Fake credentials for a storage container that only this check can reach.
 access_key=gruntled-test
