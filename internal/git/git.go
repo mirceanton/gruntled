@@ -10,10 +10,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
+	"github.com/mirceanton/gruntled/internal/disk"
 	"github.com/mirceanton/gruntled/internal/process"
 )
 
@@ -40,23 +42,50 @@ var (
 // stopGrace is how long git may take to clean up after it is told to stop. Docker kills a container after 10 seconds.
 const stopGrace = 2 * time.Second
 
+// Why a repo that is a copy of another can't be used. An error that is none of these comes from this machine.
+var (
+	// ErrRemote means that the other repo can't be read from at the moment.
+	ErrRemote = errors.New("the remote can't be used")
+	// ErrMissing means that the other repo doesn't have the commit.
+	ErrMissing = errors.New("the commit doesn't exist")
+	// ErrSlow means that the fetch made progress, but took too long.
+	ErrSlow = errors.New("the fetch took too long")
+	// ErrDamaged means that the copy was damaged. It has been deleted, so the next fetch starts again.
+	ErrDamaged = errors.New("the clone was damaged")
+)
+
 // Fetch updates a branch of the bare repo in dir from url, and adds a commit to it. It creates the repo if needed. header
 // is sent with every HTTP request, and stays out of the repo and the process list.
 //
-// Nothing else may use dir at the same time, because Fetch first removes what a git that was killed left behind.
+// dir must be used for nothing else, because Fetch removes what a git that was killed left behind, and replaces the repo
+// if it is damaged.
 func Fetch(ctx context.Context, dir, url, header, branch, commit string) error {
 	if err := prepare(ctx, dir); err != nil {
 		return err
 	}
 	// Housekeeping must not go on in the background, where the next command would remove its lock files.
-	return remote(ctx, dir, header, "-c", "gc.autoDetach=false", "-c", "maintenance.autoDetach=false",
+	err := remote(ctx, dir, header, "-c", "gc.autoDetach=false", "-c", "maintenance.autoDetach=false",
 		"fetch", "--quiet", "--no-tags", "--no-write-fetch-head", url,
 		"+refs/heads/"+branch+":refs/heads/"+branch, commit)
+	switch {
+	case err == nil || ctx.Err() != nil || errors.Is(err, ErrSlow):
+		return err
+	// Nobody else can write this message: the remote sends it, and it contains only the hash that was asked for.
+	case strings.Contains(err.Error(), "not our ref "+commit):
+		return fmt.Errorf("%w: %w", ErrMissing, err)
+	case process.Killed(err):
+		return err
+	case damaged(ctx, dir):
+		return errors.Join(fmt.Errorf("%w: %w", ErrDamaged, err), os.RemoveAll(dir))
+	default:
+		return fmt.Errorf("%w: %w", ErrRemote, err)
+	}
 }
 
-// Reach returns an error if a branch can't be read from url. header is the same as for Fetch.
-func Reach(ctx context.Context, url, header, branch string) error {
-	return remote(ctx, os.TempDir(), header, "ls-remote", "--exit-code", url, "refs/heads/"+branch)
+// ValidBranch reports whether a branch can have this name.
+func ValidBranch(ctx context.Context, name string) bool {
+	_, err := run(ctx, "", "check-ref-format", "refs/heads/"+name)
+	return err == nil && !strings.HasPrefix(name, "-")
 }
 
 // remote runs a git command that uses the network.
@@ -71,79 +100,136 @@ func remote(ctx context.Context, dir, header string, args ...string) error {
 		"GIT_CONFIG_KEY_2=http.lowSpeedTime", fmt.Sprintf("GIT_CONFIG_VALUE_2=%d", int(stallLimit.Seconds())))
 	_, err := output(cmd)
 	if err != nil && ctx.Err() == nil && limited.Err() != nil {
-		return fmt.Errorf("%w (stopped after %v)", err, fetchLimit)
+		return fmt.Errorf("%w (limit %v): %w", ErrSlow, fetchLimit, err)
 	}
 	return err
 }
 
-// prepare makes dir a usable bare repo without leftovers. A repo that isn't usable is replaced, because it is only a
-// copy.
+// prepare makes dir a bare repo without leftovers.
 func prepare(ctx context.Context, dir string) error {
 	err := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
-		if err != nil {
-			if errors.Is(err, fs.ErrNotExist) {
-				return nil
-			}
-			return err
-		}
-		name := entry.Name()
-		if entry.IsDir() || !strings.HasSuffix(name, ".lock") && !strings.HasPrefix(name, "tmp_") && name != "gc.pid" {
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
 			return nil
+		case err != nil || entry.IsDir():
+			return err
+		case leftover(strings.TrimPrefix(path, dir+"/")):
+			return os.Remove(path)
 		}
-		return os.Remove(path)
+		return nil
 	})
 	if err != nil {
 		return err
 	}
-	if bare, err := run(ctx, "", "--git-dir="+dir, "rev-parse", "--is-bare-repository"); err != nil || bare != "true" {
-		if ctx.Err() != nil {
-			return ctx.Err()
+	isRepo := func() error {
+		bare, err := run(ctx, "", "--git-dir="+dir, "rev-parse", "--is-bare-repository")
+		if err == nil && bare != "true" {
+			err = errors.New("not a bare repo")
+		}
+		return err
+	}
+	if err := isRepo(); err != nil {
+		if ctx.Err() != nil || process.Killed(err) {
+			return err
 		}
 		if err := os.RemoveAll(dir); err != nil {
 			return err
 		}
-	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return err
+		}
 	}
 	// This does nothing to a repo that is complete.
-	_, err = run(ctx, dir, "init", "--quiet", "--bare")
-	return err
+	if _, err := run(ctx, dir, "init", "--quiet", "--bare"); err != nil {
+		return err
+	}
+	// If a new repo isn't usable either, git itself has a problem, and fetching everything again wouldn't help.
+	return isRepo()
 }
 
-// UnusableError means that a commit can never be checked out as merged, whatever happens on this machine.
+// leftover reports whether a file of a repo is one that git deletes itself, unless it is killed. No ref can be named
+// *.lock, but one can be called tmp_something.
+func leftover(file string) bool {
+	name := filepath.Base(file)
+	if strings.HasSuffix(name, ".lock") {
+		return true
+	}
+	if strings.HasPrefix(file, "refs/") {
+		return false
+	}
+	switch file {
+	case "packed-refs.new", "gc.pid", "gc.log":
+		return true
+	}
+	return strings.HasPrefix(name, "tmp_") || strings.HasPrefix(name, ".tmp-") ||
+		strings.HasPrefix(file, "objects/pack/") && strings.HasSuffix(name, ".keep")
+}
+
+// damaged reports whether the repo in dir has objects or refs that can't be read. It reads all of them, so call it only
+// after something failed.
+func damaged(ctx context.Context, dir string) bool {
+	_, err := run(ctx, dir, "fsck", "--full", "--no-dangling", "--no-progress")
+	return err != nil && ctx.Err() == nil && !process.Killed(err)
+}
+
+// UnusableError means that a commit itself is the reason why it can't be checked out as merged.
 type UnusableError struct {
 	Reason string
 	// Details says where the problem is. It is private.
 	Details string
 }
 
-func (e *UnusableError) Error() string { return e.Reason }
+func (e *UnusableError) Error() string { return e.Reason + ": " + e.Details }
+
+// ErrBranch means that the branch can't be checked out even on its own.
+var ErrBranch = errors.New("the branch can't be checked out")
 
 // CheckOutMerged merges commit into a branch of the bare repo in dir and checks the result out in checkout, replacing
-// what is there. The branch itself doesn't change. The error is an UnusableError if the commit is to blame. Any other
-// can be temporary.
+// what is there. The branch itself doesn't change. The error is an UnusableError if the commit is to blame. After any
+// other, trying again can help.
+//
+// git doesn't say whose fault a failure is, and what it prints contains names from the commit. So this finds out by
+// trying what doesn't involve the commit.
 func CheckOutMerged(ctx context.Context, dir, checkout, branch, commit string) error {
 	branch = "refs/heads/" + branch
 	err := checkOutMerged(ctx, dir, checkout, branch, commit)
 	var exit *exec.ExitError
 	var unusable *UnusableError
-	if err == nil || ctx.Err() != nil || errors.As(err, &unusable) || !errors.As(err, &exit) || !exit.Exited() {
+	switch {
+	case err == nil || ctx.Err() != nil || errors.As(err, &unusable) || !errors.As(err, &exit) || process.Killed(err):
 		return err
+	case damaged(ctx, dir):
+		return errors.Join(fmt.Errorf("%w: %w", ErrDamaged, err), os.RemoveAll(dir))
 	}
-	// git doesn't say whose fault it is. If the branch alone works and there is enough space, it must be the commit's.
-	for _, temporary := range []string{
-		"unable to write", "No space left on device", "Disk quota exceeded", "Cannot allocate memory", "out of memory",
-		"Input/output error", "Too many open files",
-	} {
-		if strings.Contains(err.Error(), temporary) {
-			return err
-		}
+	if branchErr := checkOutMerged(ctx, dir, checkout, branch, branch); branchErr != nil {
+		return fmt.Errorf("%w: %w", ErrBranch, branchErr)
 	}
-	if checkOutMerged(ctx, dir, checkout, branch, branch) != nil {
-		return err
+	if !fits(ctx, dir, commit) {
+		return fmt.Errorf("not enough space for the commit: %w", err)
 	}
 	return &UnusableError{"the merged commit can't be checked out", err.Error()}
+}
+
+// fits reports whether the files of a commit fit on the volume that holds dir, or true if it can't tell.
+func fits(ctx context.Context, dir, commit string) bool {
+	files, err := run(ctx, dir, "ls-tree", "-r", "-l", "-z", commit)
+	if err != nil {
+		return true
+	}
+	var needed uint64
+	for file := range strings.SplitSeq(files, "\x00") {
+		// Each is "<mode> <type> <hash> <size>", a tab and the name.
+		attributes, _, _ := strings.Cut(file, "\t")
+		if fields := strings.Fields(attributes); len(fields) == 4 {
+			// Submodules have no size.
+			if size, err := strconv.ParseUint(fields[3], 10, 64); err == nil {
+				const block = 4096
+				needed += (size/block + 1) * block
+			}
+		}
+	}
+	free, err := disk.Free(dir)
+	return err != nil || needed+disk.Low <= free
 }
 
 func checkOutMerged(ctx context.Context, dir, checkout, branch, commit string) error {
@@ -183,7 +269,7 @@ func run(ctx context.Context, dir string, args ...string) (string, error) {
 func command(ctx context.Context, dir string, args ...string) *exec.Cmd {
 	// A repo mounted into a container usually belongs to another user, and git refuses to read those by default.
 	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir, "-c", "safe.directory=*", "--no-optional-locks"}, args...)...)
-	// CheckOutMerged reads git's messages.
+	// Fetch reads one of git's messages.
 	cmd.Env = append(os.Environ(), "LC_ALL=C")
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM) }
@@ -191,7 +277,7 @@ func command(ctx context.Context, dir string, args ...string) *exec.Cmd {
 	return cmd
 }
 
-// output runs a command and returns what it prints. The error includes what it wrote to stderr.
+// output runs a command and returns what it prints. The error includes what it wrote to stderr, so it is private.
 func output(cmd *exec.Cmd) (string, error) {
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr

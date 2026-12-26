@@ -3,10 +3,13 @@
 package level1
 
 import (
+	"crypto/rand"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -142,6 +145,85 @@ func TestServe(t *testing.T) {
 	// The cache is on the volume, or every plan would download the providers again.
 	if cached, err := os.ReadDir("/data/cache/providers"); err != nil || len(cached) == 0 {
 		t.Errorf("no providers were cached: %v", err)
+	}
+}
+
+// TestFullVolume runs a server of its own, whose work directory is on a volume of 20 MB. main always fits.
+func TestFullVolume(t *testing.T) {
+	hub := github.Start(t, "127.0.0.1:0")
+	if err := os.CopyFS(hub.Work, os.DirFS(appliedProject(t))); err != nil {
+		t.Fatal(err)
+	}
+	hub.Push(t)
+	hub.Checkout(t, "big")
+	big := make([]byte, 6<<20)
+	if _, err := rand.Read(big); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(hub.Work, "big"), big, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	commit := hub.Push(t)
+	hub.SetPullRequest(1, commit)
+	// This leaves enough for the download, but not for the checkout as well.
+	const filler = "/small/filler"
+	if err := os.WriteFile(filler, make([]byte, 10<<20), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	secrets := t.TempDir()
+	for _, dir := range []string{"app", "terragrunt"} {
+		if err := os.Mkdir(filepath.Join(secrets, dir), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hub.NewKey(t, filepath.Join(secrets, "app", "private-key.pem"))
+	for _, name := range []string{"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "TF_ENCRYPTION"} {
+		if err := os.WriteFile(filepath.Join(secrets, "terragrunt", name), []byte(os.Getenv(name)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	log, err := os.Create(filepath.Join(t.TempDir(), "log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := exec.Command("gruntled", "serve")
+	server.Stdout, server.Stderr = log, log
+	server.Env = append(os.Environ(),
+		"GRUNTLED_REPO="+github.Repo, "GRUNTLED_GITHUB_APP_ID="+github.AppID, "GRUNTLED_GITHUB_API_URL="+hub.URL,
+		"GRUNTLED_GIT_URL="+hub.GitURL, "GRUNTLED_PUBLIC_URL=https://gruntled.example.invalid", "GRUNTLED_POLL_INTERVAL=1s",
+		"GRUNTLED_SECRETS_DIR="+secrets, "GRUNTLED_RESULTS_DIR="+t.TempDir(), "GRUNTLED_SCRATCH_DIR="+t.TempDir(),
+		"GRUNTLED_WORK_DIR=/small/work", "GRUNTLED_CACHE_DIR=/data/cache")
+	if err := server.Start(); err != nil {
+		t.Fatal(err)
+	}
+	read := func() string {
+		data, err := os.ReadFile(log.Name())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+	defer func() {
+		_ = server.Process.Signal(syscall.SIGTERM)
+		if err := server.Wait(); err != nil {
+			t.Errorf("the server failed: %v", err)
+		}
+		if t.Failed() {
+			t.Logf("server log:\n%s", read())
+		}
+	}()
+
+	waitFor(t, "a failed checkout", func() bool { return strings.Contains(read(), "could not update") })
+	if len(hub.Checks(commit)) > 0 {
+		t.Error("the pull request was blamed for a full volume")
+	}
+	if err := os.Remove(filler); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "a check", func() bool { return len(hub.Checks(commit)) > 0 })
+	if check := hub.Checks(commit)[0]; check.Conclusion != "success" {
+		t.Errorf("got check %+v", check)
 	}
 }
 

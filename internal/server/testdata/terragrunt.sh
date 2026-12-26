@@ -18,6 +18,12 @@ case $1 in
     # Lets a test do something during a plan.
     touch "@CALLS@/started"
     while [ -e "@CALLS@/hold" ]; do sleep 0.05; done
+    if [ -e "@CALLS@/broken" ]; then
+      # shellcheck disable=SC2034 # For the commands in the file.
+      calls="@CALLS@"
+      # shellcheck source=/dev/null
+      . "@CALLS@/broken"
+    fi
     while [ $# -gt 0 ]; do
       case $1 in
         --json-out-dir) json=$2 ;;

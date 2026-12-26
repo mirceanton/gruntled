@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/url"
@@ -10,12 +11,16 @@ import (
 	"time"
 
 	"github.com/mirceanton/gruntled/internal/forge"
+	"github.com/mirceanton/gruntled/internal/git"
+	"github.com/mirceanton/gruntled/internal/reason"
 	"github.com/mirceanton/gruntled/internal/run"
 )
 
 // config is the server's configuration. The variables and their defaults are in section 10 of docs/design.md.
 type config struct {
-	github       forge.GitHubConfig
+	github forge.GitHubConfig
+	// branch is what pull requests are merged into before they are planned.
+	branch       string
 	pollInterval time.Duration
 	// secretsDir holds one directory of secrets for Terragrunt and one for the server itself.
 	secretsDir, workDir, cacheDir string
@@ -24,8 +29,9 @@ type config struct {
 
 var repoName = regexp.MustCompile(`^[\w.-]+/[\w.-]+$`)
 
-func configFromEnv() (config, error) {
+func configFromEnv(ctx context.Context) (config, error) {
 	c := config{
+		branch:     setting("BRANCH", "main"),
 		secretsDir: setting("SECRETS_DIR", "/secrets"),
 		workDir:    setting("WORK_DIR", "/data/work"),
 		cacheDir:   setting("CACHE_DIR", "/data/cache"),
@@ -49,6 +55,9 @@ func configFromEnv() (config, error) {
 		public.Scheme != "http" && public.Scheme != "https" {
 		return c, errors.New("GRUNTLED_PUBLIC_URL must be the URL of the private UI")
 	}
+	if !git.ValidBranch(ctx, c.branch) {
+		return c, errors.New("GRUNTLED_BRANCH must be the name of a branch")
+	}
 	var err error
 	if c.pollInterval, err = time.ParseDuration(setting("POLL_INTERVAL", "1m")); err != nil || c.pollInterval <= 0 {
 		return c, errors.New("GRUNTLED_POLL_INTERVAL must be a duration such as 1m")
@@ -58,7 +67,7 @@ func configFromEnv() (config, error) {
 			return c, err
 		}
 	}
-	c.run, err = run.ConfigFromEnv(filepath.Join(c.workDir, "plan"))
+	c.run, err = run.ConfigFromEnv(filepath.Join(c.workDir, planDir))
 	return c, err
 }
 
@@ -77,7 +86,7 @@ func (c config) terragruntEnv() ([]string, error) {
 	dir := filepath.Join(c.secretsDir, "terragrunt")
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return nil, err
+		return nil, reason.Wrap("Terragrunt's secrets can't be read", err)
 	}
 	var env []string
 	for _, entry := range entries {
@@ -86,11 +95,12 @@ func (c config) terragruntEnv() ([]string, error) {
 			continue
 		}
 		if !variableName.MatchString(entry.Name()) {
-			return nil, fmt.Errorf("%s: %q can't be the name of an environment variable", dir, entry.Name())
+			return nil, reason.Wrap("a Terragrunt secret has a name that no environment variable can have",
+				fmt.Errorf("%s: %q", dir, entry.Name()))
 		}
 		value, err := os.ReadFile(filepath.Join(dir, entry.Name()))
 		if err != nil {
-			return nil, err
+			return nil, reason.Wrap("Terragrunt's secrets can't be read", err)
 		}
 		env = append(env, entry.Name()+"="+trimNewline(value))
 	}

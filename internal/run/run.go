@@ -25,6 +25,9 @@ type Config struct {
 	PullRequest *store.PullRequest
 	// Env is the whole environment of Terragrunt and OpenTofu. If it is nil, they get the one of this process.
 	Env []string
+	// Excuse is asked about a run that is about to fail, with its error if there is one. If it returns an error, something
+	// other than the project is to blame, so the run is deleted and that error is returned. It can be nil.
+	Excuse func(error) error
 }
 
 // start records a new run.
@@ -94,6 +97,11 @@ func Plan(ctx context.Context, config Config) (*Outcome, error) {
 		err = saved.SaveResults(units, outcome.Summary)
 		if err == nil && outcome.Summary.Result == result.Complete {
 			outcome.Status = store.Succeeded
+		}
+	}
+	if outcome.Status == store.Failed && config.Excuse != nil {
+		if problem := config.Excuse(err); problem != nil {
+			return nil, errors.Join(problem, err, saved.Discard())
 		}
 	}
 	if err := errors.Join(err, saved.Finish(outcome.Status, time.Now())); err != nil {

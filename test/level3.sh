@@ -17,8 +17,8 @@ wait $!
 
 # The tests play GitHub, own the secrets and look into the server's volume.
 docker run --detach --init --name "${prefix}level3" --network "${prefix}network" --network-alias github \
-  --volume "${prefix}secrets:/secrets" --volume "${prefix}data:/data" "${s3_credentials[@]}" \
-  "${prefix}level3" -test.v -test.run '^TestServe$' >/dev/null
+  --tmpfs /small:size=20m --volume "${prefix}secrets:/secrets" --volume "${prefix}data:/data" "${s3_credentials[@]}" \
+  "${prefix}level3" -test.v -test.run '^Test(Serve|FullVolume)$' >/dev/null
 until docker exec "${prefix}level3" test -e /secrets/ready 2>/dev/null; do
   if [[ $(docker inspect --format '{{.State.Running}}' "${prefix}level3") != true ]]; then
     docker logs "${prefix}level3" >&2

@@ -120,9 +120,9 @@ func PlanAll(ctx context.Context, dir string, env []string, scratch string, log 
 		"--report-file", reportFile, "--report-format", "json",
 		"--", "plan", "-lock=false")
 	cmd.Stdout, cmd.Stderr = log, log
-	// The exit code can't be trusted either way, so only a failure to run Terragrunt at all matters here.
+	// The exit code can't be trusted either way, so all that matters here is whether Terragrunt ran to its end.
 	var exitError *exec.ExitError
-	if err := process.Run(cmd); err != nil && !errors.As(err, &exitError) {
+	if err := process.Run(cmd); err != nil && (!errors.As(err, &exitError) || !exitError.Exited()) {
 		return nil, fmt.Errorf("terragrunt run: %w", err)
 	}
 

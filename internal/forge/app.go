@@ -17,6 +17,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/mirceanton/gruntled/internal/reason"
 )
 
 // installationToken lets the App act on the repo for an hour.
@@ -31,7 +33,7 @@ type installationToken struct {
 func (g *GitHub) signIn(ctx context.Context) (string, error) {
 	key, err := os.ReadFile(g.config.KeyFile)
 	if err != nil {
-		return "", err
+		return "", reason.Wrap("the GitHub App's key can't be read", err)
 	}
 	if g.token.value != "" && time.Until(g.token.expires) > 10*time.Minute && bytes.Equal(g.token.key, key) {
 		return g.token.value, nil
@@ -39,7 +41,7 @@ func (g *GitHub) signIn(ctx context.Context) (string, error) {
 
 	app, err := appToken(g.config.AppID, key, time.Now())
 	if err != nil {
-		return "", fmt.Errorf("%s: %w", g.config.KeyFile, err)
+		return "", reason.Wrap("the GitHub App's key can't be used", err)
 	}
 	var installation struct{ ID int64 }
 	if err := g.send(ctx, http.MethodGet, "/repos/"+g.config.Repo+"/installation", app, nil, &installation); err != nil {
@@ -57,7 +59,7 @@ func (g *GitHub) signIn(ctx context.Context) (string, error) {
 		return "", err
 	}
 	if created.Token == "" {
-		return "", errors.New("GitHub sent no installation token")
+		return "", reason.New("GitHub sent no installation token")
 	}
 	g.token = installationToken{created.Token, created.ExpiresAt, key}
 	return created.Token, nil

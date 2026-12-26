@@ -4,16 +4,21 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/mirceanton/gruntled/internal/disk"
 	"github.com/mirceanton/gruntled/internal/server"
 	"github.com/mirceanton/gruntled/test/github"
 )
@@ -114,6 +119,12 @@ func (e *environment) start(t *testing.T) (stop func()) {
 	})
 	t.Cleanup(func() {
 		stop()
+		// The log can be public.
+		for _, private := range []string{filepath.Dir(e.work), e.github.URL, "infrastructure/", github.RemoteText, "fatal:", "error: "} {
+			if strings.Contains(e.log.String(), private) {
+				t.Errorf("the log contains %q", private)
+			}
+		}
 		for name, text := range map[string]string{"GitHub": e.github.Received(), "the log": e.log.String()} {
 			if strings.Contains(text, marker) {
 				t.Errorf("%s contains the marker:\n%s", name, text)
@@ -346,9 +357,9 @@ func TestTerragruntEnvironment(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Two versions, the plan, finding the units and showing one plan.
-	if len(files) != 5 {
-		t.Errorf("got %d calls, want 5: %v", len(files), files)
+	// Two versions before the plan and again during it, the plan, finding the units and showing one plan.
+	if len(files) != 7 {
+		t.Errorf("got %d calls, want 7: %v", len(files), files)
 	}
 	for _, file := range files {
 		data, err := os.ReadFile(file)
@@ -489,6 +500,21 @@ func TestLeftoversOfKilledGit(t *testing.T) {
 		}},
 		{"empty config", func() { write(t, filepath.Join(repo, "config"), "") }},
 		{"broken config", func() { write(t, filepath.Join(repo, "config"), "[core") }},
+		{"empty objects", func() {
+			// Every object, so it includes those of main and of pull requests.
+			err := filepath.WalkDir(filepath.Join(repo, "objects"), func(path string, entry fs.DirEntry, err error) error {
+				if err != nil || entry.IsDir() {
+					return err
+				}
+				if err := os.Chmod(path, 0o600); err != nil {
+					return err
+				}
+				return os.Truncate(path, 0)
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+		}},
 		{"half-created repo", func() {
 			if err := os.RemoveAll(repo); err != nil {
 				t.Fatal(err)
@@ -619,69 +645,254 @@ func TestPullRequestThatCanNeverBeCheckedOut(t *testing.T) {
 	}
 }
 
-// A problem on this machine says nothing about the pull request.
+// A problem on this machine says nothing about the pull request, however long it lasts.
 func TestLocalProblemsAreRetried(t *testing.T) {
-	for _, test := range []struct {
-		name string
-		// fail makes checkouts of a pull request's commit fail until repair is called.
-		fail func(t *testing.T, e *environment, commit string) (repair func())
-	}{
-		{"unwritable volume", func(t *testing.T, e *environment, _ string) func() {
-			if err := os.MkdirAll(filepath.Join(e.work, "plan", "file"), 0o700); err != nil {
+	unusable := func(dir func(*environment) string) func(*testing.T, *environment) func() {
+		return func(t *testing.T, e *environment) func() {
+			path := dir(e)
+			if err := os.MkdirAll(path, 0o700); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.Mkdir(filepath.Join(e.work, "repo.git"), 0o700); err != nil {
+			if err := os.Chmod(path, 0o500); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.Chmod(e.work, 0o500); err != nil {
-				t.Fatal(err)
-			}
-			repair := func() { _ = os.Chmod(e.work, 0o700) }
+			repair := func() { _ = os.Chmod(path, 0o700) }
 			t.Cleanup(repair)
 			return repair
-		}},
-		// The pull request doesn't fit, but main alone does.
-		{"full disk", func(t *testing.T, e *environment, commit string) func() {
-			real, err := exec.LookPath("git")
+		}
+	}
+	missing := func(tool string) func(*testing.T, *environment) func() {
+		return func(t *testing.T, e *environment) func() {
+			path := filepath.Join(filepath.Dir(e.work), "bin", tool)
+			script, err := os.ReadFile(path)
 			if err != nil {
 				t.Fatal(err)
 			}
-			bin := t.TempDir()
-			full := filepath.Join(bin, "full")
-			write(t, full, "")
-			script := fmt.Sprintf(`#!/bin/sh
-case "$*" in
-  *"worktree add"*)
-    for merged; do :; done
-    if [ -e %q ] && [ "$(%q -C %q show --no-patch --format=%%s "$merged")" = "Merge %s" ]; then
-      echo "error: unable to write file infrastructure/network/plan.json" >&2
-      exit 128
-    fi
-    ;;
-esac
-exec %q "$@"
-`, full, real, filepath.Join(e.work, "repo.git"), commit, real)
-			if err := os.WriteFile(filepath.Join(bin, "git"), []byte(script), 0o700); err != nil {
-				t.Fatal(err)
+			replace := func(script string) {
+				// A running script can't be overwritten.
+				if err := errors.Join(os.WriteFile(path+".new", []byte(script), 0o700), os.Rename(path+".new", path)); err != nil {
+					t.Fatal(err)
+				}
 			}
-			t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
-			return func() { _ = os.Remove(full) }
+			replace("#!/bin/sh\nexit 127\n")
+			return func() { replace(string(script)) }
+		}
+	}
+	for _, test := range []struct {
+		name string
+		// fail breaks something until repair is called.
+		fail func(t *testing.T, e *environment) (repair func())
+	}{
+		{"work", unusable(func(e *environment) string { return e.work })},
+		{"results", unusable(func(e *environment) string { return e.results })},
+		{"scratch", unusable(func(e *environment) string { return filepath.Join(filepath.Dir(e.work), "scratch") })},
+		{"cache", unusable(func(e *environment) string { return filepath.Join(filepath.Dir(e.work), "cache") })},
+		{"terragrunt", missing("terragrunt")},
+		{"tofu", missing("tofu")},
+		{"full volume", func(t *testing.T, e *environment) func() {
+			fill(t, func(string) bool { return true })
+			return func() { fill(t, func(string) bool { return false }) }
 		}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			e := setUp(t)
 			commit := e.open(t, 1)
-			repair := test.fail(t, e, commit)
+			repair := test.fail(t, e)
 			e.start(t)
-			eventually(t, "two attempts", func() bool { return strings.Count(e.log.String(), "could not update") > 1 })
-			if runs := e.runs(t); len(runs) > 0 || strings.Contains(e.log.String(), backingOff) {
-				t.Errorf("got runs %v and log\n%s", runs, e.log)
+			eventually(t, "many attempts", func() bool { return strings.Count(e.log.String(), "could not update") > 7 })
+			if len(e.github.Checks(commit)) > 0 || strings.Contains(e.log.String(), backingOff) {
+				t.Errorf("got checks %v and log\n%s", e.github.Checks(commit), e.log)
 			}
 			repair()
 			if check := e.check(t, commit); check.Conclusion != "success" {
 				t.Errorf("got check %+v", check)
 			}
+			if runs := e.runs(t); len(runs) != 1 {
+				t.Errorf("got runs %v, want one", runs)
+			}
 		})
+	}
+}
+
+var full atomic.Pointer[func(dir string) bool]
+
+func init() {
+	real := disk.Free
+	disk.Free = func(dir string) (uint64, error) {
+		if isFull := full.Load(); isFull != nil && (*isFull)(dir) {
+			return 0, nil
+		}
+		return real(dir)
+	}
+}
+
+// fill makes volumes look full until the test ends.
+func fill(t *testing.T, isFull func(dir string) bool) {
+	t.Helper()
+	full.Store(&isFull)
+	t.Cleanup(func() { full.Store(nil) })
+}
+
+// These start only once a pull request is being planned, so it could be to blame. They are tried again, but not forever.
+func TestProblemsDuringAPlan(t *testing.T) {
+	// shim replaces git with a script that runs commands for one of its subcommands.
+	shim := func(subcommand, commands string) func(*testing.T, *environment) {
+		return func(t *testing.T, e *environment) {
+			real, err := exec.LookPath("git")
+			if err != nil {
+				t.Fatal(err)
+			}
+			script := fmt.Sprintf("#!/bin/sh\nif [ -e %q ]; then case \"$*\" in *%q*) %s ;; esac; fi\nexec %q \"$@\"\n",
+				filepath.Join(e.calls, "broken"), subcommand, commands, real)
+			if err := os.WriteFile(filepath.Join(filepath.Dir(e.work), "bin", "git"), []byte(script), 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	nothing := func(*testing.T, *environment) {}
+	for _, test := range []struct {
+		name string
+		// Before the plan, prepare makes git fail, or broken makes the stand-in for Terragrunt fail, as long as broken exists.
+		prepare func(*testing.T, *environment)
+		broken  string
+	}{
+		{"git was killed", shim("worktree add", "kill -9 $$"), ""},
+		{"a child of git was killed", shim("worktree add", "exit 137"), ""},
+		{"Terragrunt was killed", nothing, "kill -9 $$"},
+		{"the volume filled up", func(t *testing.T, e *environment) {
+			fill(t, func(string) bool { return exists(filepath.Join(e.calls, "full")) })
+		}, `touch "$calls/full"; sleep 0.2; rm "$calls/full"; exit 1`},
+	} {
+		for _, lasting := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, lasting: %t", test.name, lasting), func(t *testing.T) {
+				e := setUp(t)
+				test.prepare(t, e)
+				broken := filepath.Join(e.calls, "broken")
+				write(t, broken, test.broken)
+				commit := e.open(t, 1)
+				e.start(t)
+				eventually(t, "an attempt", func() bool { return strings.Contains(e.log.String(), "could not update") })
+				if len(e.github.Checks(commit)) > 0 {
+					t.Error("the pull request was blamed right away")
+				}
+				want := "failure"
+				if !lasting {
+					want = "success"
+					if err := os.Remove(broken); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if check := e.check(t, commit); check.Conclusion != want {
+					t.Errorf("got %s, want %s", check.Conclusion, want)
+				}
+				if runs := e.runs(t); len(runs) != 1 {
+					t.Errorf("got runs %v, want one", runs)
+				}
+			})
+		}
+	}
+}
+
+// Names in a pull request must not decide who is to blame.
+func TestMisleadingFileName(t *testing.T) {
+	e := setUp(t)
+	e.github.Checkout(t, "misleading")
+	commit := e.github.PushFile(t, "infrastructure/out of memory/unable to write/No space left on device/"+strings.Repeat("x", 300))
+	e.github.SetPullRequest(1, commit)
+	e.start(t)
+	if check := e.check(t, commit); check.Conclusion != "failure" {
+		t.Errorf("got check %+v", check)
+	}
+	if strings.Contains(e.log.String(), "could not update") {
+		t.Error("it was tried more than once")
+	}
+}
+
+// Everything but the download of commits works.
+func TestPollingBacksOffWithoutPacks(t *testing.T) {
+	for _, status := range []int{http.StatusInternalServerError, http.StatusTooManyRequests} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			e := setUp(t)
+			e.github.RefusePacks(status)
+			commit := e.open(t, 1)
+			e.start(t)
+			eventually(t, "polling to slow down", func() bool { return strings.Contains(e.log.String(), backingOff) })
+			e.github.RefusePacks(0)
+			e.check(t, commit)
+			details, err := os.ReadFile(filepath.Join(e.work, "last-problem.txt"))
+			if err != nil || !strings.Contains(string(details), fmt.Sprint(status)) {
+				t.Errorf("the details don't say why: %v\n%s", err, details)
+			}
+		})
+	}
+}
+
+// If git has a problem of its own, fetching everything again and again doesn't help.
+func TestBrokenGitFetchesNothing(t *testing.T) {
+	e := setUp(t)
+	real, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := fmt.Sprintf("#!/bin/sh\ncase \"$*\" in *is-bare-repository*) exit 128 ;; esac\nexec %q \"$@\"\n", real)
+	if err := os.WriteFile(filepath.Join(filepath.Dir(e.work), "bin", "git"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	commit := e.open(t, 1)
+	e.start(t)
+	time.Sleep(2 * time.Second)
+	if packs := strings.Count(e.github.Received(), "command=fetch"); packs > 0 {
+		t.Errorf("commits were fetched %d times", packs)
+	}
+	if attempts := strings.Count(e.log.String(), "could not update"); attempts == 0 || attempts > 8 {
+		t.Errorf("got %d attempts in 2 seconds, want fewer and fewer", attempts)
+	}
+	if len(e.github.Checks(commit)) > 0 {
+		t.Error("the pull request was blamed")
+	}
+}
+
+func TestForeignWorkDirectory(t *testing.T) {
+	for _, name := range []string{"plan", "repo.git"} {
+		t.Run(name, func(t *testing.T) {
+			e := setUp(t)
+			file := filepath.Join(e.work, name, "precious")
+			write(t, file, "")
+			e.open(t, 1)
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			if err := server.Run(ctx, e.log); err == nil || !strings.Contains(err.Error(), "GRUNTLED_WORK_DIR") {
+				t.Errorf("got error %v", err)
+			}
+			if !exists(file) {
+				t.Error("a file that gruntled didn't create was deleted")
+			}
+		})
+	}
+}
+
+func TestBranchSetting(t *testing.T) {
+	e := setUp(t)
+	t.Setenv("GRUNTLED_BRANCH", "tmp_release/1.0")
+	e.github.Checkout(t, "tmp_release/1.0")
+	e.unit(t, "only-in-release", create)
+	e.github.Push(t)
+	e.github.Checkout(t, "into-main")
+	ignored := e.github.Push(t)
+	e.github.SetPullRequest(1, ignored)
+	e.github.Checkout(t, "into-release")
+	for number := range 2 {
+		commit := e.github.Push(t)
+		e.github.SetPullRequestInto("tmp_release/1.0", number+2, commit)
+		if number == 0 {
+			e.start(t)
+		}
+		if check := e.check(t, commit); !strings.Contains(check.Output.Summary, "`only-in-release` | changes") {
+			t.Errorf("the plan doesn't cover the branch:\n%s", check.Output.Summary)
+		}
+	}
+	if len(e.github.Checks(ignored)) > 0 {
+		t.Error("a pull request into main was planned")
 	}
 }
 
@@ -723,6 +934,7 @@ func TestInvalidConfiguration(t *testing.T) {
 	setUp(t)
 	for name, value := range map[string]string{
 		"GRUNTLED_REPO": "", "GRUNTLED_GITHUB_APP_ID": "", "GRUNTLED_PUBLIC_URL": "gruntled.example.invalid", "GRUNTLED_POLL_INTERVAL": "0s",
+		"GRUNTLED_BRANCH": "not a branch",
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Setenv(name, value)

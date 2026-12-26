@@ -71,6 +71,7 @@ type Server struct {
 	down     bool
 	stalled  bool
 	loseNext bool
+	packs    int
 	pulls    []pull
 	checks   []Check
 	received bytes.Buffer
@@ -164,6 +165,16 @@ func (s *Server) SetDown(down bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.down = down
+}
+
+// RemoteText is in the answers of a git remote that refuses to send packs.
+const RemoteText = "text-from-the-remote"
+
+// RefusePacks makes the git remote answer only requests for commits with an HTTP status, or send them again if it is 0.
+func (s *Server) RefusePacks(status int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.packs = status
 }
 
 // StallGit makes the git remote accept requests without ever answering them, or answer again.
@@ -392,8 +403,16 @@ func (s *Server) withGitCredentials(next http.Handler) http.Handler {
 			return
 		}
 		s.mu.Lock()
-		stalled := s.stalled
+		stalled, packs := s.stalled, s.packs
 		s.mu.Unlock()
+		if packs != 0 && r.Method == http.MethodPost {
+			body, err := io.ReadAll(r.Body)
+			if err != nil || bytes.Contains(body, []byte("command=fetch")) {
+				http.Error(w, RemoteText, packs)
+				return
+			}
+			r.Body = io.NopCloser(bytes.NewReader(body))
+		}
 		if stalled {
 			<-r.Context().Done()
 			return

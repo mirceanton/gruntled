@@ -118,6 +118,8 @@ Both containers use the same image.
 /data/work/repo.git                bare clone
 /data/work/apply/                  apply checkout, kept until the run is resolved
 /data/work/plan/                   plan checkout, replaced each run
+/data/work/last-problem.txt        details of the server's last problem, private
+/data/work/.gruntled               says that gruntled created the files above and can delete them
 /data/cache/providers              provider cache
 /data/state/last-applied.json      last commit applied successfully
 /data/state/blocked.json           present when applies are blocked
@@ -133,6 +135,9 @@ SIGKILL or a power cut. Memory-backed scratch limits that to the life of the con
 on disk until someone deletes it.
 
 Mount only `/data/results` into the UI container.
+
+The server stops with an error if the work directory has a `repo.git`, `plan` or `last-problem.txt`, but no `.gruntled`,
+because it would delete someone else's files.
 
 ### Deployment
 
@@ -168,6 +173,8 @@ published, without another build. Pull requests run every step except publishing
 |---|---|
 | `terragrunt` | Runs commands, reads the report, plan JSON and dependency graph |
 | `process` | Runs commands so that nothing they start outlives them |
+| `disk` | Says how much space is left |
+| `reason` | Keeps the public reason of an error apart from its private details |
 | `git` | Reads the commit that is checked out, fetches commits and checks out merges |
 | `result` | Classifies units, counts changes, sets the risk level, builds the public summary |
 | `store` | Writes and prunes run directories, and owns their layout |
@@ -240,12 +247,29 @@ Comparing `main` with the *last successful apply*, not the previous commit, mean
 8. Write `summary.json`, then update the check and comment.
 
 A commit is planned once. The run records on disk say which commits are done, so a restart repeats nothing except an
-interrupted plan. If the commit can't be fetched, the secrets can't be read or there is another problem on the server's
-side, such as a full disk, no run is recorded and the next poll tries again. If only the PR's own merge can't be checked
-out, for example because of a file name that is too long, the run fails like one with a merge conflict.
+interrupted plan.
+
+A plan can also fail because of the server. The two are told apart without looking at error texts, because a PR controls
+some of them:
+
+- **Before each plan**, the server checks itself with nothing from the PR: it writes to its directories, looks for at least
+  1 MiB of free space on each volume and runs the tools. If that fails, no run is recorded and the next poll tries again,
+  for as long as it takes. The same goes for secrets that can't be read.
+- **When a checkout fails**, git's exit code says whether it, or a process it started, was killed. Otherwise the server
+  looks for damage in its clone, checks out `main` alone and compares the size of the PR's files with the free space. If
+  all of that is fine, the PR is to blame, for example because of a file name that is too long.
+  If `main` alone fails, no PR is to blame, so the commit is tried again for as long as it takes.
+- **When a plan doesn't cover every unit**, the server may be to blame if Terragrunt was killed, a volume ran out of space
+  during the plan, or the server's check of itself fails now. If not, the PR is to blame.
+- If the PR is to blame, the run fails and is posted, and isn't repeated.
+- If the server may be to blame, no run is recorded and the commit is tried again. A PR can cause these problems too, for
+  example with a huge file, so a commit gets 5 attempts. The waits between them start at the poll interval and double, up
+  to 15 minutes. The last attempt counts as the PR's own failure. The attempts are counted in memory.
+
+If OpenTofu is killed but Terragrunt isn't, Terragrunt reports a failed unit, and that is the PR's failure.
 
 A fetch stops when nothing arrives for 30 seconds, and in any case after 5 minutes. Before each fetch, the server removes
-what a git that was killed left in its clone, such as lock files, and replaces a clone that isn't usable.
+what a git that was killed left in its clone, such as lock files. After a failure it replaces a clone that is damaged.
 
 Plans don't lock, so they can't leave a stale lock behind. After an apply changes `main`, open PRs are planned again.
 
@@ -411,6 +435,7 @@ Applies post a check on the `main` commit. Failed units never include the error 
 | Threat | Protection | Remaining risk |
 |---|---|---|
 | Plan contents reach public GitHub | `PublicSummary` type; the CLI prints only the summary unless it writes to a terminal or full output is requested | Unit names and counts are public |
+| Private data reaches the server's own log | For an error, it says only a fixed reason. The details, which can include file names, URLs and what git or GitHub said, go to `last-problem.txt` | None known |
 | A fork PR runs code with credentials | Forks are never checked out or planned | None from this path |
 | A same-repo PR runs malicious code | Only collaborators and bots can push branches; Renovate's 3-day release age | A bad provider version runs with real credentials during a plan |
 | Terragrunt reads the GitHub App key | The child process gets only the Terragrunt secrets | Same user and container, so malicious code could still read the file |
@@ -437,8 +462,8 @@ Applies post a check on the `main` commit. Failed units never include the error 
 | All apply attempts fail | Alert once. The next push or schedule tries again |
 | State can't be saved | No retry. Write `blocked.json`, keep the checkout, alert |
 | Lock held by someone else | Counts as a failed attempt, so it retries |
-| GitHub unavailable | Keep the result on disk and post it later, unless the PR has been closed or has a new commit. Polling backs off, up to 15 minutes. A problem with one PR or on the server itself doesn't slow polling down |
-| Volume full | Start no new runs, and alert |
+| GitHub unavailable | Keep the result on disk and post it later, unless the PR has been closed or has a new commit. Polling backs off, up to 15 minutes. A commit that can't be downloaded counts as GitHub being unavailable, unless GitHub says that it doesn't exist or the download is only too slow. A problem with one PR or on the server itself doesn't slow polling down |
+| Volume full | Start no new runs, and alert. Section 5 says what happens to a plan that was running |
 
 Default retries are 3 attempts, waiting 1 minute and then 2, doubling up to 15 minutes. A newer push replaces a waiting retry.
 
@@ -482,7 +507,7 @@ All variables use the `GRUNTLED_` prefix.
 |---|---|---|
 | `REPO` | required | `owner/name` |
 | `GITHUB_APP_ID` | required | ID of the GitHub App. Its key is a secret, see section 8 |
-| `BRANCH` | `main` | Branch to apply |
+| `BRANCH` | `main` | Branch to apply, and that PRs must target to be planned. Elsewhere, this document calls it `main` |
 | `WORKING_DIR` | `infrastructure` | Where Terragrunt runs |
 | `INFRA_PATHS` | `root.hcl,infrastructure/**` | Paths that trigger runs |
 | `POLL_INTERVAL` | `1m` | GitHub polling |

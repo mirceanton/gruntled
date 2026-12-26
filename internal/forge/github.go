@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/mirceanton/gruntled/internal/git"
+	"github.com/mirceanton/gruntled/internal/reason"
 	"github.com/mirceanton/gruntled/internal/result"
 )
 
@@ -65,7 +67,7 @@ func (g *GitHub) ListPullRequests(ctx context.Context) ([]PullRequest, error) {
 		for _, pr := range found {
 			// The hash is passed to git, so it must not be anything else.
 			if !commitHash.MatchString(pr.Head.SHA) {
-				return nil, fmt.Errorf("GitHub sent an invalid commit for pull request %d", pr.Number)
+				return nil, reason.New("GitHub sent an invalid commit")
 			}
 			// A fork that has been deleted has no repo.
 			own := pr.Head.Repo != nil && pr.Base.Repo != nil && pr.Head.Repo.ID != 0 && pr.Head.Repo.ID == pr.Base.Repo.ID
@@ -85,10 +87,24 @@ func (g *GitHub) Fetch(ctx context.Context, dir, branch, commit string) error {
 	}
 	header := "Authorization: Basic " + base64.StdEncoding.EncodeToString([]byte("x-access-token:"+token))
 	err = git.Fetch(ctx, dir, g.config.GitURL, header, branch, commit)
-	if err != nil && ctx.Err() == nil && git.Reach(ctx, g.config.GitURL, header, branch) != nil {
-		return fmt.Errorf("%w: %w", ErrUnavailable, err)
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, git.ErrRemote):
+		return unavailable(err)
+	case errors.Is(err, git.ErrMissing):
+		return reason.Wrap("GitHub doesn't have the commit", err)
+	case errors.Is(err, git.ErrSlow):
+		return reason.Wrap("fetching the commit took too long", err)
+	case errors.Is(err, git.ErrDamaged):
+		return reason.Wrap("the clone was damaged and will be fetched again", err)
+	default:
+		return reason.Wrap("the clone can't be updated", err)
 	}
-	return err
+}
+
+func unavailable(err error) error {
+	return reason.Wrap("GitHub is unavailable", fmt.Errorf("%w: %w", ErrUnavailable, err))
 }
 
 // SetCheck implements Forge.
@@ -184,7 +200,7 @@ func (g *GitHub) send(ctx context.Context, method, path, token string, body, out
 	request.Header.Set("X-GitHub-Api-Version", "2022-11-28")
 	response, err := g.client.Do(request)
 	if err != nil {
-		return fmt.Errorf("%w: %w", ErrUnavailable, err)
+		return unavailable(err)
 	}
 	defer func() { _ = response.Body.Close() }()
 	if response.StatusCode >= 300 {
@@ -195,15 +211,15 @@ func (g *GitHub) send(ctx context.Context, method, path, token string, body, out
 		_ = json.NewDecoder(io.LimitReader(response.Body, 1<<16)).Decode(&problem)
 		err := fmt.Errorf("%s %s: %s %s", method, request.URL.Path, response.Status, problem.Message)
 		if response.StatusCode >= 500 || rateLimited(response) {
-			err = fmt.Errorf("%w: %w", ErrUnavailable, err)
+			return unavailable(err)
 		}
-		return err
+		return reason.Wrap(fmt.Sprintf("GitHub refused a request with status %d", response.StatusCode), err)
 	}
 	if out == nil {
 		return nil
 	}
 	if err := json.NewDecoder(response.Body).Decode(out); err != nil {
-		return fmt.Errorf("%w: %s %s: %w", ErrUnavailable, method, request.URL.Path, err)
+		return unavailable(fmt.Errorf("%s %s: %w", method, request.URL.Path, err))
 	}
 	return nil
 }

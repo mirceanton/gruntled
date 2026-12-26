@@ -8,7 +8,8 @@ import (
 	"github.com/mirceanton/gruntled/internal/result"
 )
 
-// ErrUnavailable means that GitHub can't be used at the moment. Other errors concern one request or this machine.
+// ErrUnavailable means that GitHub can't be used at the moment. Other errors concern one request or this machine. All of
+// them can contain private details, so publish only their reason.
 var ErrUnavailable = errors.New("GitHub is unavailable")
 
 // Forge is a repo on GitHub, or on something like it. Nothing here may accept error text, resource names or plan

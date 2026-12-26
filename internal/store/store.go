@@ -126,6 +126,9 @@ func FindPlan(root string, pr PullRequest) (*Run, error) {
 	return nil, nil
 }
 
+// Discard deletes a run that hasn't finished, as if it had never started.
+func (r *Run) Discard() error { return os.RemoveAll(r.Dir) }
+
 // Commit returns the short hash of the run's commit, or nothing if no commit matches.
 func (r *Run) Commit() string { return r.record.Commit }
 

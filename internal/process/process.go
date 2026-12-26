@@ -2,6 +2,7 @@
 package process
 
 import (
+	"errors"
 	"os/exec"
 	"syscall"
 	"time"
@@ -14,6 +15,18 @@ func Run(cmd *exec.Cmd) error {
 		killGroup(cmd.Process.Pid)
 	}
 	return err
+}
+
+// Killed reports whether a command failed because it, or one that it started, was killed by a signal. That can happen to
+// any command, for example when the machine runs out of memory.
+func Killed(err error) bool {
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) {
+		return false
+	}
+	// A shell, and git too, exits with 128 plus the signal that killed its child.
+	const signals = 64
+	return !exit.Exited() || exit.ExitCode() > 128 && exit.ExitCode() <= 128+signals
 }
 
 // killGroup kills what is left of a process group and waits until it is gone.
