@@ -56,7 +56,7 @@ func TestReadReport(t *testing.T) {
 }
 
 // All of these were seen to leave units out with Terragrunt 1.2.0, or belong to a setting that does.
-func TestWithoutUnitSelection(t *testing.T) {
+func TestWithoutCoverageSettings(t *testing.T) {
 	kept := []string{"PATH=/bin", "TF_CLI_ARGS_plan=-parallelism=3", "TG_PARALLELISM=2", "TG_PROVIDER_CACHE=true", "TG_FILTERED=1", "FILTER=1"}
 	dropped := []string{
 		"TG_FILTER=!./dns", "TG_FILTER_AFFECTED=true", "TG_FILTERS_FILE=filters", "TG_NO_FILTERS_FILE=false",
@@ -67,8 +67,10 @@ func TestWithoutUnitSelection(t *testing.T) {
 		"TERRAGRUNT_EXCLUDE_DIR=dns", "TERRAGRUNT_INCLUDE_DIR=network", "TERRAGRUNT_EXCLUDES_FILE=excludes",
 		"TERRAGRUNT_QUEUE_INCLUDE_UNITS_READING=a.tf", "TERRAGRUNT_MODULES_THAT_INCLUDE=root.hcl",
 		"TERRAGRUNT_WORKING_DIR=network", "TERRAGRUNT_CONFIG=other.hcl",
+		"TG_SOURCE=/old", "TG_SOURCE_MAP=git::x=/old", "TERRAGRUNT_SOURCE=/old", "TERRAGRUNT_SOURCE_MAP=git::x=/old",
+		"TG_CAS_OFFLINE=true", "TG_CAS_PROBE_TTL=24h", "TF_DATA_DIR=/old",
 	}
-	if got := withoutUnitSelection(append(slices.Clone(dropped), kept...)); !slices.Equal(got, kept) {
+	if got := withoutCoverageSettings(append(slices.Clone(dropped), kept...)); !slices.Equal(got, kept) {
 		t.Errorf("got %q, want %q", got, kept)
 	}
 }

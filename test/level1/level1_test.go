@@ -511,11 +511,14 @@ func (r *planRun) logPointer(t *testing.T) string {
 	return "gruntled: some units are unknown, details are in the private log of run " + filepath.Base(r.dir(t)) + "\n"
 }
 
-// checkScratch checks that the plan's files are gone. Plan JSON holds sensitive values in plain text.
+// checkScratch checks that the plan's files and downloads are gone. Plan JSON holds sensitive values in plain text.
 func (r *planRun) checkScratch(t *testing.T) {
 	t.Helper()
 	if left, err := os.ReadDir(r.scratch); err != nil || len(left) > 0 {
 		t.Errorf("plan files were not deleted: %v %v", left, err)
+	}
+	if left, _ := filepath.Glob(filepath.Join(r.cmd.Dir, "infrastructure/.terragrunt-cache/gruntled-*")); len(left) > 0 {
+		t.Errorf("downloads were not deleted: %v", left)
 	}
 }
 

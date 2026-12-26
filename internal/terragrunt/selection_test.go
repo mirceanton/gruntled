@@ -1,7 +1,9 @@
 package terragrunt
 
 import (
+	"bytes"
 	"fmt"
+	"io"
 	"maps"
 	"os"
 	"path/filepath"
@@ -43,7 +45,7 @@ func TestScanDisk(t *testing.T) {
 		name          string
 		entries       []string
 		units, stacks []string
-		// What the problem with each directory or link must mention.
+		// What the problem with each directory must mention.
 		problems map[string]string
 	}{
 		{name: "units and stacks", entries: []string{
@@ -69,11 +71,11 @@ func TestScanDisk(t *testing.T) {
 		{name: "linked unit", entries: []string{"../real/terragrunt.hcl", "a -> ../real"}, problems: map[string]string{"a": linked}},
 		{name: "linked stack", entries: []string{"../real/terragrunt.stack.hcl", "a -> ../real"}, problems: map[string]string{"a": linked}},
 		{name: "linked JSON unit", entries: []string{"../real/terragrunt.hcl.json", "a -> ../real"}, problems: map[string]string{"a": linked}},
-		{name: "unit deep in a linked directory", entries: []string{"../real/x/y/terragrunt.hcl", "d/a -> ../../real"}, problems: map[string]string{"d/a": linked}},
+		{name: "unit deep in a linked directory", entries: []string{"../real/x/y/terragrunt.hcl", "d/a -> ../../real"}, problems: map[string]string{"d": "d/a is a link"}},
 		{name: "unit behind nested links", entries: []string{
-			"../far/x/terragrunt.hcl", "../real/y/next -> ../../far", "a -> ../real"}, problems: map[string]string{"a": linked}},
+			"../far/x/terragrunt.hcl", "../real/y/next -> ../../far", "a -> ../real"}, problems: map[string]string{".": "a is a link"}},
 		{name: "link to a unit that is also here", entries: []string{"b/terragrunt.hcl", "a -> b"}, units: []string{"b"}, problems: map[string]string{"a": linked}},
-		{name: "link to a parent", entries: []string{"b/terragrunt.hcl", "b/up -> .."}, units: []string{"b"}, problems: map[string]string{"b/up": linked}},
+		{name: "link to a parent", entries: []string{"b/terragrunt.hcl", "b/up -> .."}, units: []string{"b"}, problems: map[string]string{"b": "b/up is a link"}},
 		{name: "linked file", entries: []string{"../real.hcl", "a/terragrunt.hcl -> ../../real.hcl"}, units: []string{"a"}},
 
 		{name: "linked module", entries: []string{"../module/main.tf", "a/module -> ../../module", "a/terragrunt.hcl"}, units: []string{"a"}},
@@ -81,14 +83,18 @@ func TestScanDisk(t *testing.T) {
 		{name: "cache in a linked directory", entries: []string{"../real/.terragrunt-cache/terragrunt.hcl", "a -> ../real"}},
 		{name: "linked modules that link to each other", entries: []string{
 			"../x/main.tf", "../x/y -> ../y", "../y/x -> ../x", "../y/self -> .", "a -> ../x"}},
-		{name: "broken link", entries: []string{"a -> ../nowhere"}, problems: map[string]string{"a": broken}},
-		{name: "links that only lead to each other", entries: []string{"a -> b", "b -> a"}, problems: map[string]string{"a": broken, "b": broken}},
-		{name: "broken link in a linked directory", entries: []string{"../real/x -> nowhere", "a -> ../real"}, problems: map[string]string{"a": broken}},
+		{name: "broken link", entries: []string{"a -> ../nowhere"}, problems: map[string]string{".": "a is a link that " + broken}},
+		{name: "broken links in a unit", entries: []string{"a/terragrunt.hcl", "a/terragrunt.hcl.json", "a/secret.tfvars -> nowhere", "a/other -> nowhere"},
+			units: []string{"a"}, problems: map[string]string{"a": "a/other is a link that can't be followed, so there may be units behind it. Fix it or remove it: lstat"}},
+		{name: "broken link in a stack", entries: []string{"a/terragrunt.stack.hcl", "a/secret.tfvars -> nowhere"},
+			stacks: []string{"a"}, problems: map[string]string{"a": "a/secret.tfvars is a link"}},
+		{name: "links that only lead to each other", entries: []string{"a -> b", "b -> a"}, problems: map[string]string{".": broken}},
+		{name: "broken link in a linked directory", entries: []string{"../real/x -> nowhere", "a -> ../real"}, problems: map[string]string{".": "a is a link that " + broken}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			dir := tree(t, test.entries...)
 			start := time.Now()
-			disk, err := scanDisk(t.Context(), dir)
+			disk, err := scanDisk(t.Context(), dir, nil, io.Discard)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -121,7 +127,7 @@ func TestScanLinkedDirectory(t *testing.T) {
 	if err := os.Symlink(tree(t, "a/terragrunt.hcl"), link); err != nil {
 		t.Fatal(err)
 	}
-	disk, err := scanDisk(t.Context(), link)
+	disk, err := scanDisk(t.Context(), link, nil, io.Discard)
 	if err != nil || !slices.Equal(disk.units, []string{"a"}) {
 		t.Errorf("got units %q and error %v", disk.units, err)
 	}
@@ -136,18 +142,18 @@ func TestScanGivesUpOnHugeLinkedDirectory(t *testing.T) {
 	dir := tree(t, entries...)
 	defer func(old int) { linkedEntriesLimit = old }(linkedEntriesLimit)
 	linkedEntriesLimit = 10
-	disk, err := scanDisk(t.Context(), dir)
-	if err != nil || !strings.Contains(disk.problems["a"], "too many files") {
+	disk, err := scanDisk(t.Context(), dir, nil, io.Discard)
+	if err != nil || !strings.Contains(disk.problems["."], "too many files") {
 		t.Errorf("got problems %q and error %v", disk.problems, err)
 	}
 	linkedEntriesLimit = 20
-	if disk, err = scanDisk(t.Context(), dir); err != nil || len(disk.problems) > 0 {
+	if disk, err = scanDisk(t.Context(), dir, nil, io.Discard); err != nil || len(disk.problems) > 0 {
 		t.Errorf("got problems %q and error %v", disk.problems, err)
 	}
 }
 
 func TestScanUnitAndStackInOneDirectory(t *testing.T) {
-	_, err := scanDisk(t.Context(), tree(t, "a/terragrunt.hcl", "a/terragrunt.stack.hcl"))
+	_, err := scanDisk(t.Context(), tree(t, "a/terragrunt.hcl", "a/terragrunt.stack.hcl"), nil, io.Discard)
 	if err == nil || !strings.Contains(err.Error(), "a contains both terragrunt.hcl and terragrunt.stack.hcl") {
 		t.Errorf("got error %v", err)
 	}
@@ -174,5 +180,96 @@ func TestCheckConfigName(t *testing.T) {
 		if err != nil && (!strings.Contains(err.Error(), test.name) || strings.Contains(err.Error(), "secret-name")) {
 			t.Errorf("%s=%s: got error %v", test.name, test.value, err)
 		}
+	}
+}
+
+// Results are shared between links, but whether a link leads to too many files depends on the link.
+func TestScanCountsEntriesForEachLink(t *testing.T) {
+	entries := []string{"small/link -> ../../shared", "wide/link -> ../../wide", "../wide/shared -> ../shared"}
+	for i := range 6 {
+		entries = append(entries, fmt.Sprintf("../shared/%d", i), fmt.Sprintf("../wide/%d", i))
+	}
+	dir := tree(t, entries...)
+	defer func(old int) { linkedEntriesLimit = old }(linkedEntriesLimit)
+	linkedEntriesLimit = 10
+	disk, err := scanDisk(t.Context(), dir, nil, io.Discard)
+	if err != nil || len(disk.problems) != 1 || !strings.Contains(disk.problems["wide"], "too many files") {
+		t.Errorf("got problems %q and error %v", disk.problems, err)
+	}
+}
+
+// Two links into one loop must give the same answer, whichever is looked at first.
+func TestScanSharesLoops(t *testing.T) {
+	dir := tree(t, "a/link -> ../../x", "b/link -> ../../y", "../x/y -> ../y", "../y/x -> ../x", "../y/z/terragrunt.hcl")
+	disk, err := scanDisk(t.Context(), dir, nil, io.Discard)
+	if err != nil || len(disk.problems) != 2 {
+		t.Errorf("got problems %q and error %v", disk.problems, err)
+	}
+}
+
+func TestScanIsFastForSharedLinks(t *testing.T) {
+	var entries []string
+	for i := range 3000 {
+		entries = append(entries, fmt.Sprintf("../shared/%d/main.tf", i))
+	}
+	for i := range 300 {
+		// Half of the links lead to the folder through a directory of their own.
+		entries = append(entries, fmt.Sprintf("%d/terragrunt.hcl", i))
+		if i%2 == 0 {
+			entries = append(entries, fmt.Sprintf("%d/shared -> ../../shared", i))
+		} else {
+			entries = append(entries, fmt.Sprintf("%d/own -> ../../own/%d", i, i), fmt.Sprintf("../own/%d/shared -> ../../shared", i))
+		}
+	}
+	dir := tree(t, entries...)
+	start := time.Now()
+	disk, err := scanDisk(t.Context(), dir, nil, io.Discard)
+	if err != nil || len(disk.units) != 300 || len(disk.problems) > 0 {
+		t.Errorf("got %d units, problems %q and error %v", len(disk.units), disk.problems, err)
+	}
+	// Reading the folder again for each link takes far longer.
+	if took := time.Since(start); took > 5*time.Second {
+		t.Errorf("it took %v", took)
+	}
+}
+
+func TestScanMissingSubmodules(t *testing.T) {
+	dir := tree(t, "a/terragrunt.hcl", "sub/x", "../vendor/sub/x", "../vendor/y/z", "b/link -> ../../vendor", "c/link -> ../../vendor/sub", "d/link -> ../../vendor/y")
+	dir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// gruntled uses a relative path.
+	t.Chdir(filepath.Dir(dir))
+	disk, err := scanDisk(t.Context(), filepath.Base(dir), []string{
+		filepath.Join(dir, "sub"), filepath.Join(dir, "a/gone"), filepath.Join(dir, ".terraform/sub"), filepath.Join(dir, "../vendor/sub"),
+	}, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := slices.Sorted(maps.Keys(disk.problems)), []string{"a/gone", "b", "c", "sub"}; !slices.Equal(got, want) {
+		t.Errorf("got problems %q, want them for %q", disk.problems, want)
+	}
+	for name, problem := range disk.problems {
+		if !strings.Contains(problem, "git submodule update --init --recursive") {
+			t.Errorf("%s: got problem %q", name, problem)
+		}
+	}
+}
+
+// A path can be private, and errors are published.
+func TestScanErrorIsPrivate(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can read every directory")
+	}
+	dir := tree(t, "secret/file")
+	if err := os.Chmod(filepath.Join(dir, "secret"), 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(filepath.Join(dir, "secret"), 0o700) })
+	var log bytes.Buffer
+	_, err := scanDisk(t.Context(), dir, nil, &log)
+	if err == nil || strings.Contains(err.Error(), "secret") || !strings.Contains(log.String(), "secret") {
+		t.Errorf("got error %v and log %q", err, &log)
 	}
 }

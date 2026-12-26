@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -11,31 +12,34 @@ import (
 	"strings"
 )
 
-// Every run covers every unit, but Terragrunt has many settings that leave some out, and then its report and its list of
+// Every run covers every unit as its sources are now, but Terragrunt has many settings that leave some units out, and then its report and its list of
 // units often agree that those don't exist. gruntled removes the settings it knows, and looks for units itself in case
 // there are others.
 
-// unitSelection holds the Terragrunt variables that can change which units run, without their TG_ or TERRAGRUNT_ prefix.
+// coverageSettings holds the Terragrunt variables that can change which units run, or replace their sources with other or
+// older ones, without their TG_ or TERRAGRUNT_ prefix.
 // Some are deprecated or hidden from Terragrunt's help. They were tested with Terragrunt 1.2.0.
-var unitSelection = []string{
+var coverageSettings = []string{
 	"ALL", "CONFIG", "DISCOVERY_BOUNDARY", "FILTER", "FILTERS_FILE", "FILTER_AFFECTED", "GRAPH", "GRAPH_ROOT", "NO_FILTERS_FILE",
 	"NO_HIDDEN", "NO_STACK_GENERATE", "QUEUE_CONSTRUCT_AS", "QUEUE_EXCLUDES_FILE", "QUEUE_EXCLUDE_DIR", "QUEUE_EXCLUDE_EXTERNAL",
 	"QUEUE_INCLUDE_DIR", "QUEUE_INCLUDE_EXTERNAL", "QUEUE_INCLUDE_UNITS_READING", "QUEUE_STRICT_INCLUDE", "UNITS_THAT_INCLUDE",
 	"WORKING_DIR",
+	"SOURCE", "SOURCE_MAP", "CAS_OFFLINE", "CAS_PROBE_TTL",
 	// These exist only with the TERRAGRUNT_ prefix.
 	"EXCLUDES_FILE", "EXCLUDE_DIR", "IGNORE_EXTERNAL_DEPENDENCIES", "INCLUDE_DIR", "INCLUDE_EXTERNAL_DEPENDENCIES",
 	"MODULES_THAT_INCLUDE", "STRICT_INCLUDE",
 }
 
-// withoutUnitSelection returns an environment without the variables that can change which units run.
-func withoutUnitSelection(environment []string) []string {
+// withoutCoverageSettings returns an environment without those variables, and without TF_DATA_DIR, which can make OpenTofu
+// use modules that it installed in an earlier run.
+func withoutCoverageSettings(environment []string) []string {
 	return slices.DeleteFunc(slices.Clone(environment), func(variable string) bool {
 		name, _, _ := strings.Cut(variable, "=")
 		setting, found := strings.CutPrefix(name, "TG_")
 		if !found {
 			setting, found = strings.CutPrefix(name, "TERRAGRUNT_")
 		}
-		return found && slices.Contains(unitSelection, setting)
+		return found && slices.Contains(coverageSettings, setting) || name == "TF_DATA_DIR"
 	})
 }
 
@@ -65,70 +69,107 @@ func checkConfigName() error {
 const (
 	unitFile  = "terragrunt.hcl"
 	stackFile = "terragrunt.stack.hcl"
+	cacheDir  = ".terragrunt-cache"
 	// Terragrunt puts this file in every directory that it generates for a stack, including their subdirectories.
 	manifestFile = ".terragrunt-stack-manifest"
 )
+
+// CheckOutSubmodules says how to fix a missing submodule.
+const CheckOutSubmodules = "run git submodule update --init --recursive"
 
 // disk is what scanDisk found. All names are relative to the directory that Terragrunt runs in.
 type disk struct {
 	// units and stacks hold the directories that Terragrunt should find.
 	units, stacks []string
-	// problems says why units in a directory, or behind a link, can't be run or can't be ruled out.
+	// problems says why units in a directory can't be run or can't be ruled out. The names are published, but the texts
+	// are private. So a name must never be that of a file, or of a link to anything but a unit.
 	problems map[string]string
 }
 
-// scanDisk looks for units and stacks under dir. It skips the same directories as Terragrunt.
-func scanDisk(ctx context.Context, dir string) (disk, error) {
+func (d *disk) addProblem(name, problem string) {
+	if d.problems[name] != "" {
+		problem = d.problems[name] + "\n" + problem
+	}
+	d.problems[name] = problem
+}
+
+// scanDisk looks for units and stacks under dir. It skips the same directories as Terragrunt. missingSubmodules holds the
+// absolute paths of submodules that aren't checked out. The error is safe to publish. log is private and has the details.
+func scanDisk(ctx context.Context, dir string, missingSubmodules []string, log io.Writer) (disk, error) {
 	found := disk{problems: make(map[string]string)}
 	generated := make(map[string]bool)
+	skipped := make(map[string]string)
+	links := newLinkScanner(missingSubmodules)
 	// WalkDir doesn't follow dir itself if it is a link.
-	dir, err := filepath.EvalSymlinks(dir)
-	if err != nil {
-		return found, err
+	realDir, err := filepath.Abs(dir)
+	if err == nil {
+		realDir, err = filepath.EvalSymlinks(realDir)
 	}
-	err = filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
-		if err = errors.Join(err, ctx.Err()); err != nil {
-			return err
-		}
-		name, err := filepath.Rel(dir, path)
+	if err == nil {
+		err = filepath.WalkDir(realDir, func(path string, entry fs.DirEntry, err error) error {
+			if err = errors.Join(err, ctx.Err()); err != nil {
+				return err
+			}
+			name, err := filepath.Rel(realDir, path)
+			if err != nil {
+				return err
+			}
+			parent := filepath.Dir(name)
+			switch {
+			case ignoredDirectory(entry.Name()):
+				if entry.IsDir() {
+					return filepath.SkipDir
+				}
+			case entry.IsDir():
+			case entry.Name() == unitFile:
+				found.units = append(found.units, parent)
+			case entry.Name() == stackFile:
+				found.stacks = append(found.stacks, parent)
+			case entry.Name() == manifestFile:
+				generated[parent] = true
+			case isConfigFile(entry.Name()):
+				skipped[parent] = entry.Name()
+			case entry.Type()&fs.ModeSymlink != 0:
+				if problem, isUnit := links.check(ctx, path); isUnit {
+					found.addProblem(name, fmt.Sprintf("%s is a link %s", name, problem))
+				} else if problem != "" {
+					found.addProblem(parent, fmt.Sprintf("%s is a link %s", name, problem))
+				}
+			}
+			return nil
+		})
+	}
+	if err != nil {
+		fmt.Fprintln(log, err)
+		return found, fmt.Errorf("can't read every directory in %s", dir)
+	}
+	for _, path := range missingSubmodules {
+		name, err := filepath.Rel(realDir, path)
 		if err != nil {
-			return err
+			return found, errors.New("can't compare the paths of submodules")
 		}
-		parent := filepath.Dir(name)
-		switch {
-		case ignoredDirectory(entry.Name()):
-			if entry.IsDir() {
-				return filepath.SkipDir
-			}
-		case entry.IsDir():
-		case entry.Name() == unitFile:
-			found.units = append(found.units, parent)
-		case entry.Name() == stackFile:
-			found.stacks = append(found.stacks, parent)
-		case entry.Name() == manifestFile:
-			generated[parent] = true
-		case isConfigFile(entry.Name()):
-			found.problems[parent] = fmt.Sprintf("Terragrunt doesn't run %s: name it %s or %s, and write it in HCL.", entry.Name(), unitFile, stackFile)
-		case entry.Type()&fs.ModeSymlink != 0:
-			if problem := checkLink(ctx, path); problem != "" {
-				found.problems[name] = fmt.Sprintf("%s is a link %s", name, problem)
-			}
+		if filepath.IsLocal(name) && !containsIgnored(name) {
+			found.addProblem(name, fmt.Sprintf("%s is a submodule that isn't checked out, so there may be units in it: %s.", name, CheckOutSubmodules))
 		}
-		return nil
-	})
+	}
+	hasUnit := func(name string) bool {
+		return slices.Contains(found.units, name) || slices.Contains(found.stacks, name)
+	}
+	for name, file := range skipped {
+		// Terragrunt uses the right file if there is one, so the other doesn't matter.
+		if !hasUnit(name) {
+			found.addProblem(name, fmt.Sprintf("Terragrunt doesn't run %s: name it %s or %s, and write it in HCL.", file, unitFile, stackFile))
+		}
+	}
 	for name := range generated {
 		// Only no_validation in the stack file allows this.
-		if !generated[filepath.Dir(name)] && found.problems[name] == "" && !slices.Contains(found.units, name) && !slices.Contains(found.stacks, name) {
-			found.problems[name] = fmt.Sprintf("A stack generated this without a %s or %s, so Terragrunt doesn't run it: add one to its source.", unitFile, stackFile)
+		if !generated[filepath.Dir(name)] && skipped[name] == "" && !hasUnit(name) {
+			found.addProblem(name, fmt.Sprintf("A stack generated this without a %s or %s, so Terragrunt doesn't run it: add one to its source.", unitFile, stackFile))
 		}
 	}
 	for _, unit := range found.units {
 		if slices.Contains(found.stacks, unit) {
 			err = errors.Join(err, fmt.Errorf("%s contains both %s and %s: remove one of them", unit, unitFile, stackFile))
-		}
-		if !slices.Contains(found.stacks, unit) {
-			// Terragrunt uses the right file, so the other one doesn't matter.
-			delete(found.problems, unit)
 		}
 	}
 	return found, err
@@ -136,7 +177,7 @@ func scanDisk(ctx context.Context, dir string) (disk, error) {
 
 // ignoredDirectory reports whether Terragrunt never looks for units in directories with this name.
 func ignoredDirectory(name string) bool {
-	return name == ".git" || name == ".terraform" || name == ".terragrunt-cache"
+	return name == ".git" || name == ".terraform" || name == cacheDir
 }
 
 // isConfigFile reports whether a file is meant to be a unit or a stack, even if Terragrunt skips it because it is JSON or
@@ -146,61 +187,7 @@ func isConfigFile(name string) bool {
 	return name == unitFile || name == stackFile
 }
 
-// linkedEntriesLimit is how many files and directories to look at behind one link, which can lead to a whole disk.
-var linkedEntriesLimit = 100_000
-
-var errTooManyEntries = errors.New("too many files")
-
-// checkLink returns what is wrong with a link, or nothing if no unit or stack can be behind it. Terragrunt doesn't follow
-// links to directories.
-func checkLink(ctx context.Context, path string) string {
-	remaining := linkedEntriesLimit
-	found, err := hasConfigFile(ctx, path, make(map[string]bool), &remaining)
-	switch {
-	case errors.Is(err, errTooManyEntries):
-		return "to a directory with too many files to look for units in. Link to a smaller one, or remove the link."
-	case err != nil:
-		return fmt.Sprintf("that can't be followed, so there may be units behind it. Fix it or remove it: %v", err)
-	case found:
-		return "to a directory with units or stacks, which Terragrunt doesn't run. Replace the link with the directory itself."
-	}
-	return ""
-}
-
-// hasConfigFile reports whether a unit or a stack is in the directory that path leads to, at any depth and behind any
-// other link. It is false for a file. visited holds the directories that were looked at already.
-func hasConfigFile(ctx context.Context, path string, visited map[string]bool, remaining *int) (bool, error) {
-	path, err := filepath.EvalSymlinks(path)
-	if err != nil {
-		return false, err
-	}
-	info, err := os.Stat(path)
-	if err != nil || !info.IsDir() || visited[path] {
-		return false, err
-	}
-	visited[path] = true
-	entries, err := os.ReadDir(path)
-	if err != nil {
-		return false, err
-	}
-	if *remaining -= len(entries); *remaining < 0 {
-		return false, errTooManyEntries
-	}
-	for _, entry := range entries {
-		if !entry.IsDir() && isConfigFile(entry.Name()) {
-			return true, nil
-		}
-	}
-	for _, entry := range entries {
-		if ignoredDirectory(entry.Name()) || !entry.IsDir() && entry.Type()&fs.ModeSymlink == 0 {
-			continue
-		}
-		if err := ctx.Err(); err != nil {
-			return false, err
-		}
-		if found, err := hasConfigFile(ctx, filepath.Join(path, entry.Name()), visited, remaining); found || err != nil {
-			return found, err
-		}
-	}
-	return false, nil
+// containsIgnored reports whether part of a path is an ignored directory.
+func containsIgnored(path string) bool {
+	return slices.ContainsFunc(strings.Split(path, "/"), ignoredDirectory)
 }

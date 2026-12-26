@@ -236,3 +236,138 @@ func TestPlanThatIsNotFull(t *testing.T) {
 		})
 	}
 }
+
+// shell runs commands in dir. Git may use local repos as submodules.
+func shell(t *testing.T, dir, commands string, env ...string) {
+	t.Helper()
+	command := exec.Command("sh", "-ec", commands)
+	command.Dir = dir
+	command.Env = append(os.Environ(), append(env,
+		"GIT_AUTHOR_NAME=test", "GIT_AUTHOR_EMAIL=test@example.invalid", "GIT_COMMITTER_NAME=test", "GIT_COMMITTER_EMAIL=test@example.invalid",
+		"GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=protocol.file.allow", "GIT_CONFIG_VALUE_0=always")...)
+	if output, err := command.CombinedOutput(); err != nil {
+		t.Fatalf("%v\n%s", err, output)
+	}
+}
+
+// Terragrunt and OpenTofu keep copies of remote modules, and those must not hide a change to the module.
+func TestSourcesAreCurrent(t *testing.T) {
+	t.Parallel()
+	project, module := appliedProject(t), t.TempDir()
+	shell(t, module, `
+		mkdir unit generated
+		for dir in . unit; do echo 'resource "terraform_data" "a" { input = "one" }' >$dir/main.tf; done
+		root='include "root" { path = find_in_parent_folders("root.hcl") }'
+		echo "$root" >unit/terragrunt.hcl
+		printf '%s\nterraform { source = "%s" }\n' "$root" "git::file://$PWD" >generated/terragrunt.hcl
+		git init --quiet --initial-branch main
+		git add .
+		git commit --quiet --message one
+		cp -R . "$OLD"
+
+		cd "$INFRASTRUCTURE"
+		mkdir default branch call stack
+		printf '%s\nterraform { source = "%s" }\n' "$root" "git::file://$OLDPWD" >default/terragrunt.hcl
+		printf '%s\nterraform { source = "%s" }\n' "$root" "git::file://$OLDPWD?ref=main" >branch/terragrunt.hcl
+		echo "$root" >call/terragrunt.hcl
+		printf 'module "a" { source = "%s" }\n' "git::file://$OLDPWD" >call/main.tf
+		for unit in unit generated; do
+			printf 'unit "%s" {\n  source = "%s"\n  path = "%s"\n}\n' $unit "git::file://$OLDPWD//$unit?ref=main" $unit
+		done >stack/terragrunt.stack.hcl
+		terragrunt run --all --non-interactive -- apply -auto-approve
+		# State that a failed apply couldn't save is in the cache.
+		touch default/.terragrunt-cache/errored.tfstate`,
+		"INFRASTRUCTURE="+filepath.Join(project, "infrastructure"), "OLD="+filepath.Join(module, "..", "old"))
+	shell(t, module, `sed -i.bak s/one/two/ main.tf unit/main.tf && git commit --quiet --all --message two`)
+
+	old := filepath.Join(module, "..", "old")
+	want := map[string]string{"network": "no_changes"}
+	for _, unit := range []string{"default", "branch", "call", "stack/.terragrunt-stack/unit", "stack/.terragrunt-stack/generated"} {
+		want[unit] = "changes +0 +1"
+	}
+	for _, test := range []struct {
+		command string
+		exit    int
+		env     []string
+	}{
+		{"drift", 2, nil},
+		{"plan", 0, []string{"TG_SOURCE=" + old, "TERRAGRUNT_SOURCE=" + old}},
+		{"drift", 2, []string{"TG_SOURCE_MAP=git::file://" + module + "=" + old, "TERRAGRUNT_SOURCE_MAP=git::file://" + module + "=" + old}},
+	} {
+		run, exit := runCommand(t, test.command, project, test.env...)
+		if exit != test.exit {
+			t.Errorf("exit code %d, want %d", exit, test.exit)
+		}
+		run.checkStatuses(t, want)
+	}
+	if _, err := os.Stat(filepath.Join(project, "infrastructure/default/.terragrunt-cache/errored.tfstate")); err != nil {
+		t.Errorf("the existing cache is gone: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(project, "infrastructure/.terragrunt-cache")); err == nil {
+		t.Error("the downloaded sources were left behind")
+	}
+}
+
+func TestMissingSubmodule(t *testing.T) {
+	t.Parallel()
+	project, module := driftedProject(t), t.TempDir()
+	shell(t, project, `
+		mv infrastructure/dns "$MODULE"
+		git -C "$MODULE" init --quiet
+		git -C "$MODULE" add .
+		git -C "$MODULE" commit --quiet --message one
+		git init --quiet
+		git submodule --quiet add "$MODULE" infrastructure/sub
+		git submodule --quiet add "$MODULE" other
+		git add .
+		git commit --quiet --message one
+		git submodule --quiet deinit --force --all`, "MODULE="+module)
+	run, exit := runCommand(t, "drift", project)
+	if exit != 1 {
+		t.Errorf("exit code %d, want 1", exit)
+	}
+	run.checkStatuses(t, map[string]string{"sub": "unknown", "network": "no_changes"})
+	run.checkSaved(t, "drift", "incomplete", "failed")
+	if got := run.read(t, "private/errors/sub.txt"); !strings.Contains(got, "git submodule update --init --recursive") {
+		t.Errorf("got error text %q", got)
+	}
+
+	// The working directory can be in a missing submodule itself.
+	shell(t, project, `rm -r infrastructure && ln -s other infrastructure`)
+	missing := newRun(t, "drift", project)
+	if exit := missing.run(t); exit != 1 {
+		t.Errorf("exit code %d, want 1", exit)
+	}
+	if got := missing.stderr.String(); !strings.Contains(got, "infrastructure is in a submodule that isn't checked out") {
+		t.Errorf("printed %q", got)
+	}
+}
+
+// What isn't a unit has no place in public output.
+func TestPathsArePrivate(t *testing.T) {
+	t.Parallel()
+	project := appliedProject(t)
+	shell(t, project, `ln -s nowhere infrastructure/dns/`+marker+`.auto.tfvars`)
+	run, exit := runCommand(t, "drift", project)
+	if exit != 1 {
+		t.Errorf("exit code %d, want 1", exit)
+	}
+	run.checkStatuses(t, map[string]string{"dns": "unknown", "network": "no_changes"})
+	if got := run.read(t, "private/errors/dns.txt"); !strings.Contains(got, "dns/"+marker+".auto.tfvars is a link") {
+		t.Errorf("got error text %q", got)
+	}
+
+	if os.Geteuid() == 0 {
+		// Root can read every directory, so a file system error needs another cause.
+		t.Skip("root can read every directory")
+	}
+	shell(t, project, `rm infrastructure/dns/`+marker+`* && mkdir -m 0 infrastructure/`+marker)
+	unreadable := newRun(t, "drift", project)
+	if exit := unreadable.run(t); exit != 1 {
+		t.Errorf("exit code %d, want 1", exit)
+	}
+	unreadable.checkNothingPrivate(t)
+	if !strings.Contains(unreadable.stderr.String(), "can't read every directory in infrastructure") || !strings.Contains(unreadable.read(t, "private/log.txt"), marker) {
+		t.Errorf("printed %q", &unreadable.stderr)
+	}
+}

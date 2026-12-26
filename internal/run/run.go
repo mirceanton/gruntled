@@ -106,9 +106,16 @@ func planAll(ctx context.Context, config Config, saved *store.Run) (units []terr
 		err = errors.Join(err, readErr, log.Close())
 	}()
 	dir := filepath.Join(config.Repo, config.WorkingDir)
+	missing, inside, err := git.MissingSubmodules(ctx, dir)
+	if err != nil {
+		return nil, tools, err
+	}
+	if inside {
+		return nil, tools, fmt.Errorf("%s is in a submodule that isn't checked out: %s", config.WorkingDir, terragrunt.CheckOutSubmodules)
+	}
 	if tools, err = terragrunt.ToolVersions(ctx, dir, log); err != nil {
 		return nil, tools, err
 	}
-	units, err = terragrunt.PlanAll(ctx, dir, scratch, log)
+	units, err = terragrunt.PlanAll(ctx, dir, scratch, missing, log)
 	return units, tools, err
 }

@@ -62,7 +62,7 @@ With the binary, run `gruntled plan` there instead.
 - `-it` gives `gruntled` a terminal. Full plans are printed only on a terminal, so leave it out in CI.
 - `--tmpfs /scratch` keeps plan files in memory. They hold sensitive values in plain text until `gruntled` deletes them.
 - `/data/results` is where runs are saved. Without that mount they are lost with the container.
-- `gruntled-cache` keeps providers between runs. `.terragrunt-cache` in the repo links to them, so later runs need it.
+- `gruntled-cache` keeps providers between runs, so they are downloaded only once.
 
 On a terminal it prints every unit's full plan or error, then a summary. Anywhere else, such as a pipe, a file or a CI
 log, it prints only the summary. It does the same on a terminal when `CI` is set to anything but `false`. Add
@@ -86,6 +86,11 @@ Every run covers every unit in full. Terragrunt's filter files and variables suc
 such as `-target` or `-refresh=false`, is reported as unknown. So is a unit that Terragrunt skips, for example because
 it is behind a link to a directory or its file is called `terragrunt.hcl.json`. The
 [design](docs/design.md#full-coverage) has the details.
+
+Every run downloads module sources again, because Terragrunt's cache can hide changes to a module. The downloads go to a
+new directory in `infrastructure/.terragrunt-cache`, which is deleted afterwards. Existing caches aren't used or changed,
+so a unit whose state is in its cache, because it has no backend, looks as if it was never applied. `TG_SOURCE` and
+`TG_SOURCE_MAP` are ignored. A submodule under `infrastructure/` that isn't checked out is reported as unknown.
 
 The `tofu` on the `PATH` must be OpenTofu itself, not a version manager's shim or a wrapper script. Those can add arguments
 after `gruntled` has checked them, so a partial plan could count as a full one.

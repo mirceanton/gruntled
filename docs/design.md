@@ -81,6 +81,8 @@ Tested locally with Terragrunt 1.2.0 and OpenTofu 1.13.2, using throwaway units 
 | With state encryption on, `errored.tfstate` is encrypted too | It can safely stay on the volume until recovery |
 | Filter files, exclude files and many variables hide units from both `run --all` and `find` | Remove those settings, and look for units on disk too |
 | A plan made with `-target`, `-exclude` or `-refresh=false` has the same JSON as a full one | Check the arguments OpenTofu is given |
+| Terragrunt and OpenTofu keep using their copy of a remote module after it changes, unless it is pinned to another version | Download sources again in every run |
+| `--source-update` deletes everything in a unit's cache, including `errored.tfstate` and the state of a unit without a backend | Never use it. Use a new download directory |
 | A dependent unit was planned with a mock value, and the report didn't say so | Mark dependents of changed units as provisional |
 
 **Not tested yet:** locking and encryption on R2, and signal behaviour with real providers.
@@ -124,6 +126,9 @@ Both containers use the same image.
 /data/state/blocked.json           present when applies are blocked
 /scratch/<run-id>/                 saved plans and plan JSON
 ```
+
+A run also creates `.terragrunt-cache/gruntled-*` in the working directory for downloads, and deletes it like its scratch files.
+It isn't in scratch, because modules and providers can be too large for memory.
 
 The image sets `GRUNTLED_RESULTS_DIR=/data/results` and `GRUNTLED_SCRATCH_DIR=/scratch`. Without them, the CLI saves results
 in `$XDG_STATE_HOME/gruntled`, or `~/.local/state/gruntled`, and uses the system's temporary directory for scratch. Only the
@@ -220,6 +225,7 @@ Comparing `main` with the *last successful apply*, not the previous commit, mean
 
    ```
    terragrunt run --all --no-filters-file --tf-path /scratch/<id>/bin/tofu \
+     --download-dir <working directory>/.terragrunt-cache/gruntled-<random> \
      --out-dir /scratch/<id>/plans --json-out-dir /scratch/<id>/json \
      --report-file /scratch/<id>/report.json --report-format json \
      -- plan -lock=false
@@ -232,13 +238,13 @@ Comparing `main` with the *last successful apply*, not the previous commit, mean
    refuses a plan made with mock outputs. It doesn't read the unit's code, so plan encryption must be set through
    `TF_ENCRYPTION`. If the plan of a unit that succeeded can't be shown, the unit is `unknown`.
    A unit whose plan isn't full is `unknown` too, see below.
-7. Delete `/scratch/<id>`, including after a failure.
+7. Delete `/scratch/<id>` and the download directory, including after a failure.
 8. Write `summary.json`, then update the check and comment.
 
 #### Full coverage
 
-Every run covers every unit, and every unit's plan covers all of it. This holds for plans and drift checks alike, because
-Terragrunt and OpenTofu say nothing about what they left out.
+Every run covers every unit, from its current sources, and every unit's plan covers all of it. This holds for plans and drift
+checks alike, because Terragrunt and OpenTofu say nothing about what they left out.
 
 **Units.** Terragrunt can leave units out of both its report and `terragrunt find`, so nothing looks missing.
 
@@ -251,16 +257,26 @@ Terragrunt and OpenTofu say nothing about what they left out.
 | An `exclude` block that applies to plans | The report says `excluded`, so the unit is `unknown` |
 | `TG_CONFIG` with another name for unit files | The run stops with an error, because `gruntled` doesn't look for such units |
 | A unit or stack file that Terragrunt skips: `terragrunt.hcl.json`, `terragrunt.stack.hcl.json`, or a name with upper case letters | The directory is `unknown` |
-| A link to a directory with unit or stack files, at any depth and through any further links | The link is `unknown`, even with Terragrunt's `symlinks` experiment |
-| A link that can't be followed, or that leads to more than 100,000 files | The link is `unknown` |
+| A link to a directory with unit or stack files, at any depth and through any further links | `unknown`, even with Terragrunt's `symlinks` experiment |
+| A link that can't be followed, or that leads to more than 100,000 files | `unknown` |
+| A submodule that isn't checked out, in the working directory or behind a link, including nested ones | `unknown` |
+| A working directory in such a submodule | The run stops with an error |
 | A stack that generates a directory without a unit or stack file, which `no_validation` allows | The directory is `unknown` |
 | Anything else | The unit or stack is `unknown`: `gruntled` looks for their files itself and compares |
 
-The private error text of each `unknown` says why. Links to directories without unit or stack files, such as shared modules,
-have no effect. Like Terragrunt, `gruntled` doesn't look inside `.git`, `.terraform` and `.terragrunt-cache`. It can only find
-what is in the checkout, so it can't notice a submodule that wasn't checked out.
+The private error text of each `unknown` says why. The name of a link is published only if it leads to a unit or a stack
+itself. Otherwise the directory that contains the link is `unknown`, even if it is a unit with a valid plan, and only the
+private error text names the link. Other paths don't appear in public errors either. Links to directories without unit or
+stack files, such as shared modules, have no effect. Like Terragrunt, `gruntled` doesn't look inside `.git`, `.terraform` and
+`.terragrunt-cache`. It finds submodules in Git's index. If Git can't read a repo that has a `.gitmodules` file, the run
+stops with an error. Files that a sparse checkout leaves out aren't noticed.
 
 A unit in the working directory itself is named after that directory, as in Terragrunt's report.
+
+**Sources.** An old copy of a module hides changes to it. So each run uses a new download directory, which also holds the modules
+that OpenTofu installs, and Terragrunt copies the sources of stacks again in every run. `TG_SOURCE`, `TG_SOURCE_MAP`,
+`TG_CAS_OFFLINE`, `TG_CAS_PROBE_TTL`, their `TERRAGRUNT_*` names and `TF_DATA_DIR` aren't passed on, because they replace
+sources or keep old ones. Existing caches aren't used or changed, so state that is only in a cache isn't found.
 
 **Plans.** A plan is full when OpenTofu refreshed and compared everything in the unit. Neither plan JSON nor `tofu show` says
 whether that is so. The saved plan records targets but not `-refresh=false`, and it can be encrypted. So `--tf-path` makes
@@ -288,6 +304,9 @@ Plans don't lock, so they can't leave a stale lock behind. After an apply change
 4. Run `terragrunt run --all -- apply -auto-approve -lock-timeout=5m`. Saved plans are **not** used, because a dependent unit may have been planned with a mock value.
 5. Read the report and search the apply checkout for `errored.tfstate`.
 6. On full success, update `last-applied.json`. Otherwise follow section 9.
+
+An apply needs current sources too, but its download directory must stay until the run is resolved, because `errored.tfstate` is
+written there. Don't use `--source-update`.
 
 Counts on an apply are labelled "planned", since they come from step 3. This adds one plan to each apply.
 

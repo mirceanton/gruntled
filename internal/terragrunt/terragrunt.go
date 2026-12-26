@@ -112,8 +112,8 @@ func ToolVersions(ctx context.Context, dir string, log io.Writer) (Versions, err
 //
 // It leaves saved plans and plan JSON in scratch. Plan JSON holds sensitive values in plain text, so the caller must
 // delete scratch. Nothing writes to it any more once PlanAll returns, even if ctx is cancelled. What the tools print
-// goes to log, which is private.
-func PlanAll(ctx context.Context, dir, scratch string, log *os.File) ([]Unit, error) {
+// goes to log, which is private. missingSubmodules holds the absolute paths of submodules that aren't checked out.
+func PlanAll(ctx context.Context, dir, scratch string, missingSubmodules []string, log *os.File) (units []Unit, err error) {
 	if err := errors.Join(checkConfigName(), checkExcludesFile(dir)); err != nil {
 		return nil, err
 	}
@@ -121,12 +121,23 @@ func PlanAll(ctx context.Context, dir, scratch string, log *os.File) ([]Unit, er
 	if err != nil {
 		return nil, err
 	}
+	downloads, err := createDownloadDir(dir)
+	if err != nil {
+		fmt.Fprintln(log, err)
+		return nil, errors.New("can't create a directory for downloads in the working directory")
+	}
+	defer func() {
+		if removeErr := removeDownloadDir(downloads); removeErr != nil {
+			fmt.Fprintln(log, removeErr)
+			err = errors.Join(err, errors.New("can't delete the downloaded sources in the working directory"))
+		}
+	}()
 	plans := filepath.Join(scratch, plansDir)
 	jsonDir := filepath.Join(scratch, "json")
 	reportFile := filepath.Join(scratch, "report.json")
 
 	cmd := command(ctx, dir, "terragrunt", "run", "--all",
-		"--no-filters-file", "--tf-path", tofu,
+		"--no-filters-file", "--tf-path", tofu, "--download-dir", downloads,
 		"--out-dir", plans, "--json-out-dir", jsonDir,
 		"--report-file", reportFile, "--report-format", "json",
 		"--", "plan", "-lock=false")
@@ -138,7 +149,7 @@ func PlanAll(ctx context.Context, dir, scratch string, log *os.File) ([]Unit, er
 	}
 
 	// The run generates the units of stacks, so look for units after it.
-	disk, err := scanDisk(ctx, dir)
+	disk, err := scanDisk(ctx, dir, missingSubmodules, log)
 	if err != nil {
 		return nil, err
 	}
@@ -175,7 +186,7 @@ func PlanAll(ctx context.Context, dir, scratch string, log *os.File) ([]Unit, er
 		return nil, fmt.Errorf("no units found in %s", dir)
 	}
 
-	units := make([]Unit, len(names))
+	units = make([]Unit, len(names))
 	var wait sync.WaitGroup
 	slots := make(chan struct{}, runtime.NumCPU())
 	for i, name := range slices.Collect(maps.Keys(names)) {
@@ -211,6 +222,30 @@ func PlanAll(ctx context.Context, dir, scratch string, log *os.File) ([]Unit, er
 	}
 	slices.SortFunc(units, func(a, b Unit) int { return strings.Compare(a.Name, b.Name) })
 	return units, ctx.Err()
+}
+
+// createDownloadDir returns a new directory for the sources that Terragrunt downloads and the modules that OpenTofu
+// installs. Terragrunt's own ones can hold outdated copies, which it uses without a word. --source-update would delete
+// those, but also any state in them.
+//
+// It isn't in scratch, which can be in memory. Terragrunt doesn't look for units in it.
+func createDownloadDir(dir string) (string, error) {
+	path, err := filepath.Abs(dir)
+	if err != nil {
+		return "", err
+	}
+	path = filepath.Join(path, cacheDir)
+	if err := os.MkdirAll(path, 0o700); err != nil {
+		return "", err
+	}
+	return os.MkdirTemp(path, "gruntled-")
+}
+
+func removeDownloadDir(path string) error {
+	err := os.RemoveAll(path)
+	// This fails if the directory wasn't there only for gruntled.
+	_ = os.Remove(filepath.Dir(path))
+	return err
 }
 
 // rootName returns the name of a unit in dir itself, which is what Terragrunt's report calls it.
