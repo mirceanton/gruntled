@@ -1,0 +1,553 @@
+# gruntled: design
+
+A private GitOps runner for Terragrunt and OpenTofu.
+
+Status: agreed design, not yet built. Date: 2026-12-26.
+
+## 1. Summary
+
+`gruntled` is one Go binary with two uses:
+
+- **CLI:** `gruntled plan`, `apply` and `drift`, on a laptop or in CI.
+- **Server:** `gruntled serve` and `gruntled ui`, deployed to Kubernetes once per repo. It polls GitHub, plans PRs, applies `main`, runs schedules and shows full plans in a private UI.
+
+GitHub only ever receives unit names, counts, statuses, a risk level and a link.
+
+### Goals
+
+- Keep plan contents and error text out of public GitHub.
+- Replace three diverged sets of workflows and scripts with one tool.
+- Take results from structured data, never from log text or exit codes alone.
+- Never report a failed or blocked unit as "no changes" or "no drift".
+- Keep working from a laptop when the cluster is down.
+
+### Non-goals
+
+- Multiple repos per deployment, an operator, a policy engine, plugins, or Terraform Cloud compatibility.
+- An apply button or approval step.
+- Deciding how Renovate merges. That belongs in `renovate-config`.
+- Backing up state.
+- Destroying resources of deleted units (see section 11).
+
+## 2. Decisions
+
+| Topic | Decision |
+|---|---|
+| Scope of runs | Every plan, apply and drift check covers all units |
+| Apply trigger | Any push to `main` that touches infrastructure paths, with or without a PR |
+| Destroys | Flagged, never held. `prevent_destroy` protects irreplaceable resources |
+| PRs | Same-repo branches only, including bots. Forks are never planned |
+| Concurrency | One replica, `Recreate`, one in-memory queue, one run at a time |
+| State | Cloudflare R2 with `use_lockfile`, encrypted by OpenTofu |
+| State backup | Outside the app: a daily copy from R2 to the versioned B2 buckets |
+| Tools | Terragrunt, OpenTofu and git baked into the image |
+| Secrets | Mounted as files and re-read before every run |
+| Storage | Plain files on an `openebs-zfs` volume, no database |
+| Retries | Configurable count with exponential backoff |
+| GitHub output | One check run and one comment, updated in place |
+| Forge support | GitHub only, behind an interface |
+| Drift alerts | Metrics always, GitHub issue optional |
+| UI login | Ingress OIDC plus a NetworkPolicy |
+| LLM summary | Later, optional, private UI only |
+
+**Accepted consequences:**
+
+- A push to the TrueNAS or MikroTik repo also reverts drift in unrelated units. The PR plan shows this, because it covers every unit.
+- A commit that reaches `main` without a PR is applied without a reviewed plan.
+
+## 3. What was tested
+
+Tested locally with Terragrunt 1.2.0 and OpenTofu 1.13.2, using throwaway units and local or fake backends.
+
+| Finding | Effect on the design |
+|---|---|
+| After SIGTERM or SIGINT mid-apply, Terragrunt **exited 0** while its report listed one unit as `failed` and one as `early exit` | The report decides the result. Exit code 0 is never enough |
+| In that test, the unit marked `failed` had in fact finished and saved its state | An interrupted unit is "unknown" and is fixed by applying again |
+| Failed and blocked units have no plan JSON file | A missing file is an error, never "no changes" |
+| An import has the action `no-op`, plus an `importing` field | Check `importing` separately from the action |
+| A move has the action `no-op`, plus `previous_address` | Count moves separately |
+| Replacement is `["delete","create"]` or `["create","delete"]` | Handle both orders |
+| Output-only changes have no resource changes, only `output_changes` | Count outputs separately |
+| Encrypted state worked with `dependency` outputs on a local backend | Encryption is viable. Repeat the test on R2 |
+| With plan encryption on, saved plans are encrypted but `--json-out-dir` files are **plain text** | Write JSON to memory-backed storage and delete it after counting |
+| When a state save fails, `errored.tfstate` is written inside `.terragrunt-cache` | Look for it after every apply, before any cleanup |
+| With state encryption on, `errored.tfstate` is encrypted too | It can safely stay on the volume until recovery |
+| A dependent unit was planned with a mock value, and the report didn't say so | Mark dependents of changed units as provisional |
+
+**Not tested yet:** locking and encryption on R2, and signal behaviour with real providers.
+
+## 4. Architecture
+
+```
+GitHub  <--- poll, check run, comment, issue --->  runner container
+                                                    | forge client
+                                                    | scheduler + queue
+                                                    | executor -> terragrunt -> tofu
+                                                    v
+                                         volume: /data/results
+                                                    | read-only
+                                                    v
+browser -> ingress (OIDC) ----------------->  ui container
+```
+
+### Containers
+
+Both containers use the same image.
+
+| | `runner` (`gruntled serve`) | `ui` (`gruntled ui`) |
+|---|---|---|
+| Credentials | Infrastructure secrets, GitHub App key | None |
+| `/data/results` | Read and write | Read-only |
+| `/data/work`, `/data/cache` | Read and write | Not mounted |
+| `/scratch` (memory `emptyDir`) | Read and write | Not mounted |
+| Port | Metrics and health | HTTP UI and health |
+
+### Volume layout
+
+```
+/data/results/runs/<run-id>/       run.json, summary.json, private/
+/data/results/status.json          queue, last poll, last apply, drift
+/data/work/repo.git                bare clone
+/data/work/apply/                  apply checkout, kept until the run is resolved
+/data/work/plan/                   plan checkout, replaced each run
+/data/cache/providers              provider cache
+/data/state/last-applied.json      last commit applied successfully
+/data/state/blocked.json           present when applies are blocked
+/scratch/<run-id>/                 saved plans and plan JSON
+```
+
+Mount subpaths so the UI container can see only `results`.
+
+### Main packages
+
+| Package | Responsibility |
+|---|---|
+| `terragrunt` | Runs commands, reads the report, plan JSON and dependency graph |
+| `result` | Classifies units, counts changes, sets the risk level |
+| `store` | Writes and prunes run directories |
+| `forge` | Interface plus the GitHub implementation |
+| `queue` | Ordering, replacement, retries and shutdown |
+| `server`, `ui` | Polling and schedules; read-only web pages |
+
+The `forge` package accepts only the `PublicSummary` type. That type has no field for error text, resource names or plan contents, so private data can't be passed to GitHub by mistake.
+
+```go
+type Forge interface {
+    ListPullRequests(ctx context.Context) ([]PullRequest, error)
+    BranchHead(ctx context.Context, branch string) (Commit, error)
+    ChangedFiles(ctx context.Context, base, head string) ([]string, error)
+    SetCheck(ctx context.Context, sha string, s PublicSummary) error
+    UpsertComment(ctx context.Context, pr int, s PublicSummary) error
+    UpsertDriftIssue(ctx context.Context, s PublicSummary) error
+    CloseDriftIssue(ctx context.Context) error
+}
+```
+
+## 5. Run lifecycle
+
+### Triggers
+
+| Event | Action |
+|---|---|
+| New commit on a same-repo PR, infrastructure files changed | Queue a plan |
+| New commit on a PR, no infrastructure files changed | Post a passing check: "No infrastructure changes" |
+| Fork PR | Post a neutral check: "Not planned" |
+| `main` moved, infrastructure files changed since the last successful apply | Queue an apply |
+| Apply schedule | Queue an apply of `main` |
+| Drift schedule | Queue a drift check |
+
+Comparing `main` with the *last successful apply*, not the previous commit, means a missed poll or failed apply is never skipped.
+
+### Queue
+
+- Order: applies, then PR plans, then drift checks.
+- Each PR has at most one queued plan, always for its newest commit.
+- At most one apply is queued, always for the newest `main`.
+- A running apply is never cancelled. A running plan is cancelled if its PR gets a new commit or is closed.
+
+### Plan
+
+1. Check out the PR **merged into current `main`**, because that is what will be applied. A merge conflict fails the check.
+2. Read the secret files and build the child environment.
+3. Read the dependency graph with `terragrunt find`.
+4. Run:
+
+   ```
+   terragrunt run --all \
+     --out-dir /scratch/<id>/plans --json-out-dir /scratch/<id>/json \
+     --report-file /scratch/<id>/report.json --report-format json \
+     -- plan -lock=false
+   ```
+
+5. Classify each unit and count its changes.
+6. Save `tofu show -no-color` output for each unit in the private bundle.
+7. Delete `/scratch/<id>`, including after a failure.
+8. Write `summary.json`, then update the check and comment.
+
+Plans don't lock, so they can't leave a stale lock behind. After an apply changes `main`, open PRs are planned again.
+
+### Apply
+
+1. Stop if `blocked.json` exists.
+2. Write `run.json` with status `running` and flush it to disk.
+3. Plan all units first, for the counts and a private record.
+4. Run `terragrunt run --all -- apply -auto-approve -lock-timeout=5m`. Saved plans are **not** used, because a dependent unit may have been planned with a mock value.
+5. Read the report and search the apply checkout for `errored.tfstate`.
+6. On full success, update `last-applied.json`. Otherwise follow section 9.
+
+Counts on an apply are labelled "planned", since they come from step 3. This adds one plan to each apply.
+
+### Drift
+
+1. Check out the commit in `last-applied.json`, so unapplied changes aren't reported as drift.
+2. If the last apply failed, report "not converged" instead of checking for drift.
+3. Plan all units as above.
+
+| Result | Meaning |
+|---|---|
+| `clean` | Every unit succeeded with no changes |
+| `drifted` | Every unit succeeded and at least one has changes |
+| `incomplete` | Any unit failed or was blocked, even if others show drift |
+
+Only `clean` can close the drift issue.
+
+### First start
+
+With no `last-applied.json`, the runner records current `main` as the starting point, applies nothing and runs a drift check. The same happens if the volume is lost.
+
+## 6. Data formats
+
+### Unit status
+
+| Status | Condition |
+|---|---|
+| `no_changes` | Report says `succeeded`, plan JSON exists, all counts are zero |
+| `changes` | Report says `succeeded`, plan JSON exists, at least one count is above zero |
+| `failed` | Report says `failed` |
+| `blocked` | Report says `early exit` |
+| `unknown` | Missing from the report, missing or invalid plan JSON, or an unrecognised value |
+
+For an apply, `succeeded` becomes `applied`. The expected unit list comes from `terragrunt find`, so a unit missing from the report is noticed.
+
+### Counting
+
+| Plan JSON | Counted as |
+|---|---|
+| `["create"]` | create |
+| `["update"]` | update |
+| `["delete"]` | destroy |
+| `["delete","create"]` or `["create","delete"]` | replace |
+| `["forget"]` | forget |
+| `importing` is set | import, in addition to any action |
+| `previous_address` is set | move, in addition to any action |
+| `output_changes` other than `no-op` | output change |
+| `["read"]`, or `["no-op"]` with none of the above | not counted |
+| Anything else | unit becomes `unknown` |
+
+### Risk level
+
+| Level | Rule |
+|---|---|
+| High | Any destroy, replace or forget, or any unit failed, blocked or unknown |
+| Medium | Any update, import or move |
+| Low | Only creates or output changes |
+| None | No changes |
+
+### `summary.json` (safe to publish)
+
+```json
+{
+  "schema": 1,
+  "run_id": "20261226T140312Z-plan-pr189",
+  "kind": "plan",
+  "pr": 189,
+  "commit": "c15c54e",
+  "result": "complete",
+  "risk": "high",
+  "tools": { "terragrunt": "1.2.0", "opentofu": "1.13.2" },
+  "units": [
+    {
+      "name": "infrastructure/mikrotik/router-rb5009/services/firewall",
+      "status": "changes",
+      "provisional": false,
+      "counts": {
+        "create": 1, "update": 2, "replace": 0, "destroy": 1,
+        "import": 0, "forget": 0, "move": 0, "output": 0
+      }
+    }
+  ]
+}
+```
+
+`provisional` is true when a unit this one depends on also has changes in the same plan. Its real changes may differ after the dependency is applied.
+
+### Private bundle
+
+```
+private/plans/<unit>.txt     tofu show output
+private/errors/<unit>.txt    error text from the report
+private/log.txt              full Terragrunt log
+```
+
+`tofu show` hides only values marked sensitive. Anything a provider or module failed to mark is visible in the private UI.
+
+### `run.json`
+
+Holds the run's kind, commit, attempt number, start and end times, status and the lock identity used. Status is `running`, `succeeded`, `failed`, `interrupted` or `blocked`. Files are written to a temporary name and then renamed, so the UI never reads half a file.
+
+## 7. GitHub output
+
+| Situation | Check conclusion |
+|---|---|
+| All units planned, no destroys, replaces or forgets | `success` |
+| All units planned, some destroys, replaces or forgets | `neutral` |
+| Any unit failed, blocked or unknown, or a merge conflict | `failure` |
+
+`neutral` marks the risk without blocking the merge.
+
+Example comment:
+
+```
+gruntled plan: HIGH risk
+
+| Unit                      | Status  | Create | Update | Replace | Destroy | Other |
+|---------------------------|---------|-------:|-------:|--------:|--------:|-------|
+| router-rb5009/firewall    | changes |      1 |      2 |       0 |       1 |       |
+| router-rb5009/dns-server  | failed  |      - |      - |       - |       - |       |
+
+25 units have no changes. Full plan: https://gruntled-mikrotik.example/runs/...
+```
+
+Applies post a check on the `main` commit. Failed units never include the error text.
+
+**GitHub App permissions:** Metadata read, Contents read, Checks write, Pull requests write, and Issues write only when the drift issue is enabled.
+
+## 8. Security model
+
+| Threat | Protection | Remaining risk |
+|---|---|---|
+| Plan contents reach public GitHub | `PublicSummary` type; the CLI prints only the summary in CI | Unit names and counts are public |
+| A fork PR runs code with credentials | Forks are never checked out or planned | None from this path |
+| A same-repo PR runs malicious code | Only collaborators and bots can push branches; Renovate's 3-day release age | A bad provider version runs with real credentials during a plan |
+| Terragrunt reads the GitHub App key | The child process gets only the Terragrunt secrets | Same user and container, so malicious code could still read the file |
+| UI is compromised | No credentials, read-only results, no write endpoints | Stored plans can be read |
+| Someone reaches the UI directly | NetworkPolicy allows only the ingress | Relies on the ingress OIDC configuration |
+| Plan text contains HTML | All output is escaped and a strict content security policy is set | None known |
+| State bucket is exposed | OpenTofu state encryption | Anyone with the passphrase can read the state |
+| The volume is read | Saved plans and plan JSON stay in memory-backed storage | Readable plans are on the volume. So is any `errored.tfstate`, in plain text until phase 3 turns encryption on |
+
+### Secrets
+
+- `/secrets/terragrunt/`: one file per environment variable. Only these are passed to Terragrunt, along with `HOME`, `PATH` and fixed `TG_*` settings.
+- `/secrets/app/`: the GitHub App key. It is never placed in a child environment.
+- Files are re-read before every run. `cloud-terraform` replaces the TrueNAS and MikroTik state keys every 7 days, so a value read once at startup would stop working.
+- Don't use `subPath` for these mounts, because Kubernetes doesn't update such files.
+- `TF_ENCRYPTION` is delivered the same way. Keep the passphrase in 1Password with an offline copy: **losing it means losing the state**.
+
+## 9. Failure handling
+
+| Failure | Response |
+|---|---|
+| Plan fails | Check fails. No automatic retry; a new commit starts another plan |
+| Apply fails | Retry with backoff, re-reading secrets and using the newest `main` |
+| All apply attempts fail | Alert once. The next push or schedule tries again |
+| State can't be saved | No retry. Write `blocked.json`, keep the checkout, alert |
+| Lock held by someone else | Counts as a failed attempt, so it retries |
+| GitHub unavailable | Keep the result on disk and post it later. Polling backs off |
+| Volume full | Start no new runs, and alert |
+
+Default retries are 3 attempts, waiting 1 minute and then 2, doubling up to 15 minutes. A newer push replaces a waiting retry.
+
+### Shutdown
+
+1. On SIGTERM, stop polling and taking new work. Cancel a running plan.
+2. Let a running apply finish. Terragrunt runs in its own process group so it doesn't receive the pod's signal.
+3. One minute before the grace period ends, send SIGINT to Terragrunt so OpenTofu can stop and save state.
+
+Set `terminationGracePeriodSeconds` above the longest normal apply, starting with 900.
+
+### Crash recovery
+
+On startup, any `run.json` still marked `running` becomes `interrupted`. For an interrupted apply:
+
+1. If the apply checkout contains `errored.tfstate`, block applies and alert.
+2. Otherwise, find leftover locks. Clear a lock only if its recorded owner matches this app's previous run.
+3. If a lock belongs to anyone else, leave it and alert.
+4. Queue an apply of current `main`.
+
+### Recovering from a blocked state
+
+1. Open a shell in the runner container.
+2. Compare the serial of `errored.tfstate` with the remote state.
+3. Push it with `tofu state push` from that unit's directory.
+4. Run `gruntled unblock`, which refuses while an `errored.tfstate` still exists.
+
+### When the runner breaks its own network
+
+A MikroTik apply can cut the path to R2. The apply checkout is on a node-local volume, so `errored.tfstate` survives and the runner blocks further applies. If the cluster can't recover, use the CLI from a laptop.
+
+### Local use
+
+The laptop uses the same R2 state, so `use_lockfile` prevents a local apply from overlapping the app's. Pin the repo's `mise` versions to match the image: a newer OpenTofu could write state the image can't read.
+
+## 10. Configuration
+
+All variables use the `GRUNTLED_` prefix.
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `REPO` | required | `owner/name` |
+| `BRANCH` | `main` | Branch to apply |
+| `WORKING_DIR` | `infrastructure` | Where Terragrunt runs |
+| `INFRA_PATHS` | `root.hcl,infrastructure/**` | Paths that trigger runs |
+| `POLL_INTERVAL` | `1m` | GitHub polling |
+| `PUBLIC_URL` | required | Base URL for links |
+| `APPLY_ON_PUSH` | `false` | Apply when `main` changes |
+| `APPLY_SCHEDULE` | empty | Cron schedule for full applies |
+| `DRIFT_SCHEDULE` | empty | Cron schedule for drift checks |
+| `DRIFT_ISSUE` | `false` | Keep one GitHub issue updated |
+| `RUN_TIMEOUT` | `30m` | Limit for one attempt |
+| `RETRY_MAX_ATTEMPTS` | `3` | Apply attempts, including the first |
+| `RETRY_INITIAL_BACKOFF` | `1m` | First wait |
+| `RETRY_MAX_BACKOFF` | `15m` | Longest wait |
+| `RETAIN_APPLIES` | `90d` | How long to keep applies |
+| `RETAIN_RUNS` | `30d` | How long to keep other runs |
+| `HEARTBEAT_URL` | empty | Called after each successful poll |
+
+The latest run for each open PR is always kept.
+
+### Per repo
+
+| Repo | Settings |
+|---|---|
+| `truenas-terraform` | `APPLY_ON_PUSH=true`, `DRIFT_SCHEDULE`, `INFRA_PATHS` adds `terraform/**` |
+| `mikrotik-terraform` | `APPLY_ON_PUSH=true`, `DRIFT_SCHEDULE` |
+| `cloud-terraform` | `APPLY_ON_PUSH=true`, `APPLY_SCHEDULE`, `INFRA_PATHS` adds `modules/**` |
+
+### CLI
+
+| Command | Exit code |
+|---|---|
+| `gruntled plan` | 0 when every unit planned, 1 otherwise |
+| `gruntled apply` | 0 when every unit applied, 1 otherwise |
+| `gruntled drift` | 0 clean, 2 drifted, 1 incomplete |
+
+On a laptop, `plan` prints the full readable plan. When `CI=true` it prints only the public summary, unless `--output full` is given.
+
+## 11. UI and monitoring
+
+### Pages
+
+1. **Home:** "Needs attention" first (blocked, failed or interrupted applies, drift, high-risk PRs), then open PRs, then recent runs.
+2. **Run:** summary table, then each unit's plan or error, with destroys and replaces first.
+3. **History:** runs filtered by kind and result.
+
+Pages are rendered on the server from the result files. There are no actions.
+
+### Deleted units
+
+Terragrunt's `run --all` can't see a removed unit, so its resources stay live. When a PR removes a unit, the comment says "unit removed, resources not destroyed". Automatic destruction can be revisited after the repos are restructured.
+
+### Metrics
+
+| Metric | Use |
+|---|---|
+| `gruntled_last_successful_poll_timestamp_seconds` | App has stopped working |
+| `gruntled_last_run_timestamp_seconds{kind,result}` | Schedules have stopped running |
+| `gruntled_run_duration_seconds{kind}` | Slow runs |
+| `gruntled_units{kind,status}` | Failed or blocked units |
+| `gruntled_drift_state{state}` | Drifted or incomplete |
+| `gruntled_apply_blocked` | Manual recovery needed |
+| `gruntled_queue_length` | Work is piling up |
+
+Alert when applies are blocked, all attempts fail, drift is found, a drift check is incomplete, no poll succeeds for 15 minutes, or the metrics disappear. Alerts follow the existing Alertmanager route to Pushover.
+
+The cluster has one node, so it can't report its own outage. `HEARTBEAT_URL` lets an outside service do that.
+
+## 12. Build plan
+
+Roll out each server phase in this order: `truenas-terraform` (2 units), `cloud-terraform`, then `mikrotik-terraform`, whose applies can cut the network.
+
+### Phase 0: prepare the repos
+
+No new code needed.
+
+- Pin exact OpenTofu and Terragrunt versions in `.mise.toml`.
+- Commit the four missing lock files (`dhcp/dmz`, `dhcp/utils`, `routing`, `kubernetes-home-ops-truenas`), with hashes for both macOS and Linux.
+- Remove `init -upgrade`.
+- Remove the stray `|| true` from the drift workflows.
+
+**Done when:** drift is reported again, and plan and apply use the same provider versions.
+
+### Phase 1: `gruntled plan`
+
+- Run Terragrunt, read the report and plan JSON, classify, count and set the risk level.
+- Print the full plan locally and only the summary in CI.
+- Test with small local units covering every row in section 6.
+- Use it in the existing PR workflows in place of the Python script.
+
+**Useful because:** PR plans are private by default, and results no longer depend on log text.
+**Done when:** all three repos use it, and a deliberately failing unit is never shown as unchanged.
+
+### Phase 2: `gruntled apply` and `gruntled drift`
+
+- Add both commands, retries and `errored.tfstate` detection.
+- Use them in the existing workflows, and delete the Python scripts.
+
+**Useful because:** all three repos share one implementation, even without the server.
+**Done when:** an interrupted apply reports failure although Terragrunt exits 0.
+
+### Phase 3: R2 and encryption
+
+Independent of the app. Do one repo at a time, starting with `truenas-terraform`.
+
+1. Test locking and encrypted `dependency` outputs on a throwaway R2 bucket.
+2. Back up the current state.
+3. Move to R2 with `use_lockfile`, then confirm the plan shows no changes.
+4. Set up the daily R2 to B2 copy.
+5. Turn on encryption with the unencrypted fallback, apply every unit, then remove the fallback and set `enforced`.
+
+**Useful because:** local and CI applies can no longer overlap.
+**Done when:** two simultaneous applies can't both run, and a backup has been restored successfully.
+
+### Phase 4: server for PR plans
+
+- Polling, queue, GitHub check and comment, result storage, UI and basic metrics.
+- Deploy with `APPLY_ON_PUSH=false`, then remove the PR plan workflows.
+
+**Useful because:** full plans become easy to review in private, with no apply risk.
+**Done when:** every PR gets a check, including those without infrastructure changes.
+
+### Phase 5: server applies
+
+Needs phase 3.
+
+- Apply on push and on a schedule, retries, shutdown, crash recovery and `unblock`.
+- For each repo, disable the Actions apply workflow **before** setting `APPLY_ON_PUSH=true`.
+
+**Useful because:** applies no longer depend on GitHub's scheduler.
+**Done when:** killing the pod mid-apply, failing a state save and rotating a key have all been tested on throwaway units.
+
+### Phase 6: drift and alerts
+
+- Drift schedule, optional issue, alert rules and heartbeat.
+- Remove the drift workflows, leaving only linting in Actions.
+
+**Done when:** a manual change raises an alert, and a failed drift check doesn't close the issue.
+
+### Phase 7: optional extras
+
+- LLM summary in the private UI, through any OpenAI-compatible endpoint. It is skipped when the model is offline, never delays a run and never affects the check.
+- Gitea or Forgejo support.
+- Handling for deleted units.
+
+## 13. Choices to review
+
+These weren't discussed directly and were chosen while writing:
+
+1. PRs are planned as merged into current `main`, not as the branch alone.
+2. Every apply runs a plan first, which takes longer but gives counts and a private record.
+3. Destroys make the check `neutral`, not `failure`.
+4. Open PRs are planned again after `main` is applied.
+5. A first start, or a lost volume, applies nothing until the next push or schedule.
+6. Plans don't take the state lock.
