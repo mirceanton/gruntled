@@ -21,9 +21,9 @@ import (
 // Unit is what Terragrunt recorded about one unit in a run.
 type Unit struct {
 	Name string
-	// Result is empty if the unit is missing from the report, or the report is missing or invalid.
+	// Result is empty if the unit isn't in the report exactly once, or the report is missing or invalid.
 	Result Result
-	// Plan is nil if the unit has no valid plan JSON, or succeeded but its plan can't be shown.
+	// Plan is nil if the unit has no valid plan JSON, or succeeded but its plan can't be shown or isn't known to be full.
 	Plan *Plan
 	// PlanText is the readable plan. It is private, because it hides only the values marked sensitive.
 	PlanText string
@@ -113,12 +113,20 @@ func ToolVersions(ctx context.Context, dir string, log io.Writer) (Versions, err
 // delete scratch. Nothing writes to it any more once PlanAll returns, even if ctx is cancelled. What the tools print
 // goes to log, which is private.
 func PlanAll(ctx context.Context, dir, scratch string, log *os.File) ([]Unit, error) {
-	plansDir := filepath.Join(scratch, "plans")
+	if err := checkExcludesFile(dir); err != nil {
+		return nil, err
+	}
+	tofu, err := createStandIn(scratch)
+	if err != nil {
+		return nil, err
+	}
+	plans := filepath.Join(scratch, plansDir)
 	jsonDir := filepath.Join(scratch, "json")
 	reportFile := filepath.Join(scratch, "report.json")
 
 	cmd := command(ctx, dir, "terragrunt", "run", "--all",
-		"--out-dir", plansDir, "--json-out-dir", jsonDir,
+		"--no-filters-file", "--tf-path", tofu,
+		"--out-dir", plans, "--json-out-dir", jsonDir,
 		"--report-file", reportFile, "--report-format", "json",
 		"--", "plan", "-lock=false")
 	cmd.Stdout, cmd.Stderr = log, log
@@ -135,8 +143,15 @@ func PlanAll(ctx context.Context, dir, scratch string, log *os.File) ([]Unit, er
 	}
 	names := slices.Collect(maps.Keys(dependencies))
 	report := readReport(reportFile)
-	for name := range report {
+	onDisk, err := unitsOnDisk(dir)
+	if err != nil {
+		return nil, err
+	}
+	leftOut := make(map[string]bool)
+	for _, name := range slices.Concat(slices.Collect(maps.Keys(report)), onDisk) {
 		if !slices.Contains(names, name) {
+			_, reported := report[name]
+			leftOut[name] = !reported
 			names = append(names, name)
 		}
 	}
@@ -152,10 +167,19 @@ func PlanAll(ctx context.Context, dir, scratch string, log *os.File) ([]Unit, er
 			ErrorText:    report[name].errorText(),
 			Dependencies: dependencies[name],
 		}
+		if leftOut[name] {
+			units[i].ErrorText = "Terragrunt left this unit out of the run.\n"
+			continue
+		}
 		wait.Go(func() {
 			slots <- struct{}{}
 			defer func() { <-slots }()
-			show(ctx, dir, filepath.Join(plansDir, name, "tfplan.tfplan"), &units[i])
+			file := filepath.Join(plans, name, planFile)
+			show(ctx, dir, file, &units[i])
+			if err := planCheck(file); err != nil && units[i].Result == Succeeded {
+				units[i].Plan = nil
+				units[i].ErrorText += err.Error() + "\n"
+			}
 		})
 	}
 	wait.Wait()
@@ -179,7 +203,7 @@ func show(ctx context.Context, dir, file string, unit *Unit) {
 
 // find returns every unit under dir, with the names of the units it depends on directly.
 func find(ctx context.Context, dir string, log io.Writer) (map[string][]string, error) {
-	text, err := output(ctx, dir, log, "terragrunt", "find", "--json", "--dependencies")
+	text, err := output(ctx, dir, log, "terragrunt", "find", "--json", "--dependencies", "--no-filters-file")
 	if err != nil {
 		return nil, err
 	}
@@ -235,6 +259,9 @@ func readReport(path string) map[string]reportEntry {
 	}
 	entries := make(map[string]reportEntry, len(report))
 	for _, entry := range report {
+		if _, found := entries[entry.Name]; found {
+			entry = reportEntry{Name: entry.Name, Reason: "invalid report", Cause: "Terragrunt reported this unit more than once."}
+		}
 		entries[entry.Name] = entry
 	}
 	return entries

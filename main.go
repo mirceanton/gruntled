@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"text/tabwriter"
@@ -17,10 +18,16 @@ import (
 
 	"github.com/mirceanton/gruntled/internal/result"
 	"github.com/mirceanton/gruntled/internal/run"
+	"github.com/mirceanton/gruntled/internal/store"
 	"github.com/mirceanton/gruntled/internal/terragrunt"
 )
 
 func main() {
+	if filepath.Base(os.Args[0]) == terragrunt.StandInName {
+		err := terragrunt.StandIn(os.Args)
+		fmt.Fprintln(os.Stderr, "gruntled:", err)
+		os.Exit(1)
+	}
 	kind, full, err := parseArgs(os.Args[1:])
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "gruntled:", err)
@@ -28,24 +35,24 @@ func main() {
 		os.Exit(1)
 	}
 	// Never restore the default handling: a second signal must not stop the cleanup after the first.
-	ctx, _ := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
-	completion, err := plan(ctx, os.Stdout, kind, full || printsFullByDefault(os.Stdout))
+	ctx, _ := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
+	outcome, err := plan(ctx, os.Stdout, kind, full || printsFullByDefault(os.Stdout))
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "gruntled:", err)
 		os.Exit(1)
 	}
-	os.Exit(exitCode(completion))
+	os.Exit(exitCode(outcome))
 }
 
-// exitCode returns the exit code for a run's result.
-func exitCode(completion result.Completion) int {
-	switch completion {
-	case result.Complete, result.Clean:
-		return 0
-	case result.Drifted:
+// exitCode returns the exit code for a run. Only a run that succeeded can exit with anything but 1.
+func exitCode(outcome *run.Outcome) int {
+	switch {
+	case outcome.Status != store.Succeeded:
+		return 1
+	case outcome.Summary.Result == result.Drifted:
 		return 2
 	default:
-		return 1
+		return 0
 	}
 }
 
@@ -76,38 +83,34 @@ func printsFullByDefault(stdout *os.File) bool {
 	return term.IsTerminal(int(stdout.Fd())) && (ci == "" || ci == "false")
 }
 
-// plan plans every unit, for a plan or a drift check. It prints the results and returns how the run went. Only the
+// plan plans every unit, for a plan or a drift check. It prints and returns the results. Only the
 // public summary is printed unless full is set.
-func plan(ctx context.Context, w io.Writer, kind result.Kind, full bool) (result.Completion, error) {
+func plan(ctx context.Context, w io.Writer, kind result.Kind, full bool) (*run.Outcome, error) {
 	config, err := run.ConfigFromEnv(".")
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	start := run.Plan
-	if kind == result.KindDrift {
-		start = run.Drift
-	}
-	outcome, err := start(ctx, config)
+	outcome, err := run.Execute(ctx, config, kind)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	if full {
 		printPrivate(w, outcome.Units)
 	}
 	if err := printSummary(w, outcome.Summary); err != nil {
-		return "", err
+		return nil, err
 	}
 	if full {
 		if outcome.Unexplained() {
 			if err := printLogEnd(w, outcome.LogFile); err != nil {
-				return "", err
+				return nil, err
 			}
 		}
 		fmt.Fprintf(w, "\nSaved in %s\n", outcome.Dir)
 	} else if outcome.Unexplained() {
 		fmt.Fprintf(os.Stderr, "gruntled: some units are unknown, details are in the private log of run %s\n", outcome.Summary.RunID)
 	}
-	return outcome.Summary.Result, nil
+	return outcome, nil
 }
 
 func printPrivate(w io.Writer, units []terragrunt.Unit) {

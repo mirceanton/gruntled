@@ -270,7 +270,8 @@ Risk: high
 `)
 }
 
-// A stack's units don't exist until Terragrunt generates them during the run.
+// A stack's units don't exist until Terragrunt generates them during the run. It must do so even if told not to, because
+// otherwise nothing would show that they are missing.
 func TestGeneratedUnitMissingFromReport(t *testing.T) {
 	t.Parallel()
 	project := appliedProject(t)
@@ -287,10 +288,10 @@ stack/.terragrunt-stack/generated  unknown     -       -       -        -       
 standalone                         no_changes  0       0       0        0        0       0       0     0       no
 
 Risk: high
-`, tamper(t, `
+`, append(tamper(t, `
 		edited=$(jq 'map(select(.Name | startswith("stack/") | not))' "$report")
 		echo "$edited" >"$report"
-	`)...)
+	`), "TG_NO_STACK_GENERATE=true")...)
 }
 
 func TestMissingResultsAreUnknown(t *testing.T) {

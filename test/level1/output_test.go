@@ -436,6 +436,8 @@ func TestInterrupted(t *testing.T) {
 		{"Ctrl-C", syscall.SIGINT},
 		{"docker stop", syscall.SIGTERM},
 		{"closed terminal", syscall.SIGHUP},
+		// By default Go exits with 2 after this one, which would mean drift.
+		{"Ctrl-\\", syscall.SIGQUIT},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()

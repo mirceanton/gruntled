@@ -79,6 +79,8 @@ Tested locally with Terragrunt 1.2.0 and OpenTofu 1.13.2, using throwaway units 
 | With plan encryption on, saved plans are encrypted but `--json-out-dir` files are **plain text** | Write JSON to memory-backed storage and delete it after counting |
 | When a state save fails, `errored.tfstate` is written inside `.terragrunt-cache` | Look for it after every apply, before any cleanup |
 | With state encryption on, `errored.tfstate` is encrypted too | It can safely stay on the volume until recovery |
+| Filter files, exclude files and many variables hide units from both `run --all` and `find` | Remove those settings, and look for units on disk too |
+| A plan made with `-target`, `-exclude` or `-refresh=false` has the same JSON as a full one | Check the arguments OpenTofu is given |
 | A dependent unit was planned with a mock value, and the report didn't say so | Mark dependents of changed units as provisional |
 
 **Not tested yet:** locking and encryption on R2, and signal behaviour with real providers.
@@ -127,7 +129,7 @@ The image sets `GRUNTLED_RESULTS_DIR=/data/results` and `GRUNTLED_SCRATCH_DIR=/s
 in `$XDG_STATE_HOME/gruntled`, or `~/.local/state/gruntled`, and uses the system's temporary directory for scratch. Only the
 owner can read run directories (0700) and their files (0600).
 
-Scratch files are deleted after success, failure and an interrupt (SIGINT, SIGTERM or SIGHUP). Nothing can delete them after
+Scratch files are deleted after success, failure and an interrupt (SIGINT, SIGTERM, SIGHUP or SIGQUIT). Nothing can delete them after
 SIGKILL or a power cut. Memory-backed scratch limits that to the life of the container, but on a laptop the plan JSON stays
 on disk until someone deletes it.
 
@@ -206,7 +208,7 @@ Comparing `main` with the *last successful apply*, not the previous commit, mean
 3. Run:
 
    ```
-   terragrunt run --all \
+   terragrunt run --all --no-filters-file --tf-path /scratch/<id>/bin/tofu \
      --out-dir /scratch/<id>/plans --json-out-dir /scratch/<id>/json \
      --report-file /scratch/<id>/report.json --report-format json \
      -- plan -lock=false
@@ -218,8 +220,41 @@ Comparing `main` with the *last successful apply*, not the previous commit, mean
 6. Save `tofu show -no-color` output for each unit in the private bundle. Run `tofu` itself, because `terragrunt show`
    refuses a plan made with mock outputs. It doesn't read the unit's code, so plan encryption must be set through
    `TF_ENCRYPTION`. If the plan of a unit that succeeded can't be shown, the unit is `unknown`.
+   A unit whose plan isn't full is `unknown` too, see below.
 7. Delete `/scratch/<id>`, including after a failure.
 8. Write `summary.json`, then update the check and comment.
+
+#### Full coverage
+
+Every run covers every unit, and every unit's plan covers all of it. This holds for plans and drift checks alike, because
+Terragrunt and OpenTofu say nothing about what they left out.
+
+**Units.** Terragrunt can leave units out of both its report and `terragrunt find`, so nothing looks missing.
+
+| Setting | What happens |
+|---|---|
+| `TG_*` and `TERRAGRUNT_*` variables that select units, such as `TG_FILTER`, `TG_QUEUE_EXCLUDE_DIR` or `TG_WORKING_DIR`, including deprecated and hidden ones | Not passed to Terragrunt |
+| `TG_NO_STACK_GENERATE`, which hides the units of a stack | Not passed to Terragrunt |
+| A `.terragrunt-filters` file | Ignored, through `--no-filters-file` |
+| A `.terragrunt-excludes` file in the working directory | The run stops with an error, because `find` can't ignore it |
+| An `exclude` block that applies to plans | The report says `excluded`, so the unit is `unknown` |
+| Anything else | The unit is `unknown`: `gruntled` looks for `terragrunt.hcl` files itself and compares |
+
+Like Terragrunt, `gruntled` doesn't follow links to directories, so it can't notice a unit that is only reachable through one.
+
+**Plans.** A plan is full when OpenTofu refreshed and compared everything in the unit. Neither plan JSON nor `tofu show` says
+whether that is so. The saved plan records targets but not `-refresh=false`, and it can be encrypted. So `--tf-path` makes
+Terragrunt run `gruntled` in place of OpenTofu. It checks the arguments of each `plan`, including `TF_CLI_ARGS`,
+`TF_CLI_ARGS_plan` and those from `extra_arguments`, records the result in scratch and then becomes the real `tofu`.
+
+| Arguments | Plan |
+|---|---|
+| `-target`, `-target-file`, `-exclude`, `-exclude-file`, `-refresh=false`, `-refresh-only`, `-destroy`, `-state` | Not full, even if a later argument undoes it |
+| Any other argument of OpenTofu's `plan`, such as `-parallelism` or `-var` | Full |
+| One that `gruntled` doesn't recognise, or no record at all, for example because of an `engine` block | Not known to be full |
+
+A unit that succeeded without a plan known to be full is `unknown`, and its private error text names the argument. The real
+`tofu` is always the one on the `PATH`, so `TG_TF_PATH` and `terraform_binary` have no effect.
 
 Plans don't lock, so they can't leave a stale lock behind. After an apply changes `main`, open PRs are planned again.
 
@@ -265,9 +300,10 @@ With no `last-applied.json`, the runner records current `main` as the starting p
 | `changes` | Report says `succeeded`, plan JSON exists, at least one count is above zero |
 | `failed` | Report says `failed` |
 | `blocked` | Report says `early exit` |
-| `unknown` | Missing from the report, missing or invalid plan JSON (including `errored: true`), a plan that can't be shown, or an unrecognised value |
+| `unknown` | Not in the report exactly once, missing or invalid plan JSON (including `errored: true`), a plan that can't be shown or isn't known to be full, or an unrecognised value |
 
-For an apply, `succeeded` becomes `applied`. The expected unit list comes from `terragrunt find`, so a unit missing from the report is noticed. Stacks in
+For an apply, `succeeded` becomes `applied`. The expected unit list comes from `terragrunt find`, plus the
+`terragrunt.hcl` files on disk, so a unit missing from the report is noticed. Stacks in
 that list are skipped, because only the units they generate are planned.
 
 ### Counting
@@ -493,7 +529,7 @@ The latest run for each open PR is always kept.
 | `gruntled apply` | 0 when every unit applied, 1 otherwise |
 | `gruntled drift` | 0 clean, 2 drifted, 1 incomplete |
 
-Wrong arguments, an interrupt and any other error also exit 1. `drift` prints its result above the risk level.
+Wrong arguments, an interrupt and any other error also exit 1. Only a run whose status is `succeeded` can exit 0 or 2. `drift` prints its result above the risk level.
 
 `plan` and `drift` print the full readable plan and any errors only when their standard output is an interactive
 terminal, or when `--output full` is given. Otherwise they print only the public summary, so a pipe, a file, a CI log

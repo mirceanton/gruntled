@@ -1,6 +1,11 @@
 package terragrunt
 
-import "testing"
+import (
+	"os"
+	"path/filepath"
+	"slices"
+	"testing"
+)
 
 func TestParsePlan(t *testing.T) {
 	for _, test := range []struct {
@@ -19,5 +24,70 @@ func TestParsePlan(t *testing.T) {
 				t.Errorf("got plan %v and error %v, want valid: %t", plan, err, test.valid)
 			}
 		})
+	}
+}
+
+func TestReadReport(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "report.json")
+	if err := os.WriteFile(file, []byte(`[
+		{"Name": "once", "Result": "succeeded"},
+		{"Name": "conflict", "Result": "failed", "Reason": "run error"},
+		{"Name": "conflict", "Result": "succeeded"},
+		{"Name": "twice", "Result": "succeeded"},
+		{"Name": "twice", "Result": "succeeded"},
+		{"Name": "three times", "Result": "succeeded"},
+		{"Name": "three times", "Result": "succeeded"},
+		{"Name": "three times", "Result": "succeeded"}
+	]`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	report := readReport(file)
+	for name, want := range map[string]Result{"once": Succeeded, "conflict": "", "twice": "", "three times": ""} {
+		entry, ok := report[name]
+		if !ok || entry.Result != want {
+			t.Errorf("%s: got %q (listed: %t), want %q", name, entry.Result, ok, want)
+		}
+		if explained := entry.errorText() != ""; explained != (want == "") {
+			t.Errorf("%s: got error text %q", name, entry.errorText())
+		}
+	}
+}
+
+// All of these were seen to leave units out with Terragrunt 1.2.0, or belong to a setting that does.
+func TestWithoutUnitSelection(t *testing.T) {
+	kept := []string{"PATH=/bin", "TF_CLI_ARGS_plan=-parallelism=3", "TG_PARALLELISM=2", "TG_PROVIDER_CACHE=true", "TG_FILTERED=1", "FILTER=1"}
+	dropped := []string{
+		"TG_FILTER=!./dns", "TG_FILTER_AFFECTED=true", "TG_FILTERS_FILE=filters", "TG_NO_FILTERS_FILE=false",
+		"TG_QUEUE_EXCLUDE_DIR=dns", "TG_QUEUE_INCLUDE_DIR=network", "TG_QUEUE_EXCLUDES_FILE=excludes",
+		"TG_QUEUE_INCLUDE_UNITS_READING=a.tf", "TG_UNITS_THAT_INCLUDE=root.hcl", "TG_QUEUE_STRICT_INCLUDE=true",
+		"TG_DISCOVERY_BOUNDARY=network", "TG_WORKING_DIR=network", "TG_CONFIG=other.hcl", "TG_GRAPH=true",
+		"TG_NO_STACK_GENERATE=true", "TG_NO_HIDDEN=true", "TG_QUEUE_CONSTRUCT_AS=plan",
+		"TERRAGRUNT_EXCLUDE_DIR=dns", "TERRAGRUNT_INCLUDE_DIR=network", "TERRAGRUNT_EXCLUDES_FILE=excludes",
+		"TERRAGRUNT_QUEUE_INCLUDE_UNITS_READING=a.tf", "TERRAGRUNT_MODULES_THAT_INCLUDE=root.hcl",
+		"TERRAGRUNT_WORKING_DIR=network", "TERRAGRUNT_CONFIG=other.hcl",
+	}
+	if got := withoutUnitSelection(append(slices.Clone(dropped), kept...)); !slices.Equal(got, kept) {
+		t.Errorf("got %q, want %q", got, kept)
+	}
+}
+
+func TestUnitsOnDisk(t *testing.T) {
+	dir := t.TempDir()
+	for _, file := range []string{
+		"a/terragrunt.hcl", "a/nested/terragrunt.hcl", ".hidden/terragrunt.hcl", "stack/.terragrunt-stack/b/terragrunt.hcl",
+		"a/.terragrunt-cache/x/terragrunt.hcl", "a/.terraform/x/terragrunt.hcl", ".git/terragrunt.hcl",
+		"stack/terragrunt.stack.hcl", "module/main.tf",
+	} {
+		if err := os.MkdirAll(filepath.Join(dir, filepath.Dir(file)), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, file), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := unitsOnDisk(dir)
+	slices.Sort(got)
+	if want := []string{".hidden", "a", "a/nested", "stack/.terragrunt-stack/b"}; err != nil || !slices.Equal(got, want) {
+		t.Errorf("got %q and error %v, want %q", got, err, want)
 	}
 }

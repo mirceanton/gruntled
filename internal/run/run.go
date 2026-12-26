@@ -45,19 +45,10 @@ func (o *Outcome) Unexplained() bool {
 	return false
 }
 
-// Plan plans every unit and saves the run. A unit that isn't planned makes the run's status failed, but isn't an error.
-// If ctx is cancelled, Plan stops Terragrunt, deletes the scratch files and records the run as interrupted.
-func Plan(ctx context.Context, config Config) (*Outcome, error) {
-	return plan(ctx, config, result.KindPlan)
-}
-
-// Drift is like Plan, but its summary says whether the infrastructure still matches the code. Finding drift doesn't make
-// the run's status failed.
-func Drift(ctx context.Context, config Config) (*Outcome, error) {
-	return plan(ctx, config, result.KindDrift)
-}
-
-func plan(ctx context.Context, config Config, kind result.Kind) (*Outcome, error) {
+// Execute plans every unit and saves the run. A unit that isn't planned makes the run's status failed, but isn't an
+// error, and neither is drift. If ctx is cancelled, Execute stops Terragrunt, deletes the scratch files and records the
+// run as interrupted.
+func Execute(ctx context.Context, config Config, kind result.Kind) (*Outcome, error) {
 	// Terragrunt creates files in the repo, so this must come first.
 	commit := git.Commit(ctx, config.Repo)
 	saved, err := store.Start(config.Results, kind, commit, time.Now())

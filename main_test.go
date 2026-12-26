@@ -8,22 +8,30 @@ import (
 	"github.com/creack/pty"
 
 	"github.com/mirceanton/gruntled/internal/result"
+	"github.com/mirceanton/gruntled/internal/run"
+	"github.com/mirceanton/gruntled/internal/store"
 )
 
 // The exit codes are in section 10 of docs/design.md.
 func TestExitCode(t *testing.T) {
 	for _, test := range []struct {
+		status store.Status
 		result result.Completion
 		want   int
 	}{
-		{result.Complete, 0},
-		{result.Clean, 0},
-		{result.Drifted, 2},
-		{result.Incomplete, 1},
-		{"", 1},
+		{store.Succeeded, result.Complete, 0},
+		{store.Succeeded, result.Clean, 0},
+		{store.Succeeded, result.Drifted, 2},
+		{store.Failed, result.Incomplete, 1},
+		// The run's status decides, whatever its result says.
+		{store.Failed, result.Clean, 1},
+		{store.Failed, result.Drifted, 1},
+		{store.Interrupted, result.Drifted, 1},
+		{"", result.Complete, 1},
 	} {
-		if got := exitCode(test.result); got != test.want {
-			t.Errorf("%q: got %d, want %d", test.result, got, test.want)
+		outcome := &run.Outcome{Status: test.status, Summary: result.PublicSummary{Result: test.result}}
+		if got := exitCode(outcome); got != test.want {
+			t.Errorf("%q and %q: got %d, want %d", test.status, test.result, got, test.want)
 		}
 	}
 }

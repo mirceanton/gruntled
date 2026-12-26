@@ -61,6 +61,10 @@ The summary shows each unit's status with a count for every kind of change, then
 is provisional when one it depends on also has changes, because applying those can change its own plan. The command
 exits 0 only if every unit was planned.
 
+Every run covers every unit in full. Terragrunt's filter files and variables such as `TG_FILTER` are ignored, and a
+`.terragrunt-excludes` file stops the run. A unit that has an `exclude` block for plans, or is planned with arguments such
+as `-target` or `-refresh=false`, is reported as unknown. The [design](docs/design.md#full-coverage) has the details.
+
 To check for drift, run `gruntled drift` in a checkout of what was last applied, because changes that aren't applied yet
 count as drift too. It plans every unit and prints the same output, plus a result:
 
