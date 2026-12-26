@@ -68,28 +68,32 @@ func TestToolVersions(t *testing.T) {
 func TestFirstPlan(t *testing.T) {
 	t.Parallel()
 	checkPlan(t, newProject(t), 1, `
-UNIT        STATUS   CREATE  UPDATE  DESTROY
-app/api     changes  1       0       0
-app/web     changes  1       0       0
-database    changes  2       0       0
-dns         failed   -       -       -
-network     changes  2       0       0
-secrets     changes  2       0       0
-standalone  changes  0       0       0
+UNIT        STATUS   CREATE  UPDATE  REPLACE  DESTROY  IMPORT  FORGET  MOVE  OUTPUT  PROVISIONAL
+app/api     changes  1       0       0        0        0       0       0     1       yes
+app/web     changes  1       0       0        0        0       0       0     1       yes
+database    changes  2       0       0        0        0       0       0     1       yes
+dns         failed   -       -       -        -        -       -       -     -       yes
+network     changes  2       0       0        0        0       0       0     2       no
+secrets     changes  2       0       0        0        0       0       0     2       no
+standalone  changes  0       0       0        0        0       0       0     1       no
+
+Risk: high
 `)
 }
 
 func TestSecondPlan(t *testing.T) {
 	t.Parallel()
 	checkPlan(t, appliedProject(t), 0, `
-UNIT        STATUS      CREATE  UPDATE  DESTROY
-app/api     no_changes  0       0       0
-app/web     no_changes  0       0       0
-database    no_changes  0       0       0
-dns         no_changes  0       0       0
-network     no_changes  0       0       0
-secrets     no_changes  0       0       0
-standalone  no_changes  0       0       0
+UNIT        STATUS      CREATE  UPDATE  REPLACE  DESTROY  IMPORT  FORGET  MOVE  OUTPUT  PROVISIONAL
+app/api     no_changes  0       0       0        0        0       0       0     0       no
+app/web     no_changes  0       0       0        0        0       0       0     0       no
+database    no_changes  0       0       0        0        0       0       0     0       no
+dns         no_changes  0       0       0        0        0       0       0     0       no
+network     no_changes  0       0       0        0        0       0       0     0       no
+secrets     no_changes  0       0       0        0        0       0       0     0       no
+standalone  no_changes  0       0       0        0        0       0       0     0       no
+
+Risk: none
 `)
 }
 
@@ -102,8 +106,12 @@ func TestScenarios(t *testing.T) {
 	}
 	for _, file := range files {
 		var expected struct {
-			Run   string
-			Units map[string]expectedUnit
+			Run      string
+			Units    map[string]expectedUnit
+			Gruntled struct {
+				Risk        string
+				Provisional []string
+			}
 		}
 		data, err := os.ReadFile(file)
 		if err != nil {
@@ -123,14 +131,19 @@ func TestScenarios(t *testing.T) {
 			stdout, exit := runPlan(t, project)
 
 			wantExit := 0
-			want := []string{"UNIT STATUS CREATE UPDATE DESTROY"}
+			want := []string{"UNIT STATUS CREATE UPDATE REPLACE DESTROY IMPORT FORGET MOVE OUTPUT PROVISIONAL"}
 			for _, name := range slices.Sorted(maps.Keys(expected.Units)) {
 				unit := expected.Units[name]
-				want = append(want, name+" "+unit.row())
+				provisional := "no"
+				if slices.Contains(expected.Gruntled.Provisional, name) {
+					provisional = "yes"
+				}
+				want = append(want, name+" "+unit.row()+" "+provisional)
 				if !unit.planned() {
 					wantExit = 1
 				}
 			}
+			want = append(want, "", "Risk: "+expected.Gruntled.Risk)
 			var got []string
 			for line := range strings.Lines(stdout) {
 				got = append(got, strings.Join(strings.Fields(line), " "))
@@ -147,26 +160,21 @@ func TestScenarios(t *testing.T) {
 
 // expectedUnit is a unit in a scenario's expected.json.
 type expectedUnit struct {
-	Status                        string
-	Create, Update, Destroy       int
-	Replace, Import, Forget, Move int
+	Status                           string
+	Create, Update, Replace, Destroy int
+	Import, Forget, Move, Output     int
 }
 
-// planned reports whether gruntled should show the unit as planned. It can't count some changes yet (issue #3), so a
-// unit with one of them is unknown.
 func (u expectedUnit) planned() bool {
-	return (u.Status == "no_changes" || u.Status == "changes") && u.Replace+u.Import+u.Forget+u.Move == 0
+	return u.Status == "no_changes" || u.Status == "changes"
 }
 
 func (u expectedUnit) row() string {
-	switch {
-	case u.planned():
-		return fmt.Sprintf("%s %d %d %d", u.Status, u.Create, u.Update, u.Destroy)
-	case u.Status == "changes":
-		return "unknown - - -"
-	default:
-		return u.Status + " - - -"
+	if !u.planned() {
+		return u.Status + strings.Repeat(" -", 8)
 	}
+	return fmt.Sprintf("%s %d %d %d %d %d %d %d %d", u.Status,
+		u.Create, u.Update, u.Replace, u.Destroy, u.Import, u.Forget, u.Move, u.Output)
 }
 
 // Terragrunt exits 0 after an interrupted run even if units failed, so the report must decide.
@@ -175,15 +183,45 @@ func TestExitCodeIsNotTrusted(t *testing.T) {
 	project := appliedProject(t)
 	applyScenario(t, "plan-failure", project)
 	checkPlan(t, project, 1, `
-UNIT        STATUS      CREATE  UPDATE  DESTROY
-app/api     blocked     -       -       -
-app/web     blocked     -       -       -
-database    failed      -       -       -
-dns         blocked     -       -       -
-network     no_changes  0       0       0
-secrets     no_changes  0       0       0
-standalone  no_changes  0       0       0
+UNIT        STATUS      CREATE  UPDATE  REPLACE  DESTROY  IMPORT  FORGET  MOVE  OUTPUT  PROVISIONAL
+app/api     blocked     -       -       -        -        -       -       -     -       no
+app/web     blocked     -       -       -        -        -       -       -     -       no
+database    failed      -       -       -        -        -       -       -     -       no
+dns         blocked     -       -       -        -        -       -       -     -       no
+network     no_changes  0       0       0        0        0       0       0     0       no
+secrets     no_changes  0       0       0        0        0       0       0     0       no
+standalone  no_changes  0       0       0        0        0       0       0     0       no
+
+Risk: high
 `, tamper(t, `exit_code=0`)...)
+}
+
+// Terragrunt fails a unit whose dependencies block names another unit's file, and lists the dependency as that file.
+func TestDependencyOnFile(t *testing.T) {
+	t.Parallel()
+	project := appliedProject(t)
+	applyScenario(t, "import", project)
+	file := filepath.Join(project, "infrastructure/standalone/terragrunt.hcl")
+	config, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	config = append(config, "\ndependencies {\n  paths = [\"../network/terragrunt.hcl\"]\n}\n"...)
+	if err := os.WriteFile(file, config, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	checkPlan(t, project, 1, `
+UNIT        STATUS      CREATE  UPDATE  REPLACE  DESTROY  IMPORT  FORGET  MOVE  OUTPUT  PROVISIONAL
+app/api     no_changes  0       0       0        0        0       0       0     0       yes
+app/web     no_changes  0       0       0        0        0       0       0     0       yes
+database    no_changes  0       0       0        0        0       0       0     0       yes
+dns         no_changes  0       0       0        0        0       0       0     0       yes
+network     changes     0       0       0        0        1       0       0     0       no
+secrets     no_changes  0       0       0        0        0       0       0     0       no
+standalone  failed      -       -       -        -        -       -       -     -       yes
+
+Risk: high
+`)
 }
 
 // A stack's units don't exist until Terragrunt generates them during the run.
@@ -192,15 +230,17 @@ func TestGeneratedUnitMissingFromReport(t *testing.T) {
 	project := appliedProject(t)
 	applyScenario(t, "stack", project)
 	checkPlan(t, project, 1, `
-UNIT                               STATUS      CREATE  UPDATE  DESTROY
-app/api                            no_changes  0       0       0
-app/web                            no_changes  0       0       0
-database                           no_changes  0       0       0
-dns                                no_changes  0       0       0
-network                            no_changes  0       0       0
-secrets                            no_changes  0       0       0
-stack/.terragrunt-stack/generated  unknown     -       -       -
-standalone                         no_changes  0       0       0
+UNIT                               STATUS      CREATE  UPDATE  REPLACE  DESTROY  IMPORT  FORGET  MOVE  OUTPUT  PROVISIONAL
+app/api                            no_changes  0       0       0        0        0       0       0     0       no
+app/web                            no_changes  0       0       0        0        0       0       0     0       no
+database                           no_changes  0       0       0        0        0       0       0     0       no
+dns                                no_changes  0       0       0        0        0       0       0     0       no
+network                            no_changes  0       0       0        0        0       0       0     0       no
+secrets                            no_changes  0       0       0        0        0       0       0     0       no
+stack/.terragrunt-stack/generated  unknown     -       -       -        -        -       -       -     -       no
+standalone                         no_changes  0       0       0        0        0       0       0     0       no
+
+Risk: high
 `, tamper(t, `
 		edited=$(jq 'map(select(.Name | startswith("stack/") | not))' "$report")
 		echo "$edited" >"$report"
@@ -210,15 +250,17 @@ standalone                         no_changes  0       0       0
 func TestMissingResultsAreUnknown(t *testing.T) {
 	t.Parallel()
 	checkPlan(t, appliedProject(t), 1, `
-UNIT         STATUS      CREATE  UPDATE  DESTROY
-app/api      no_changes  0       0       0
-app/web      no_changes  0       0       0
-database     unknown     -       -       -
-dns          unknown     -       -       -
-network      unknown     -       -       -
-not-in-find  failed      -       -       -
-secrets      unknown     -       -       -
-standalone   no_changes  0       0       0
+UNIT         STATUS      CREATE  UPDATE  REPLACE  DESTROY  IMPORT  FORGET  MOVE  OUTPUT  PROVISIONAL
+app/api      no_changes  0       0       0        0        0       0       0     0       no
+app/web      no_changes  0       0       0        0        0       0       0     0       no
+database     unknown     -       -       -        -        -       -       -     -       no
+dns          unknown     -       -       -        -        -       -       -     -       no
+network      unknown     -       -       -        -        -       -       -     -       no
+not-in-find  failed      -       -       -        -        -       -       -     -       no
+secrets      unknown     -       -       -        -        -       -       -     -       no
+standalone   no_changes  0       0       0        0        0       0       0     0       no
+
+Risk: high
 `, tamper(t, `
 		edited=$(jq 'map(select(.Name != "network")) + [{Name: "not-in-find", Result: "failed"}]' "$report")
 		echo "$edited" >"$report"
@@ -238,14 +280,16 @@ func TestUnusableReport(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 			checkPlan(t, appliedProject(t), 1, `
-UNIT        STATUS   CREATE  UPDATE  DESTROY
-app/api     unknown  -       -       -
-app/web     unknown  -       -       -
-database    unknown  -       -       -
-dns         unknown  -       -       -
-network     unknown  -       -       -
-secrets     unknown  -       -       -
-standalone  unknown  -       -       -
+UNIT        STATUS   CREATE  UPDATE  REPLACE  DESTROY  IMPORT  FORGET  MOVE  OUTPUT  PROVISIONAL
+app/api     unknown  -       -       -        -        -       -       -     -       no
+app/web     unknown  -       -       -        -        -       -       -     -       no
+database    unknown  -       -       -        -        -       -       -     -       no
+dns         unknown  -       -       -        -        -       -       -     -       no
+network     unknown  -       -       -        -        -       -       -     -       no
+secrets     unknown  -       -       -        -        -       -       -     -       no
+standalone  unknown  -       -       -        -        -       -       -     -       no
+
+Risk: high
 `, tamper(t, test.commands)...)
 		})
 	}

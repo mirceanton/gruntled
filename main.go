@@ -173,17 +173,23 @@ func printPrivate(w io.Writer, units []terragrunt.Unit) {
 	}
 }
 
-// printSummary writes a table of the results. It takes only the public summary, because it also runs in public CI.
+// printSummary writes a table of the results and the risk level. It takes only the public summary, because it also runs in public CI.
 func printSummary(w io.Writer, summary result.PublicSummary) error {
 	table := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(table, "UNIT\tSTATUS\tCREATE\tUPDATE\tDESTROY")
+	fmt.Fprintln(table, "UNIT\tSTATUS\tCREATE\tUPDATE\tREPLACE\tDESTROY\tIMPORT\tFORGET\tMOVE\tOUTPUT\tPROVISIONAL")
 	for _, unit := range summary.Units {
-		counts := "-\t-\t-"
+		counts := "-\t-\t-\t-\t-\t-\t-\t-"
 		if c := unit.Counts; c != nil {
-			counts = fmt.Sprintf("%d\t%d\t%d", c.Create, c.Update, c.Destroy)
+			counts = fmt.Sprintf("%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d",
+				c.Create, c.Update, c.Replace, c.Destroy, c.Import, c.Forget, c.Move, c.Output)
 		}
-		fmt.Fprintf(table, "%s\t%s\t%s\n", unit.Name, unit.Status, counts)
+		provisional := "no"
+		if unit.Provisional {
+			provisional = "yes"
+		}
+		fmt.Fprintf(table, "%s\t%s\t%s\t%s\n", unit.Name, unit.Status, counts, provisional)
 	}
+	fmt.Fprintf(table, "\nRisk: %s\n", summary.Risk)
 	return table.Flush()
 }
 

@@ -15,6 +15,7 @@ func TestSummaryFormat(t *testing.T) {
   "kind": "plan",
   "commit": "c15c54e",
   "result": "incomplete",
+  "risk": "high",
   "tools": {
     "terragrunt": "1.2.0",
     "opentofu": "1.13.2"
@@ -23,20 +24,30 @@ func TestSummaryFormat(t *testing.T) {
     {
       "name": "app/api",
       "status": "changes",
+      "provisional": true,
       "counts": {
         "create": 1,
         "update": 2,
-        "destroy": 3
+        "replace": 3,
+        "destroy": 4,
+        "import": 5,
+        "forget": 6,
+        "move": 7,
+        "output": 8
       }
     },
     {
       "name": "network",
-      "status": "failed"
+      "status": "failed",
+      "provisional": false
     }
   ]
 }`
 	summary := Summarise("20261226T140312Z-plan", "plan", "c15c54e", terragrunt.Versions{Terragrunt: "1.2.0", OpenTofu: "1.13.2"}, []Unit{
-		{Name: "app/api", Status: Changes, Counts: Counts{Create: 1, Update: 2, Destroy: 3}},
+		{
+			Name: "app/api", Status: Changes, Provisional: true,
+			Counts: Counts{Create: 1, Update: 2, Replace: 3, Destroy: 4, Import: 5, Forget: 6, Move: 7, Output: 8},
+		},
 		{Name: "network", Status: Failed},
 	})
 	got, err := json.MarshalIndent(summary, "", "  ")

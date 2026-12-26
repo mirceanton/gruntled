@@ -11,14 +11,16 @@ type PublicSummary struct {
 	// Commit is empty if no commit matches what was planned.
 	Commit string              `json:"commit,omitempty"`
 	Result Completion          `json:"result"`
+	Risk   Risk                `json:"risk"`
 	Tools  terragrunt.Versions `json:"tools"`
 	Units  []PublicUnit        `json:"units"`
 }
 
 // PublicUnit is one unit in a PublicSummary.
 type PublicUnit struct {
-	Name   string `json:"name"`
-	Status Status `json:"status"`
+	Name        string `json:"name"`
+	Status      Status `json:"status"`
+	Provisional bool   `json:"provisional"`
 	// Counts is nil if the unit wasn't planned, because zeros would look like a unit without changes.
 	Counts *Counts `json:"counts,omitempty"`
 }
@@ -33,9 +35,9 @@ const (
 
 // Summarise returns the public summary of a run.
 func Summarise(runID, kind, commit string, tools terragrunt.Versions, units []Unit) PublicSummary {
-	summary := PublicSummary{Schema: 1, RunID: runID, Kind: kind, Commit: commit, Result: Complete, Tools: tools}
+	summary := PublicSummary{Schema: 1, RunID: runID, Kind: kind, Commit: commit, Result: Complete, Risk: RunRisk(units), Tools: tools}
 	for _, unit := range units {
-		public := PublicUnit{Name: unit.Name, Status: unit.Status}
+		public := PublicUnit{Name: unit.Name, Status: unit.Status, Provisional: unit.Provisional}
 		if unit.Status.Planned() {
 			public.Counts = &unit.Counts
 		} else {

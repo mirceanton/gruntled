@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -28,6 +29,8 @@ type Unit struct {
 	PlanText string
 	// ErrorText is why the unit didn't succeed. It is private.
 	ErrorText string
+	// Dependencies names the units this one depends on directly.
+	Dependencies []string
 }
 
 // Versions holds the versions of the tools used.
@@ -126,10 +129,11 @@ func PlanAll(ctx context.Context, dir, scratch string, log *os.File) ([]Unit, er
 	}
 
 	// The run generates the units of stacks, so look for units after it.
-	names, err := find(ctx, dir, log)
+	dependencies, err := find(ctx, dir, log)
 	if err != nil {
 		return nil, err
 	}
+	names := slices.Collect(maps.Keys(dependencies))
 	report := readReport(reportFile)
 	for name := range report {
 		if !slices.Contains(names, name) {
@@ -142,10 +146,11 @@ func PlanAll(ctx context.Context, dir, scratch string, log *os.File) ([]Unit, er
 	slots := make(chan struct{}, runtime.NumCPU())
 	for i, name := range names {
 		units[i] = Unit{
-			Name:      name,
-			Result:    report[name].Result,
-			Plan:      readPlan(filepath.Join(jsonDir, name, "tfplan.json")),
-			ErrorText: report[name].errorText(),
+			Name:         name,
+			Result:       report[name].Result,
+			Plan:         readPlan(filepath.Join(jsonDir, name, "tfplan.json")),
+			ErrorText:    report[name].errorText(),
+			Dependencies: dependencies[name],
 		}
 		wait.Go(func() {
 			slots <- struct{}{}
@@ -172,27 +177,36 @@ func show(ctx context.Context, dir, file string, unit *Unit) {
 	}
 }
 
-// find returns the name of every unit under dir.
-func find(ctx context.Context, dir string, log io.Writer) ([]string, error) {
-	text, err := output(ctx, dir, log, "terragrunt", "find", "--json")
+// find returns every unit under dir, with the names of the units it depends on directly.
+func find(ctx context.Context, dir string, log io.Writer) (map[string][]string, error) {
+	text, err := output(ctx, dir, log, "terragrunt", "find", "--json", "--dependencies")
 	if err != nil {
 		return nil, err
 	}
-	var found []struct{ Type, Path string }
+	var found []struct {
+		Type, Path   string
+		Dependencies []string
+	}
 	if err := json.Unmarshal(text, &found); err != nil {
 		return nil, fmt.Errorf("terragrunt find: %w", err)
 	}
-	var names []string
+	units := make(map[string][]string, len(found))
 	for _, component := range found {
 		// A stack is never planned itself, only the units it generates.
 		if component.Type != "stack" {
-			names = append(names, component.Path)
+			for i, path := range component.Dependencies {
+				// A dependency on a unit's file is listed as that file. Terragrunt won't plan the dependent.
+				if info, err := os.Stat(filepath.Join(dir, path)); err == nil && !info.IsDir() {
+					component.Dependencies[i] = filepath.Dir(path)
+				}
+			}
+			units[component.Path] = component.Dependencies
 		}
 	}
-	if len(names) == 0 {
+	if len(units) == 0 {
 		return nil, fmt.Errorf("no units found in %s", dir)
 	}
-	return names, nil
+	return units, nil
 }
 
 // reportEntry is one unit in Terragrunt's report.

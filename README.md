@@ -56,8 +56,9 @@ system's temporary directory. Set `GRUNTLED_RESULTS_DIR` and `GRUNTLED_SCRATCH_D
 even after a failure or Ctrl-C, but not if `gruntled` is killed with SIGKILL or the power goes out. If that happens, delete
 the directory named after the run, such as `20261226T140312Z-plan`, yourself. Old runs aren't deleted automatically yet.
 
-The summary shows each unit's status with its create, update and destroy counts. A unit with any other kind of resource
-change shows as `unknown` for now. The command exits 0 only if every unit was planned.
+The summary shows each unit's status with a count for every kind of change, then the risk level of the whole run. A unit
+is provisional when one it depends on also has changes, because applying those can change its own plan. The command
+exits 0 only if every unit was planned.
 
 ## Development
 

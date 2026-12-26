@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -64,23 +65,35 @@ func TestSavedRun(t *testing.T) {
 		t.Errorf("status %q, want failed", got)
 	}
 
-	var summary struct {
-		RunID  string `json:"run_id"`
-		Result string
-		Tools  map[string]string
-		Units  []struct{ Name, Status string }
-	}
+	var summary map[string]any
 	if err := json.Unmarshal([]byte(run.read(t, "summary.json")), &summary); err != nil {
 		t.Fatal(err)
 	}
-	if summary.RunID != filepath.Base(run.dir(t)) || !regexp.MustCompile(`^\d{8}T\d{6}Z-plan$`).MatchString(summary.RunID) {
-		t.Errorf("run ID %q in %s", summary.RunID, run.dir(t))
+	id := filepath.Base(run.dir(t))
+	if summary["run_id"] != id || !regexp.MustCompile(`^\d{8}T\d{6}Z-plan$`).MatchString(id) {
+		t.Errorf("run ID %q in %s", summary["run_id"], id)
 	}
-	if summary.Result != "incomplete" || summary.Tools["terragrunt"] != "1.2.0" || summary.Tools["opentofu"] != "1.13.2" {
-		t.Errorf("got %+v", summary)
+	delete(summary, "run_id")
+	const noChanges = `{"create": 0, "update": 0, "replace": 0, "destroy": 0, "import": 0, "forget": 0, "move": 0, "output": 0}`
+	var wantSummary map[string]any
+	if err := json.Unmarshal([]byte(`{
+		"schema": 1, "kind": "plan", "result": "incomplete", "risk": "high",
+		"tools": {"terragrunt": "1.2.0", "opentofu": "1.13.2"},
+		"units": [
+			{"name": "app/api", "status": "blocked", "provisional": true},
+			{"name": "app/web", "status": "blocked", "provisional": true},
+			{"name": "database", "status": "failed", "provisional": true},
+			{"name": "dns", "status": "blocked", "provisional": true},
+			{"name": "network", "status": "no_changes", "provisional": false, "counts": `+noChanges+`},
+			{"name": "secrets", "status": "changes", "provisional": false, "counts":
+				{"create": 0, "update": 1, "replace": 0, "destroy": 0, "import": 0, "forget": 0, "move": 0, "output": 1}},
+			{"name": "standalone", "status": "no_changes", "provisional": false, "counts": `+noChanges+`}
+		]
+	}`), &wantSummary); err != nil {
+		t.Fatal(err)
 	}
-	if len(summary.Units) != 7 || summary.Units[2].Name != "database" || summary.Units[2].Status != "failed" {
-		t.Errorf("got units %+v", summary.Units)
+	if !reflect.DeepEqual(summary, wantSummary) {
+		t.Errorf("got summary  %v\nwant summary %v", summary, wantSummary)
 	}
 }
 
@@ -130,7 +143,7 @@ func TestWhatIsPrinted(t *testing.T) {
 			run.run(t)
 			run.checkScratch(t)
 			stdout := run.stdout.String()
-			if !strings.Contains(stdout, "UNIT        STATUS      CREATE  UPDATE  DESTROY\n") {
+			if !strings.Contains(stdout, "UNIT  ") || !strings.Contains(stdout, "\nRisk: high\n") {
 				t.Errorf("no summary in:\n%s", stdout)
 			}
 			if !test.full {

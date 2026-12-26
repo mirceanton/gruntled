@@ -10,5 +10,6 @@
     "network": { "status": "no_changes" },
     "secrets": { "status": "no_changes" },
     "standalone": { "status": "no_changes" }
-  }
+  },
+  "gruntled": { "risk": "low", "provisional": [] }
 }

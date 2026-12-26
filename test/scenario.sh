@@ -4,7 +4,8 @@
 # A scenario is a directory in scenarios/ with:
 #   change.patch   edits to the project's files
 #   state.sh       edits to stored state, run from the copy. The copy must have been applied first
-#   expected.json  what Terragrunt alone should report afterwards, starting from an applied project
+#   expected.json  what Terragrunt alone should report afterwards, starting from an applied project.
+#                  For plans, .gruntled holds what only gruntled works out: the risk level and the provisional units
 # Each has at least one of the first two.
 set -euo pipefail
 

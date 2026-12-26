@@ -10,5 +10,6 @@
     "secrets": { "status": "no_changes" },
     "stack/.terragrunt-stack/generated": { "status": "changes", "output": 1 },
     "standalone": { "status": "no_changes" }
-  }
+  },
+  "gruntled": { "risk": "low", "provisional": [] }
 }
