@@ -49,6 +49,7 @@ GitHub only ever receives unit names, counts, statuses, a risk level and a link.
 | GitHub output | One check run and one comment, updated in place |
 | Forge support | GitHub only, behind an interface |
 | Drift alerts | Metrics always, GitHub issue optional |
+| UI stack | Go templates, Tailwind CSS and Basecoat, with a little plain JavaScript. All embedded in the binary |
 | UI login | Left to a reverse proxy or ingress. The app has none |
 | LLM summary | Later, optional, private UI only |
 
@@ -462,11 +463,25 @@ On a laptop, `plan` prints the full readable plan. When `CI=true` it prints only
 
 ### Pages
 
-1. **Home:** "Needs attention" first (blocked, failed or interrupted applies, drift, high-risk PRs), then open PRs, then recent runs.
+The approved mocks are in [ui/](ui/README.md). Follow their layout, wording and behaviour.
+
+1. **Overview:** "Needs attention" first (blocked, failed or interrupted applies, drift, high-risk PRs), then open PRs, then recent runs.
 2. **Run:** summary table, then each unit's plan or error, with destroys and replaces first.
-3. **History:** runs filtered by kind and result.
+3. **Runs:** all runs, filtered by kind and result.
 
 Pages are rendered on the server from the result files. There are no actions.
+
+### Stack
+
+- Go `html/template` renders every page, so values are escaped by default.
+- [Tailwind CSS](https://tailwindcss.com) with [Basecoat](https://basecoatui.com) provides the styling. Basecoat's CSS is copied into the repo, and Tailwind's standalone program builds one stylesheet, so the app needs no Node.
+- A small plain JavaScript file adds the theme switch, instant filtering and similar extras. Every page can be read and filtered without it.
+- The stylesheet, script, icons and Geist fonts are embedded in the binary. Pages load nothing from other hosts.
+- Light and dark themes follow the system until the reader picks one. Every page works at phone width.
+
+The mocks were built with the Node version of Tailwind. The standalone program still has to be tried with the copied Basecoat CSS.
+
+A JavaScript framework such as React or Svelte would add a Node build and a JSON API to pages that mostly show finished results. Reconsider one if the UI needs live logs or much more interaction.
 
 ### Deleted units
 

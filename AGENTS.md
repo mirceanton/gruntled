@@ -6,6 +6,8 @@
 build in the order of its build plan (section 12), starting at phase 1. Phase 0 is done separately in the Terraform repos.
 When a change departs from the design, update the design in the same commit.
 
+For UI work, follow the approved mocks in [docs/ui/](docs/ui/README.md).
+
 ## Invariants
 
 - **Public-safe output.** Everything sent to GitHub goes through `PublicSummary`: unit names, counts, statuses, risk

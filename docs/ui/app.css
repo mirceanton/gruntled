@@ -1,0 +1,74 @@
+@import "tailwindcss" source(none);
+@source "./*.html";
+@import "../node_modules/basecoat-css/dist/base/base.css";
+@import "../node_modules/basecoat-css/dist/components/badge.css";
+@import "../node_modules/basecoat-css/dist/components/button.css";
+@import "../node_modules/basecoat-css/dist/components/card.css";
+@import "../node_modules/basecoat-css/dist/components/native-select.css";
+@import "../node_modules/basecoat-css/dist/styles/vega.css";
+
+/* Follow the system theme without JavaScript. data-theme overrides it. */
+@custom-variant dark {
+  &:is([data-theme="dark"] *) { @slot; }
+  @media (prefers-color-scheme: dark) { &:not([data-theme="light"] *) { @slot; } }
+}
+
+@font-face { font-family: "Geist"; src: url("fonts/geist.woff2") format("woff2"); font-weight: 100 900; font-display: swap }
+@font-face { font-family: "Geist Mono"; src: url("fonts/geist-mono.woff2") format("woff2"); font-weight: 100 900; font-display: swap }
+
+:root {
+  color-scheme: light dark;
+  --background: light-dark(oklch(0.978 0.002 90), oklch(0.17 0.003 90));
+  --foreground: light-dark(oklch(0.2 0.005 90), oklch(0.96 0.003 90));
+  --card: light-dark(#fff, oklch(0.215 0.003 90));
+  --card-foreground: var(--foreground);
+  --primary: light-dark(oklch(0.24 0.005 90), oklch(0.94 0.003 90));
+  --primary-foreground: light-dark(#fff, oklch(0.2 0.003 90));
+  --muted: light-dark(oklch(0.965 0.002 90), oklch(0.255 0.003 90));
+  --muted-foreground: light-dark(oklch(0.49 0.006 90), oklch(0.74 0.005 90));
+  --accent: var(--muted);
+  --accent-foreground: var(--foreground);
+  --border: light-dark(oklch(0.915 0.003 90), oklch(0.32 0.004 90));
+  --input: light-dark(oklch(0.87 0.003 90), oklch(0.4 0.004 90));
+  --ring: light-dark(oklch(0.6 0.12 255), oklch(0.7 0.12 255));
+  --ok: light-dark(oklch(0.49 0.12 155), oklch(0.8 0.13 158));
+  --warn: light-dark(oklch(0.54 0.14 58), oklch(0.83 0.12 80));
+  --bad: light-dark(oklch(0.52 0.19 26), oklch(0.75 0.14 24));
+  --swap: light-dark(oklch(0.5 0.17 325), oklch(0.79 0.12 325));
+  --info: light-dark(oklch(0.5 0.14 255), oklch(0.78 0.1 250));
+}
+:root[data-theme="light"] { color-scheme: light }
+:root[data-theme="dark"] { color-scheme: dark }
+
+@layer components {
+  .moon { display: none; @variant dark { display: block } }
+  .sun { @variant dark { display: none } }
+
+  /* One tone drives text, tint and border, so every status looks related */
+  .create, .ok { --tone: var(--ok) }
+  .update, .warn { --tone: var(--warn) }
+  .replace { --tone: var(--swap) }
+  .destroy, .bad { --tone: var(--bad) }
+  .info { --tone: var(--info) }
+  .quiet { --tone: var(--muted-foreground) }
+  .tint { color: var(--tone); background: color-mix(in oklab, var(--tone) 11%, transparent) }
+  .badge { font-size: 13px; line-height: 18px; gap: 5px; border-color: color-mix(in oklab, var(--tone) 22%, transparent) }
+  .status { border-color: color-mix(in oklab, var(--tone) 35%, var(--border)) }
+  .status > header { background: color-mix(in oklab, var(--tone) 7%, transparent) }
+
+  .code { font: 13px/1.65 var(--font-mono); overflow-x: auto; padding-block: 12px }
+  .code span { display: block; width: max-content; min-width: 100%; padding-inline: 16px; white-space: pre }
+  .code span[class] { color: var(--tone); background: color-mix(in oklab, var(--tone) 9%, transparent) }
+  [data-copy] .code span { width: auto; white-space: pre-wrap; padding-left: calc(16px + 2ch); text-indent: -2ch }
+  [data-copy] .code i { font-style: normal; white-space: nowrap }
+  .code .about { color: var(--muted-foreground); background: none }
+
+  .plan > summary { list-style: none; cursor: pointer }
+  .plan > summary::-webkit-details-marker { display: none }
+  .plan .chev { transition: rotate .15s }
+  .plan[open] > summary .chev { rotate: 90deg }
+  .plan[open] > summary { border-bottom: 1px solid var(--border) }
+}
+.badge.tint[data-variant] { color: var(--tone); background: color-mix(in oklab, var(--tone) 11%, transparent); border-color: color-mix(in oklab, var(--tone) 25%, transparent) }
+@media (pointer: coarse) { .btn { min-height: 44px } }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; scroll-behavior: auto !important } }
