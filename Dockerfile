@@ -20,6 +20,10 @@ FROM build AS build-level1
 COPY test/level1 ./test/level1
 RUN go test -c -tags level1 -o /out/level1.test ./test/level1
 
+FROM build AS build-level2
+COPY test/level1 ./test/level1
+RUN go test -c -tags level1,level2 -o /out/level2.test ./test/level1
+
 FROM alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS gruntled
 # Alpine removes old packages from its repository, so git is pinned to a minor version.
 RUN apk add --no-cache 'git=~2.56'
@@ -37,6 +41,12 @@ COPY test /test
 COPY --from=build-level1 /out/level1.test /usr/local/bin/level1.test
 WORKDIR /test/level1
 ENTRYPOINT ["level1.test"]
+
+# The same tests with state in S3, plus the level 2 ones.
+FROM level1 AS level2
+RUN apk add --no-cache curl
+COPY --from=build-level2 /out/level2.test /usr/local/bin/level2.test
+ENTRYPOINT ["level2.test"]
 
 # The default target.
 FROM gruntled

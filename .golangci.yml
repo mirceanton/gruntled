@@ -1,6 +1,6 @@
 version: "2"
 run:
-  build-tags: [level1]
+  build-tags: [level1, level2]
 linters:
   settings:
     errcheck:
