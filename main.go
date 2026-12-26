@@ -15,11 +15,20 @@ import (
 const workingDir = "infrastructure"
 
 func main() {
-	if len(os.Args) != 2 || os.Args[1] != "plan" {
-		fmt.Fprintln(os.Stderr, "usage: gruntled plan")
+	var command string
+	if len(os.Args) == 2 {
+		command = os.Args[1]
+	}
+	ok, err := true, error(nil)
+	switch command {
+	case "plan":
+		ok, err = plan(os.Stdout)
+	case "version":
+		err = printVersions(os.Stdout)
+	default:
+		fmt.Fprintln(os.Stderr, "usage: gruntled plan | version")
 		os.Exit(1)
 	}
-	ok, err := plan(os.Stdout)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "gruntled:", err)
 	}

@@ -63,6 +63,49 @@ func TestToolVersions(t *testing.T) {
 	}
 }
 
+// GRUNTLED_VERSION is the version the image was built with, if it is a release.
+func TestVersion(t *testing.T) {
+	t.Parallel()
+	gruntled := "dev"
+	if version := os.Getenv("GRUNTLED_VERSION"); version != "" {
+		gruntled = version
+	}
+	for _, test := range []struct {
+		name, tool, commands string
+		wantExit             int
+		want                 string
+	}{
+		{"every tool", "", "", 0, "Terragrunt  v1.2.0\nOpenTofu    v1.13.2\n"},
+		{"broken tool", "tofu", "echo OpenTofu v1.13.2; exit 1", 1, "Terragrunt  v1.2.0\nOpenTofu    unknown\n"},
+		{"unrecognised version", "terragrunt", "echo latest", 1, "Terragrunt  unknown\nOpenTofu    v1.13.2\n"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			bin := t.TempDir()
+			if test.tool != "" {
+				script := "#!/bin/sh\n" + test.commands + "\n"
+				if err := os.WriteFile(filepath.Join(bin, test.tool), []byte(script), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var stdout, stderr bytes.Buffer
+			command := exec.Command("gruntled", "version")
+			command.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"))
+			command.Stdout, command.Stderr = &stdout, &stderr
+			err := command.Run()
+			if exit := command.ProcessState.ExitCode(); exit != test.wantExit {
+				t.Errorf("exit code %d (%v), want %d", exit, err, test.wantExit)
+			}
+			if want := "gruntled    " + gruntled + "\n" + test.want; stdout.String() != want {
+				t.Errorf("got:\n%s\nwant:\n%s", &stdout, want)
+			}
+			if test.tool == "" && stderr.Len() > 0 || !strings.Contains(stderr.String(), test.tool) {
+				t.Errorf("error output should name the tool that failed (%q), got:\n%s", test.tool, &stderr)
+			}
+		})
+	}
+}
+
 // Before the first apply, units with mock outputs can be planned. dns has none, so it fails.
 func TestFirstPlan(t *testing.T) {
 	t.Parallel()
