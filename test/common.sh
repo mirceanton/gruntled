@@ -14,11 +14,18 @@ remove_on_exit() {
 }
 
 cleanup() {
+  # A second Ctrl-C must not stop the removal. Docker reacts to it even when told to ignore it, so job control puts the
+  # removal in a process group of its own, which a terminal doesn't signal.
+  trap '' INT TERM
   # A background job could still create something.
   wait
-  docker rm --force --volumes "${created[@]}" >/dev/null 2>&1 || true
-  docker network rm "${created[@]}" >/dev/null 2>&1 || true
-  docker image rm "${created[@]}" >/dev/null 2>&1 || true
+  set -m
+  {
+    docker rm --force --volumes "${created[@]}" || true
+    docker network rm "${created[@]}" || true
+    docker image rm "${created[@]}" || true
+  } >/dev/null 2>&1 &
+  wait
 }
 
 # Starts an S3 backend on a new network, both named after the prefix. Containers on that network that are given
