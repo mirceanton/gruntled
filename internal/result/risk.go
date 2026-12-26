@@ -12,28 +12,29 @@ const (
 
 // RunRisk returns the risk level of a run with these units, which is that of its riskiest unit.
 func RunRisk(units []Unit) Risk {
-	var total Counts
+	highest := None
 	for _, unit := range units {
-		if !unit.Status.Planned() {
+		switch risk := unitRisk(unit); {
+		case risk == High:
 			return High
+		case risk == Medium, highest == None:
+			highest = risk
 		}
-		total.Create += unit.Counts.Create
-		total.Update += unit.Counts.Update
-		total.Replace += unit.Counts.Replace
-		total.Destroy += unit.Counts.Destroy
-		total.Import += unit.Counts.Import
-		total.Forget += unit.Counts.Forget
-		total.Move += unit.Counts.Move
-		total.Output += unit.Counts.Output
 	}
+	return highest
+}
+
+// unitRisk returns None only for a unit without changes.
+func unitRisk(unit Unit) Risk {
+	c := unit.Counts
 	switch {
-	case total.Destroy+total.Replace+total.Forget > 0:
-		return High
-	case total.Update+total.Import+total.Move > 0:
-		return Medium
-	case total != Counts{}:
-		return Low
-	default:
+	case unit.Status == NoChanges:
 		return None
+	case unit.Status != Changes, c.Destroy+c.Replace+c.Forget > 0:
+		return High
+	case c.Update+c.Import+c.Move > 0:
+		return Medium
+	default:
+		return Low
 	}
 }

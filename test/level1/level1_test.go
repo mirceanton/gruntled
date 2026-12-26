@@ -195,6 +195,34 @@ Risk: high
 `, tamper(t, `exit_code=0`)...)
 }
 
+// Terragrunt fails a unit whose dependencies block names another unit's file, and lists the dependency as that file.
+func TestDependencyOnFile(t *testing.T) {
+	t.Parallel()
+	project := appliedProject(t)
+	applyScenario(t, "import", project)
+	file := filepath.Join(project, "infrastructure/standalone/terragrunt.hcl")
+	config, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	config = append(config, "\ndependencies {\n  paths = [\"../network/terragrunt.hcl\"]\n}\n"...)
+	if err := os.WriteFile(file, config, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	checkPlan(t, project, 1, `
+UNIT        STATUS      CREATE  UPDATE  REPLACE  DESTROY  IMPORT  FORGET  MOVE  OUTPUT  PROVISIONAL
+app/api     no_changes  0       0       0        0        0       0       0     0       yes
+app/web     no_changes  0       0       0        0        0       0       0     0       yes
+database    no_changes  0       0       0        0        0       0       0     0       yes
+dns         no_changes  0       0       0        0        0       0       0     0       yes
+network     changes     0       0       0        0        1       0       0     0       no
+secrets     no_changes  0       0       0        0        0       0       0     0       no
+standalone  failed      -       -       -        -        -       -       -     -       yes
+
+Risk: high
+`)
+}
+
 // A stack's units don't exist until Terragrunt generates them during the run.
 func TestGeneratedUnitMissingFromReport(t *testing.T) {
 	t.Parallel()

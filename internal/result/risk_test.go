@@ -23,6 +23,8 @@ func TestRunRisk(t *testing.T) {
 		{"blocked", []Unit{{Status: Blocked}}, High},
 		{"unknown", []Unit{{Status: Unknown}}, High},
 		{"no status", []Unit{{}}, High},
+		// This is what a kind of change that RunRisk doesn't know about looks like.
+		{"changes without a known kind", []Unit{unchanged, changed(Counts{})}, Low},
 		{"riskiest change of a unit", []Unit{changed(Counts{Create: 5, Update: 1, Output: 1})}, Medium},
 		{"riskiest unit first", []Unit{changed(Counts{Destroy: 1}), changed(Counts{Update: 1}), unchanged}, High},
 		{"riskiest unit last", []Unit{unchanged, changed(Counts{Create: 1}), {Status: Failed}}, High},

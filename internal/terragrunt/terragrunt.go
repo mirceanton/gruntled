@@ -130,6 +130,12 @@ func find(dir string) (map[string][]string, error) {
 	for _, component := range found {
 		// A stack is never planned itself, only the units it generates.
 		if component.Type != "stack" {
+			for i, path := range component.Dependencies {
+				// A dependency on a unit's file is listed as that file. Terragrunt won't plan the dependent.
+				if info, err := os.Stat(filepath.Join(dir, path)); err == nil && !info.IsDir() {
+					component.Dependencies[i] = filepath.Dir(path)
+				}
+			}
 			units[component.Path] = component.Dependencies
 		}
 	}

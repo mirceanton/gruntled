@@ -83,7 +83,8 @@ func markProvisional(units []Unit, planned []terragrunt.Unit) {
 	}
 }
 
-// count counts the changes in a plan. An unrecognised action makes the unit unknown.
+// count counts the changes in a plan. An unrecognised action on a resource makes the unit unknown. On an output, any
+// action other than no-op is an output change.
 func count(plan *terragrunt.Plan) (Status, Counts) {
 	var counts Counts
 	for _, resource := range plan.ResourceChanges {
