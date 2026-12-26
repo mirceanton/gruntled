@@ -35,7 +35,8 @@ a Docker equivalent.
 
 Prove changes end to end by running the image in Docker, at the levels in section 13 of the design. A change is done when
 every level it affects passes, including the failure cases. You can start whatever containers levels 1 to 3 need without
-asking. They need no credentials: use throwaway `terraform_data` units, which need no provider downloads.
+asking. They need no credentials: use the throwaway project in `test/project/`, and add a scenario to it when a change
+needs a case it lacks.
 
 - The Docker host also runs unrelated containers. Prefix everything you create with `gruntled-test-`, publish ports on
   `127.0.0.1` only, and stop or remove only what carries that prefix.

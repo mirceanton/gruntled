@@ -505,6 +505,7 @@ No new code needed.
 
 ### Phase 1: `gruntled plan`
 
+- **First:** build the throwaway Terragrunt project described in section 13. Everything after this is tested against it.
 - Run Terragrunt, read the report and plan JSON, classify, count and set the risk level.
 - Print the full plan locally and only the summary in CI.
 - Build the image, and test it end to end at levels 1 and 2 (section 13).
@@ -578,6 +579,35 @@ Tests run the real image in Docker with real Terragrunt and OpenTofu. Kubernetes
 | 3. Server | Level 2 plus a local git remote and a fake GitHub API | Polling, checks, comments, applies, drift, UI | Nothing |
 | 4. Real GitHub | A throwaway repo and a test GitHub App | App permissions and how checks and comments look | Create the App |
 | 5. Real repos | A clone of a real Terraform repo, **plan only** | Real providers, dependency graphs and plan sizes | Provide credentials |
+
+### Throwaway project
+
+A small Terragrunt project in `test/project/`, shaped like the real repos: a `root.hcl`, a shared `globals.hcl`, local
+modules and nested units. It uses `terraform_data` and the `random` provider, so it touches nothing real but still
+exercises provider downloads, lock files and the provider cache.
+
+| Unit | Contents | Depends on |
+|---|---|---|
+| `network` | `random_pet`, `random_integer`, plain outputs | none |
+| `secrets` | `random_password`, a sensitive output and the marker value | none |
+| `database` | `random_id` and `terraform_data`, using mock outputs | `network`, `secrets` |
+| `app/api`, `app/web` | One shared local module | `database` |
+| `dns` | `terraform_data`, no mock outputs | `app/web` |
+| `standalone` | Outputs only | none |
+
+Tests copy the project to a temporary directory and then apply a named scenario to the copy:
+
+- **Changes:** create, update, replace in both orders, destroy, import, forget, move and output-only.
+- **Failures:** a unit that fails to plan, one that fails partway through an apply, and a slow one to interrupt.
+- **Repo changes:** edit `globals.hcl`, edit the shared module, add a unit, remove a unit.
+- **Drift:** change the stored state outside the project.
+
+For levels 2 and 3, the same project uses the RustFS backend. Level 3 pushes the copy to a local git remote.
+
+**Done when:** a clean copy applies fully, a second plan shows no changes, and each scenario gives the expected counts or
+failure using Terragrunt alone, before `gruntled` is involved.
+
+### Running the levels
 
 Levels 1 to 3 are self-contained: one command starts the containers, runs the tests and removes everything it created.
 They also run in CI. Level 3 must cover:
