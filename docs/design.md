@@ -9,7 +9,7 @@ Status: agreed design, not yet built. Date: 2026-12-26.
 `gruntled` is one Go binary with two uses:
 
 - **CLI:** `gruntled plan`, `apply` and `drift`, on a laptop or in CI.
-- **Server:** `gruntled serve` and `gruntled ui`, deployed to Kubernetes once per repo. It polls GitHub, plans PRs, applies `main`, runs schedules and shows full plans in a private UI.
+- **Server:** `gruntled serve` and `gruntled ui`, run as containers once per repo, on plain Docker or Kubernetes. It polls GitHub, plans PRs, applies `main`, runs schedules and shows full plans in a private UI.
 
 GitHub only ever receives unit names, counts, statuses, a risk level and a link.
 
@@ -19,7 +19,8 @@ GitHub only ever receives unit names, counts, statuses, a risk level and a link.
 - Replace three diverged sets of workflows and scripts with one tool.
 - Take results from structured data, never from log text or exit codes alone.
 - Never report a failed or blocked unit as "no changes" or "no drift".
-- Keep working from a laptop when the cluster is down.
+- Keep working from a laptop when the server is down.
+- Run on plain Docker. Kubernetes is one way to deploy it, never a requirement.
 
 ### Non-goals
 
@@ -37,17 +38,18 @@ GitHub only ever receives unit names, counts, statuses, a risk level and a link.
 | Apply trigger | Any push to `main` that touches infrastructure paths, with or without a PR |
 | Destroys | Flagged, never held. `prevent_destroy` protects irreplaceable resources |
 | PRs | Same-repo branches only, including bots. Forks are never planned |
-| Concurrency | One replica, `Recreate`, one in-memory queue, one run at a time |
+| Runtime | Any container runtime. The app never calls the Kubernetes API |
+| Concurrency | One instance per volume, one in-memory queue, one run at a time |
 | State | Cloudflare R2 with `use_lockfile`, encrypted by OpenTofu |
 | State backup | Outside the app: a daily copy from R2 to the versioned B2 buckets |
 | Tools | Terragrunt, OpenTofu and git baked into the image |
 | Secrets | Mounted as files and re-read before every run |
-| Storage | Plain files on an `openebs-zfs` volume, no database |
+| Storage | Plain files on a local volume, no database |
 | Retries | Configurable count with exponential backoff |
 | GitHub output | One check run and one comment, updated in place |
 | Forge support | GitHub only, behind an interface |
 | Drift alerts | Metrics always, GitHub issue optional |
-| UI login | Ingress OIDC plus a NetworkPolicy |
+| UI login | Left to a reverse proxy or ingress. The app has none |
 | LLM summary | Later, optional, private UI only |
 
 **Accepted consequences:**
@@ -57,7 +59,7 @@ GitHub only ever receives unit names, counts, statuses, a risk level and a link.
 
 ## 3. What was tested
 
-Tested locally with Terragrunt 1.2.0 and OpenTofu 1.13.2, using throwaway units and local or fake backends.
+Tested locally with Terragrunt 1.2.0 and OpenTofu 1.13.2, using throwaway units with local, fake and containerised S3 backends.
 
 | Finding | Effect on the design |
 |---|---|
@@ -68,7 +70,8 @@ Tested locally with Terragrunt 1.2.0 and OpenTofu 1.13.2, using throwaway units 
 | A move has the action `no-op`, plus `previous_address` | Count moves separately |
 | Replacement is `["delete","create"]` or `["create","delete"]` | Handle both orders |
 | Output-only changes have no resource changes, only `output_changes` | Count outputs separately |
-| Encrypted state worked with `dependency` outputs on a local backend | Encryption is viable. Repeat the test on R2 |
+| Encrypted state worked with `dependency` outputs, on a local backend and on S3-style storage (RustFS) | Encryption is viable. Repeat the test on R2 |
+| With `use_lockfile` on RustFS, a second apply of the same unit was refused while the first ran | Locking can be tested fully in Docker |
 | With plan encryption on, saved plans are encrypted but `--json-out-dir` files are **plain text** | Write JSON to memory-backed storage and delete it after counting |
 | When a state save fails, `errored.tfstate` is written inside `.terragrunt-cache` | Look for it after every apply, before any cleanup |
 | With state encryption on, `errored.tfstate` is encrypted too | It can safely stay on the volume until recovery |
@@ -87,7 +90,7 @@ GitHub  <--- poll, check run, comment, issue --->  runner container
                                          volume: /data/results
                                                     | read-only
                                                     v
-browser -> ingress (OIDC) ----------------->  ui container
+browser -> reverse proxy (login) ---------->  ui container
 ```
 
 ### Containers
@@ -99,7 +102,7 @@ Both containers use the same image.
 | Credentials | Infrastructure secrets, GitHub App key | None |
 | `/data/results` | Read and write | Read-only |
 | `/data/work`, `/data/cache` | Read and write | Not mounted |
-| `/scratch` (memory `emptyDir`) | Read and write | Not mounted |
+| `/scratch` (memory-backed) | Read and write | Not mounted |
 | Port | Metrics and health | HTTP UI and health |
 
 ### Volume layout
@@ -116,7 +119,24 @@ Both containers use the same image.
 /scratch/<run-id>/                 saved plans and plan JSON
 ```
 
-Mount subpaths so the UI container can see only `results`.
+Mount only `/data/results` into the UI container.
+
+### Deployment
+
+The app needs environment variables, a secrets directory, a persistent volume and a memory-backed scratch directory.
+
+| Need | Docker Compose | Kubernetes |
+|---|---|---|
+| Two containers | Two services | One pod, two containers |
+| Persistent volume | Named volume or bind mount | `openebs-zfs` PVC |
+| Scratch | `tmpfs` | Memory `emptyDir` |
+| Secrets | Read-only directory mount | ExternalSecret mounted as a directory |
+| Single instance | Fixed container name | One replica, `Recreate` |
+| Time to shut down | `stop_grace_period: 15m` | `terminationGracePeriodSeconds: 900` |
+| UI access | Published on `127.0.0.1`, or behind a proxy with login | OIDC at the ingress, plus a NetworkPolicy |
+
+The runner also takes an exclusive file lock on `/data/state` at startup and exits if another runner holds it. This
+protects the volume on any platform.
 
 ### Main packages
 
@@ -331,7 +351,7 @@ Applies post a check on the `main` commit. Failed units never include the error 
 | A same-repo PR runs malicious code | Only collaborators and bots can push branches; Renovate's 3-day release age | A bad provider version runs with real credentials during a plan |
 | Terragrunt reads the GitHub App key | The child process gets only the Terragrunt secrets | Same user and container, so malicious code could still read the file |
 | UI is compromised | No credentials, read-only results, no write endpoints | Stored plans can be read |
-| Someone reaches the UI directly | NetworkPolicy allows only the ingress | Relies on the ingress OIDC configuration |
+| Someone reaches the UI directly | Published only on localhost, or restricted to the proxy by a NetworkPolicy | The UI has no login of its own, so exposing its port exposes every plan |
 | Plan text contains HTML | All output is escaped and a strict content security policy is set | None known |
 | State bucket is exposed | OpenTofu state encryption | Anyone with the passphrase can read the state |
 | The volume is read | Saved plans and plan JSON stay in memory-backed storage | Readable plans are on the volume. So is any `errored.tfstate`, in plain text until phase 3 turns encryption on |
@@ -341,7 +361,7 @@ Applies post a check on the `main` commit. Failed units never include the error 
 - `/secrets/terragrunt/`: one file per environment variable. Only these are passed to Terragrunt, along with `HOME`, `PATH` and fixed `TG_*` settings.
 - `/secrets/app/`: the GitHub App key. It is never placed in a child environment.
 - Files are re-read before every run. `cloud-terraform` replaces the TrueNAS and MikroTik state keys every 7 days, so a value read once at startup would stop working.
-- Don't use `subPath` for these mounts, because Kubernetes doesn't update such files.
+- Mount the whole directory, not single files. Kubernetes `subPath` mounts and Docker single-file mounts can keep showing the old file after a secret is replaced.
 - `TF_ENCRYPTION` is delivered the same way. Keep the passphrase in 1Password with an offline copy: **losing it means losing the state**.
 
 ## 9. Failure handling
@@ -361,10 +381,10 @@ Default retries are 3 attempts, waiting 1 minute and then 2, doubling up to 15 m
 ### Shutdown
 
 1. On SIGTERM, stop polling and taking new work. Cancel a running plan.
-2. Let a running apply finish. Terragrunt runs in its own process group so it doesn't receive the pod's signal.
+2. Let a running apply finish. Terragrunt runs in its own process group so it doesn't receive the container's signal.
 3. One minute before the grace period ends, send SIGINT to Terragrunt so OpenTofu can stop and save state.
 
-Set `terminationGracePeriodSeconds` above the longest normal apply, starting with 900.
+Set the container's stop timeout above the longest normal apply, starting with 15 minutes. Docker's default is only 10 seconds.
 
 ### Crash recovery
 
@@ -384,7 +404,7 @@ On startup, any `run.json` still marked `running` becomes `interrupted`. For an 
 
 ### When the runner breaks its own network
 
-A MikroTik apply can cut the path to R2. The apply checkout is on a node-local volume, so `errored.tfstate` survives and the runner blocks further applies. If the cluster can't recover, use the CLI from a laptop.
+A MikroTik apply can cut the path to R2. The apply checkout is on a local volume, so `errored.tfstate` survives and the runner blocks further applies. If the host can't recover, use the CLI from a laptop.
 
 ### Local use
 
@@ -413,6 +433,10 @@ All variables use the `GRUNTLED_` prefix.
 | `RETAIN_APPLIES` | `90d` | How long to keep applies |
 | `RETAIN_RUNS` | `30d` | How long to keep other runs |
 | `HEARTBEAT_URL` | empty | Called after each successful poll |
+| `SHUTDOWN_TIMEOUT` | `15m` | Must match the container's stop timeout |
+| `SECRETS_DIR` | `/secrets` | Where secret files are read from |
+| `GITHUB_API_URL` | `https://api.github.com` | Lets tests use a fake GitHub |
+| `GIT_URL` | from `REPO` | Lets tests use a local git remote |
 
 The latest run for each open PR is always kept.
 
@@ -462,7 +486,7 @@ Terragrunt's `run --all` can't see a removed unit, so its resources stay live. W
 
 Alert when applies are blocked, all attempts fail, drift is found, a drift check is incomplete, no poll succeeds for 15 minutes, or the metrics disappear. Alerts follow the existing Alertmanager route to Pushover.
 
-The cluster has one node, so it can't report its own outage. `HEARTBEAT_URL` lets an outside service do that.
+Monitoring on the same host can't report that host's outage. `HEARTBEAT_URL` lets an outside service do that.
 
 ## 12. Build plan
 
@@ -483,6 +507,7 @@ No new code needed.
 
 - Run Terragrunt, read the report and plan JSON, classify, count and set the risk level.
 - Print the full plan locally and only the summary in CI.
+- Build the image, and test it end to end at levels 1 and 2 (section 13).
 - Test with small local units covering every row in section 6.
 - Use it in the existing PR workflows in place of the Python script.
 
@@ -513,6 +538,7 @@ Independent of the app. Do one repo at a time, starting with `truenas-terraform`
 ### Phase 4: server for PR plans
 
 - Polling, queue, GitHub check and comment, result storage, UI and basic metrics.
+- Add a Compose example and the level 3 test stack (section 13).
 - Deploy with `APPLY_ON_PUSH=false`, then remove the PR plan workflows.
 
 **Useful because:** full plans become easy to review in private, with no apply risk.
@@ -526,7 +552,7 @@ Needs phase 3.
 - For each repo, disable the Actions apply workflow **before** setting `APPLY_ON_PUSH=true`.
 
 **Useful because:** applies no longer depend on GitHub's scheduler.
-**Done when:** killing the pod mid-apply, failing a state save and rotating a key have all been tested on throwaway units.
+**Done when:** killing the container mid-apply, failing a state save and rotating a key have all been tested on throwaway units.
 
 ### Phase 6: drift and alerts
 
@@ -541,7 +567,32 @@ Needs phase 3.
 - Gitea or Forgejo support.
 - Handling for deleted units.
 
-## 13. Further decisions
+## 13. End-to-end testing
+
+Tests run the real image in Docker with real Terragrunt and OpenTofu. Kubernetes isn't needed.
+
+| Level | Setup | Proves | Needs from a person |
+|---|---|---|---|
+| 1. CLI | Throwaway units, local state | Classification, counts, provisional units, exit codes | Nothing |
+| 2. State | Level 1 plus a `rustfs/rustfs` container as the S3 backend | Locking, encryption, failed state saves | Nothing |
+| 3. Server | Level 2 plus a local git remote and a fake GitHub API | Polling, checks, comments, applies, drift, UI | Nothing |
+| 4. Real GitHub | A throwaway repo and a test GitHub App | App permissions and how checks and comments look | Create the App |
+| 5. Real repos | A clone of a real Terraform repo, **plan only** | Real providers, dependency graphs and plan sizes | Provide credentials |
+
+Levels 1 to 3 are self-contained: one command starts the containers, runs the tests and removes everything it created.
+They also run in CI. Level 3 must cover:
+
+- A container killed mid-apply, and one stopped normally mid-apply.
+- A failed state save, then `unblock`.
+- A credential replaced while the server is running.
+- A lock held by someone else.
+- A failed drift check while a drift issue is open.
+- A sensitive marker value in the fixtures, which must never reach the fake GitHub API, container logs or public summary.
+
+Level 5 never applies and never posts to GitHub, and its output stays on the machine running it. So the first apply by
+the server on each real repo remains the first true test of applying with that repo's providers.
+
+## 14. Further decisions
 
 These were settled after the first draft:
 

@@ -26,9 +26,24 @@ Observed with Terragrunt 1.2.0 and OpenTofu 1.13.2:
   storage and delete them after counting.
 - A failed state save leaves `errored.tfstate` inside `.terragrunt-cache`. Search for it before any cleanup.
 
+## Portability
+
+Plain Docker is the baseline. Anything Kubernetes provides, such as signals, secrets or single-instance guarantees, needs
+a Docker equivalent.
+
 ## Testing
 
-Test against real Terragrunt with throwaway `terraform_data` units and local state, which need no credentials or
-provider downloads. Real infrastructure and its credentials stay out of tests.
+Prove changes end to end by running the image in Docker, at the levels in section 13 of the design. A change is done when
+every level it affects passes, including the failure cases. You can start whatever containers levels 1 to 3 need without
+asking. They need no credentials: use throwaway `terraform_data` units, which need no provider downloads.
+
+- The Docker host also runs unrelated containers. Prefix everything you create with `gruntled-test-`, publish ports on
+  `127.0.0.1` only, and stop or remove only what carries that prefix.
+- For an S3 backend, use `rustfs/rustfs`. It enforces the conditional writes that `use_lockfile` depends on. MinIO's
+  image on quay.io needs a login.
+- If Docker isn't running, say so and stop. Unit tests alone don't show that a change works.
+
+Run against the real Terraform repos only when the user asks and supplies credentials, and only with `gruntled plan`.
+Applying to real infrastructure is the user's call, every time.
 
 This repo is public: keep secrets, real plan output and private hostnames out of code, fixtures and docs.
