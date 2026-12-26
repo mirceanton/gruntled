@@ -374,8 +374,9 @@ func runPlan(t *testing.T, project string, env ...string) (string, int) {
 	run := newPlan(t, project)
 	run.cmd.Env = append(run.cmd.Env, env...)
 	exit := run.run(t)
-	if run.stderr.Len() > 0 {
-		t.Errorf("unexpected error output:\n%s", &run.stderr)
+	// The summary can't explain why a unit is unknown, so it says where to look.
+	if got := run.stderr.String(); got != "" && got != run.logPointer(t) {
+		t.Errorf("unexpected error output:\n%s", got)
 	}
 	run.checkScratch(t)
 	run.checkNothingPrivate(t)
@@ -407,6 +408,12 @@ func (r *planRun) run(t *testing.T) (exit int) {
 		t.Fatal(err)
 	}
 	return r.cmd.ProcessState.ExitCode()
+}
+
+// logPointer returns what gruntled says about units that are unknown for a reason that only the log gives.
+func (r *planRun) logPointer(t *testing.T) string {
+	t.Helper()
+	return "gruntled: some units are unknown, details are in the private log of run " + filepath.Base(r.dir(t)) + "\n"
 }
 
 // checkScratch checks that the plan's files are gone. Plan JSON holds sensitive values in plain text.

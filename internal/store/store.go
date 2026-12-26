@@ -24,6 +24,8 @@ const (
 	Interrupted Status = "interrupted"
 )
 
+const logName = "private/log.txt"
+
 // Run is a run with its own directory.
 type Run struct {
 	ID string
@@ -79,7 +81,12 @@ func (r *Run) Finish(status Status, now time.Time) error {
 
 // SaveLog saves what the tools printed in the private bundle.
 func (r *Run) SaveLog(text []byte) error {
-	return r.save("private/log.txt", text)
+	return r.save(logName, text)
+}
+
+// LogFile returns the path of the log that SaveLog saves.
+func (r *Run) LogFile() string {
+	return filepath.Join(r.Dir, logName)
 }
 
 // SaveResults saves the units' plans and errors in the private bundle, then the public summary.

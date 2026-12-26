@@ -44,8 +44,8 @@ docker run --rm -it --tmpfs /scratch --volume "$PWD:/repo" --volume gruntled-cac
 - `gruntled-cache` keeps providers between runs. `.terragrunt-cache` in the repo links to them, so later runs need it.
 
 On a terminal it prints every unit's full plan or error, then a summary. Anywhere else, such as a pipe, a file or a CI
-log, it prints only the summary, and also on a terminal when `CI` is set. Add `--output full` to print everything anyway.
-Each run is saved in its own directory under `runs/`:
+log, it prints only the summary. It does the same on a terminal when `CI` is set to anything but `false`. Add
+`--output full` to print everything anyway. Each run is saved in its own directory under `runs/`:
 
 - `summary.json` is safe to publish.
 - `private/` has the full plans, errors and log. Plans hide only the values marked sensitive, so keep it private.

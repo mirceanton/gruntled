@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"text/tabwriter"
 
@@ -83,7 +84,14 @@ func plan(ctx context.Context, w io.Writer, full bool) (bool, error) {
 		return false, err
 	}
 	if full {
+		if outcome.Unexplained() {
+			if err := printLogEnd(w, outcome.LogFile); err != nil {
+				return false, err
+			}
+		}
 		fmt.Fprintf(w, "\nSaved in %s\n", outcome.Dir)
+	} else if outcome.Unexplained() {
+		fmt.Fprintf(os.Stderr, "gruntled: some units are unknown, details are in the private log of run %s\n", outcome.Summary.RunID)
 	}
 	return outcome.Status == store.Succeeded, nil
 }
@@ -97,6 +105,19 @@ func printPrivate(w io.Writer, units []terragrunt.Unit) {
 			fmt.Fprintf(w, "=== %s: error ===\n\n%s\n", unit.Name, unit.ErrorText)
 		}
 	}
+}
+
+// printLogEnd prints the last lines of a private log, where Terragrunt repeats the errors that stopped it.
+func printLogEnd(w io.Writer, file string) error {
+	const most = 100
+	log, err := os.ReadFile(file)
+	if err != nil {
+		return err
+	}
+	lines := strings.Split(strings.TrimSpace(string(log)), "\n")
+	lines = lines[max(0, len(lines)-most):]
+	fmt.Fprintf(w, "\n=== end of the log ===\n\n%s\n\nThe whole log is in %s\n", strings.Join(lines, "\n"), file)
+	return nil
 }
 
 // printSummary writes a table of the results and the risk level. It takes only the public summary, because it also runs

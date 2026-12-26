@@ -243,13 +243,8 @@ func TestWrongArguments(t *testing.T) {
 // If Terragrunt itself fails, its message goes to the private log only.
 func TestTerragruntError(t *testing.T) {
 	t.Parallel()
-	bin := t.TempDir()
-	script := "#!/bin/sh\nif [ \"$1\" = find ]; then echo " + marker + " >&2; exit 1; fi\nexec /usr/local/bin/terragrunt \"$@\"\n"
-	if err := os.WriteFile(filepath.Join(bin, "terragrunt"), []byte(script), 0o700); err != nil {
-		t.Fatal(err)
-	}
 	run := newPlan(t, appliedProject(t))
-	run.cmd.Env = append(run.cmd.Env, "PATH="+bin+":"+os.Getenv("PATH"))
+	run.cmd.Env = append(run.cmd.Env, replaceCommand(t, "terragrunt", `[ "$1" = find ]`, "echo "+marker+" >&2; exit 1"))
 	if exit := run.run(t); exit != 1 {
 		t.Errorf("exit code %d, want 1", exit)
 	}
@@ -263,6 +258,76 @@ func TestTerragruntError(t *testing.T) {
 	}
 	if !strings.Contains(run.read(t, "private/log.txt"), marker) {
 		t.Error("the private log doesn't contain the error")
+	}
+}
+
+// Terragrunt plans nothing if it can't read one unit, and the report doesn't say why.
+func TestSyntaxError(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct{ name, file string }{
+		{"unit", "infrastructure/secrets/terragrunt.hcl"},
+		{"globals.hcl", "infrastructure/globals.hcl"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			project := appliedProject(t)
+			file, err := os.OpenFile(filepath.Join(project, test.file), os.O_APPEND|os.O_WRONLY, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := file.WriteString("\nbroken = }} " + marker + "\n"); err != nil {
+				t.Fatal(err)
+			}
+			if err := file.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			summary := newPlan(t, project)
+			if exit := summary.run(t); exit != 1 {
+				t.Errorf("exit code %d, want 1", exit)
+			}
+			summary.checkScratch(t)
+			summary.checkNothingPrivate(t)
+			for _, output := range []string{summary.stdout.String(), summary.stderr.String()} {
+				if strings.Contains(output, "Invalid expression") || strings.Contains(output, ".hcl") {
+					t.Errorf("the error was published:\n%s", output)
+				}
+			}
+			if got, want := summary.stderr.String(), summary.logPointer(t); got != want {
+				t.Errorf("got %q, want %q", got, want)
+			}
+
+			full := newPlan(t, project, "--output", "full")
+			if exit := full.run(t); exit != 1 {
+				t.Errorf("exit code %d, want 1", exit)
+			}
+			full.checkScratch(t)
+			for _, want := range []string{"Invalid expression", test.file, filepath.Join(full.dir(t), "private/log.txt")} {
+				if !strings.Contains(full.stdout.String(), want) {
+					t.Errorf("%q is missing from:\n%s", want, &full.stdout)
+				}
+			}
+		})
+	}
+}
+
+// Without a log there is nothing to point to.
+func TestUnusableScratch(t *testing.T) {
+	t.Parallel()
+	run := newPlan(t, t.TempDir())
+	file := filepath.Join(run.scratch, "file")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	run.cmd.Env = append(run.cmd.Env, "GRUNTLED_SCRATCH_DIR="+file)
+	if exit := run.run(t); exit != 1 {
+		t.Errorf("exit code %d, want 1", exit)
+	}
+	if got := run.stderr.String(); !strings.Contains(got, "not a directory") || strings.Contains(got, "log") {
+		t.Errorf("got %q", got)
+	}
+	if got := run.files(t); !slices.Equal(got, []string{"run.json"}) || run.status(t) != "failed" {
+		t.Errorf("got files %q and status %q", got, run.status(t))
 	}
 }
 
@@ -352,6 +417,23 @@ inputs = {`)
 	}
 }
 
+// Reading the results takes several more commands, and the plan files exist until the last one is done.
+func TestInterruptedWhileReadingResults(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct{ name, tool, when string }{
+		{"find", "terragrunt", `[ "$1" = find ]`},
+		// Terragrunt also runs tofu show, but with -json.
+		{"show", "tofu", `[ "$1 $2" = "show -no-color" ]`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			run := newPlan(t, appliedProject(t))
+			run.cmd.Env = append(run.cmd.Env, replaceCommand(t, test.tool, test.when, "touch $(echo "+run.scratch+"/*/json)/started; exec sleep 60"))
+			interrupt(t, run, syscall.SIGTERM, "json/started")
+		})
+	}
+}
+
 // Something that ignores the interrupt must be gone before the files are deleted, or it could write new ones.
 func TestInterruptedWhileIgnoringSignals(t *testing.T) {
 	t.Parallel()
@@ -433,6 +515,21 @@ func TestDefaultDirectories(t *testing.T) {
 			t.Errorf("%s: status %q, want succeeded", test.name, got)
 		}
 	}
+}
+
+// replaceCommand returns the PATH on which a tool runs commands instead of itself when a shell condition holds.
+func replaceCommand(t *testing.T, tool, when, commands string) string {
+	t.Helper()
+	real, err := exec.LookPath(tool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	script := "#!/bin/sh\nif " + when + "; then " + commands + "; fi\nexec " + real + " \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(bin, tool), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return "PATH=" + bin + ":" + os.Getenv("PATH")
 }
 
 // edit replaces the first old in a file.

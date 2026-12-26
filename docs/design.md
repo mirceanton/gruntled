@@ -329,6 +329,8 @@ A resource that is forgotten and then created again is high risk because of the 
   is no git repo or there are uncommitted changes, including untracked files.
 - An interrupted run has no `summary.json`, only a `run.json` with status `interrupted` and the private log. The same goes
   for a run that couldn't list its units, with status `failed`.
+- A signal that arrives while the results are being saved is ignored. Every unit is planned and the scratch files are gone
+  by then, so the run finishes normally.
 
 ### Private bundle
 
@@ -489,8 +491,12 @@ The latest run for each open PR is always kept.
 
 `plan` prints the full readable plan and any errors only when its standard output is an interactive terminal, or when
 `--output full` is given. Otherwise it prints only the public summary, so a pipe, a file, a CI log and `docker run` without
-`-t` are safe without any setting. As an extra safeguard, the summary is also the default on a terminal when `CI` is set to
-anything but `false`.
+`-t` are safe without any setting. As an extra safeguard, the summary is also the default on a terminal when `CI` has any
+value other than `false`. An empty `CI` counts as not set.
+
+If a unit is `unknown` without an error of its own, such as after a syntax error in any unit, only the log says why. Full
+output then ends with the last lines of the log and its path. Otherwise a message on standard error names the run whose
+private log has the details, and nothing else.
 
 ## 11. UI and monitoring
 

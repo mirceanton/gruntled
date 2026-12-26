@@ -30,8 +30,19 @@ type Outcome struct {
 	Summary result.PublicSummary
 	// Units holds the readable plans and errors. It is private.
 	Units []terragrunt.Unit
-	// Dir is where the run was saved.
-	Dir string
+	// Dir is where the run was saved, and LogFile is its private log.
+	Dir, LogFile string
+}
+
+// Unexplained reports whether a unit is unknown without an error text of its own. That happens when Terragrunt couldn't
+// read the units' configuration, and then only the log says why.
+func (o *Outcome) Unexplained() bool {
+	for i, unit := range o.Summary.Units {
+		if unit.Status == result.Unknown && o.Units[i].ErrorText == "" {
+			return true
+		}
+	}
+	return false
 }
 
 // Plan plans every unit and saves the run. A unit that isn't planned makes the run's status failed, but isn't an error.
@@ -50,13 +61,12 @@ func Plan(ctx context.Context, config Config) (*Outcome, error) {
 		Summary: result.Summarise(saved.ID, result.KindPlan, commit, tools, result.Classify(units)),
 		Units:   units,
 		Dir:     saved.Dir,
+		LogFile: saved.LogFile(),
 	}
 	switch {
 	case ctx.Err() != nil:
 		outcome.Status, err = store.Interrupted, errors.New("interrupted")
-	case err != nil:
-		err = fmt.Errorf("%w (details are in the private log of run %s)", err, saved.ID)
-	default:
+	case err == nil:
 		err = saved.SaveResults(units, outcome.Summary)
 		if err == nil && outcome.Summary.Result == result.Complete {
 			outcome.Status = store.Succeeded
@@ -88,6 +98,9 @@ func planAll(ctx context.Context, config Config, saved *store.Run) (units []terr
 		text, readErr := os.ReadFile(log.Name())
 		if readErr == nil {
 			readErr = saved.SaveLog(text)
+		}
+		if err != nil && readErr == nil {
+			err = fmt.Errorf("%w (details are in the private log of run %s)", err, saved.ID)
 		}
 		err = errors.Join(err, readErr, log.Close())
 	}()
