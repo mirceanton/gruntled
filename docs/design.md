@@ -541,9 +541,9 @@ Needs phase 3.
 - Gitea or Forgejo support.
 - Handling for deleted units.
 
-## 13. Choices to review
+## 13. Further decisions
 
-These weren't discussed directly and were chosen while writing:
+These were settled after the first draft:
 
 1. PRs are planned as merged into current `main`, not as the branch alone.
 2. Every apply runs a plan first, which takes longer but gives counts and a private record.
