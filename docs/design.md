@@ -249,9 +249,18 @@ Terragrunt and OpenTofu say nothing about what they left out.
 | A `.terragrunt-filters` file | Ignored, through `--no-filters-file` |
 | A `.terragrunt-excludes` file in the working directory | The run stops with an error, because `find` can't ignore it |
 | An `exclude` block that applies to plans | The report says `excluded`, so the unit is `unknown` |
-| Anything else | The unit is `unknown`: `gruntled` looks for `terragrunt.hcl` files itself and compares |
+| `TG_CONFIG` with another name for unit files | The run stops with an error, because `gruntled` doesn't look for such units |
+| A unit or stack file that Terragrunt skips: `terragrunt.hcl.json`, `terragrunt.stack.hcl.json`, or a name with upper case letters | The directory is `unknown` |
+| A link to a directory with unit or stack files, at any depth and through any further links | The link is `unknown`, even with Terragrunt's `symlinks` experiment |
+| A link that can't be followed, or that leads to more than 100,000 files | The link is `unknown` |
+| A stack that generates a directory without a unit or stack file, which `no_validation` allows | The directory is `unknown` |
+| Anything else | The unit or stack is `unknown`: `gruntled` looks for their files itself and compares |
 
-Like Terragrunt, `gruntled` doesn't follow links to directories, so it can't notice a unit that is only reachable through one.
+The private error text of each `unknown` says why. Links to directories without unit or stack files, such as shared modules,
+have no effect. Like Terragrunt, `gruntled` doesn't look inside `.git`, `.terraform` and `.terragrunt-cache`. It can only find
+what is in the checkout, so it can't notice a submodule that wasn't checked out.
+
+A unit in the working directory itself is named after that directory, as in Terragrunt's report.
 
 **Plans.** A plan is full when OpenTofu refreshed and compared everything in the unit. Neither plan JSON nor `tofu show` says
 whether that is so. The saved plan records targets but not `-refresh=false`, and it can be encrypted. So `--tf-path` makes
@@ -265,7 +274,9 @@ Terragrunt run `gruntled` in place of OpenTofu. It checks the arguments of each 
 | One that `gruntled` doesn't recognise, or no record at all, for example because of an `engine` block | Not known to be full |
 
 A unit that succeeded without a plan known to be full is `unknown`, and its private error text names the argument. The real
-`tofu` is always the one on the `PATH`, so `TG_TF_PATH` and `terraform_binary` have no effect.
+`tofu` is always the one on the `PATH`, so `TG_TF_PATH` and `terraform_binary` have no effect. It must be OpenTofu itself. The
+arguments are checked before it starts, so a version manager's shim or a wrapper script could add `-target` unnoticed.
+`gruntled` can't detect that. It only refuses to run when `tofu` is `gruntled` itself, which would never end.
 
 Plans don't lock, so they can't leave a stale lock behind. After an apply changes `main`, open PRs are planned again.
 

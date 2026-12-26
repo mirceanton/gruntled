@@ -4,6 +4,7 @@ package level1
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -81,8 +82,95 @@ func TestUnitThatTerragruntLeavesOut(t *testing.T) {
 	}
 	run.checkStatuses(t, map[string]string{"dns": "unknown", "network": "no_changes"})
 	run.checkSaved(t, "drift", "incomplete", "failed")
-	if got := run.read(t, "private/errors/dns.txt"); !strings.Contains(got, "left this unit out") {
+	if got := run.read(t, "private/errors/dns.txt"); !strings.Contains(got, "left this unit or stack out") {
 		t.Errorf("got error text %q", got)
+	}
+}
+
+// Terragrunt says nothing about any of these units, except the one in infrastructure itself, which it calls both . and
+// infrastructure. The linked modules must not matter.
+func TestUnitsThatTerragruntSkips(t *testing.T) {
+	t.Parallel()
+	project := driftedProject(t)
+	infrastructure := filepath.Join(project, "infrastructure")
+	command := exec.Command("sh", "-ec", `
+		rm dns/terragrunt.hcl
+		echo '{"dependency": {"web": {"config_path": "../app/web"}}}' >dns/terragrunt.hcl.json
+		cp standalone/main.tf .
+		echo >terragrunt.hcl
+		mv standalone ../real
+		ln -s ../real standalone
+		ln -s ../modules modules`)
+	command.Dir = infrastructure
+	if output, err := command.CombinedOutput(); err != nil {
+		t.Fatalf("%v\n%s", err, output)
+	}
+	run, exit := runCommand(t, "drift", project)
+	if exit != 1 {
+		t.Errorf("exit code %d, want 1", exit)
+	}
+	run.checkStatuses(t, map[string]string{
+		"dns": "unknown", "standalone": "unknown", "infrastructure": "changes", "network": "no_changes",
+	})
+	if got := run.stdout.String(); strings.Contains(got, "\n. ") || strings.Contains(got, "modules") {
+		t.Errorf("unexpected units:\n%s", got)
+	}
+	run.checkSaved(t, "drift", "incomplete", "failed")
+	for unit, want := range map[string]string{"dns": "terragrunt.hcl.json", "standalone": "standalone is a link"} {
+		if got := run.read(t, "private/errors/"+unit+".txt"); !strings.Contains(got, want) {
+			t.Errorf("the error text of %s doesn't mention %q: %q", unit, want, got)
+		}
+	}
+	if got := run.read(t, "private/plans/infrastructure.txt"); !strings.Contains(got, "Changes to Outputs:") {
+		t.Errorf("the unit in infrastructure has no readable plan: %q", got)
+	}
+}
+
+// These stop a run, so the error must say what to change. It is public, so it can't repeat a setting's value.
+func TestErrorsSayWhatToChange(t *testing.T) {
+	t.Parallel()
+	project := appliedProject(t)
+	both := appliedProject(t)
+	if err := os.WriteFile(filepath.Join(both, "infrastructure/dns/terragrunt.stack.hcl"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gruntled, err := exec.LookPath("gruntled")
+	if err != nil {
+		t.Fatal(err)
+	}
+	link, duplicate := t.TempDir(), t.TempDir()
+	if err := os.Symlink(gruntled, filepath.Join(link, "tofu")); err != nil {
+		t.Fatal(err)
+	}
+	program, err := os.ReadFile(gruntled)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(duplicate, "tofu"), program, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct{ name, project, env, want string }{
+		{"argument for plans in TF_CLI_ARGS", project, "TF_CLI_ARGS=-target=private.value", "TF_CLI_ARGS_plan"},
+		{"unit and stack in one directory", both, "", "dns contains both terragrunt.hcl and terragrunt.stack.hcl"},
+		{"another name for unit files", project, "TG_CONFIG=private.value", "TG_CONFIG"},
+		{"tofu is a link to gruntled", project, "PATH=" + link + ":" + os.Getenv("PATH"), "the tofu on the PATH is gruntled"},
+		{"tofu is a copy of gruntled", project, "PATH=" + duplicate + ":" + os.Getenv("PATH"), "tofu --version"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			run := newRun(t, "drift", test.project)
+			run.cmd.Env = append(run.cmd.Env, test.env)
+			if exit := run.run(t); exit != 1 {
+				t.Errorf("exit code %d, want 1", exit)
+			}
+			run.checkScratch(t)
+			got := run.stderr.String()
+			if !strings.Contains(got, test.want) || strings.Contains(got, "private.value") || run.stdout.Len() > 0 {
+				t.Errorf("printed %q and %q, want an error with %q", &run.stdout, got, test.want)
+			}
+			if test.name == "tofu is a copy of gruntled" && !strings.Contains(run.read(t, "private/log.txt"), "the tofu on the PATH is gruntled") {
+				t.Errorf("the log doesn't explain the error")
+			}
+		})
 	}
 }
 

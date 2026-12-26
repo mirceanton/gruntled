@@ -82,8 +82,13 @@ is provisional when one it depends on also has changes, because applying those c
 exits 0 only if every unit was planned.
 
 Every run covers every unit in full. Terragrunt's filter files and variables such as `TG_FILTER` are ignored, and a
-`.terragrunt-excludes` file stops the run. A unit that has an `exclude` block for plans, or is planned with arguments such
-as `-target` or `-refresh=false`, is reported as unknown. The [design](docs/design.md#full-coverage) has the details.
+`.terragrunt-excludes` file stops the run. A unit that has an `exclude` block for plans, or is planned with arguments
+such as `-target` or `-refresh=false`, is reported as unknown. So is a unit that Terragrunt skips, for example because
+it is behind a link to a directory or its file is called `terragrunt.hcl.json`. The
+[design](docs/design.md#full-coverage) has the details.
+
+The `tofu` on the `PATH` must be OpenTofu itself, not a version manager's shim or a wrapper script. Those can add arguments
+after `gruntled` has checked them, so a partial plan could count as a full one.
 
 To check for drift, run `gruntled drift` in a checkout of what was last applied, because changes that aren't applied yet
 count as drift too. It plans every unit and prints the same output, plus a result:

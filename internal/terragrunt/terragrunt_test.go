@@ -73,24 +73,19 @@ func TestWithoutUnitSelection(t *testing.T) {
 	}
 }
 
-func TestUnitsOnDisk(t *testing.T) {
-	dir := t.TempDir()
-	for _, file := range []string{
-		"a/terragrunt.hcl", "a/nested/terragrunt.hcl", ".hidden/terragrunt.hcl", "stack/.terragrunt-stack/b/terragrunt.hcl",
-		"a/.terragrunt-cache/x/terragrunt.hcl", "a/.terraform/x/terragrunt.hcl", ".git/terragrunt.hcl",
-		"stack/terragrunt.stack.hcl", "module/main.tf",
-	} {
-		if err := os.MkdirAll(filepath.Join(dir, filepath.Dir(file)), 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(dir, file), nil, 0o600); err != nil {
+// OpenTofu adds TF_CLI_ARGS to every command, so an argument for plans breaks this one.
+func TestToolVersionsExplainsArguments(t *testing.T) {
+	bin := t.TempDir()
+	for tool, commands := range map[string]string{"terragrunt": "echo terragrunt version v1.2.0", "tofu": "exit 1"} {
+		if err := os.WriteFile(filepath.Join(bin, tool), []byte("#!/bin/sh\n"+commands+"\n"), 0o700); err != nil {
 			t.Fatal(err)
 		}
 	}
-	got, err := unitsOnDisk(dir)
-	slices.Sort(got)
-	if want := []string{".hidden", "a", "a/nested", "stack/.terragrunt-stack/b"}; err != nil || !slices.Equal(got, want) {
-		t.Errorf("got %q and error %v, want %q", got, err, want)
+	t.Setenv("PATH", bin)
+	t.Setenv("TF_CLI_ARGS", "-var=password=hunter2")
+	_, err := ToolVersions(t.Context(), ".", io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "TF_CLI_ARGS_plan") || strings.Contains(err.Error(), "hunter2") {
+		t.Errorf("got error %v", err)
 	}
 }
 

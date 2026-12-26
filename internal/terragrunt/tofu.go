@@ -53,11 +53,44 @@ func StandIn(args []string) error {
 			return err
 		}
 	}
-	tofu, err := exec.LookPath("tofu")
+	tofu, err := realTofu()
 	if err != nil {
 		return err
 	}
-	return syscall.Exec(tofu, append([]string{tofu}, args[1:]...), os.Environ())
+	// realTofu doesn't notice a copy of gruntled, or a script that runs it. Those get here a second time.
+	if os.Getenv(standInMarker) != "" {
+		return errStandInLoop
+	}
+	return syscall.Exec(tofu, append([]string{tofu}, args[1:]...), append(os.Environ(), standInMarker+"=1"))
+}
+
+// standInMarker is a variable that is set for whatever the stand-in runs.
+const standInMarker = "GRUNTLED_STAND_IN"
+
+var errStandInLoop = errors.New("the tofu on the PATH is gruntled: put the real OpenTofu there")
+
+// realTofu returns the path of OpenTofu. It returns an error if that is gruntled itself, which would run itself forever.
+func realTofu() (string, error) {
+	tofu, err := exec.LookPath("tofu")
+	if err != nil {
+		return "", err
+	}
+	self, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	tofuInfo, err := os.Stat(tofu)
+	if err != nil {
+		return "", err
+	}
+	selfInfo, err := os.Stat(self)
+	if err != nil {
+		return "", err
+	}
+	if os.SameFile(tofuInfo, selfInfo) {
+		return "", errStandInLoop
+	}
+	return tofu, nil
 }
 
 // recordCheck checks the arguments of a plan and saves the result next to it, for planCheck.
