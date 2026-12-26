@@ -60,8 +60,9 @@ With the binary, run `gruntled plan` there instead.
 - `--tmpfs /tmp` keeps plan files in memory. They hold sensitive values in plain text until `gruntled` deletes them.
 - `gruntled-cache` keeps providers between runs. `.terragrunt-cache` in the repo links to them, so later runs need it.
 
-It prints each unit's status with its create, update and destroy counts, and exits 0 only if every unit was planned. A
-unit with any other kind of resource change shows as `unknown` for now.
+It prints each unit's status with a count for every kind of change, then the risk level of the whole run. It exits 0
+only if every unit was planned. A unit is provisional when one it depends on also has changes, because applying those
+can change its own plan.
 
 ## Development
 

@@ -94,7 +94,7 @@ all_units() {
 
 # Every scenario the project must offer. Others can be added without listing them here.
 required='["add-unit", "apply-failure", "create", "destroy", "drift", "edit-globals", "edit-module", "forget",
-  "ignored-failure", "import", "move", "output-only", "plan-failure", "remove-unit", "replace-create-first",
+  "forget-and-create", "ignored-failure", "import", "move", "output-only", "plan-failure", "remove-unit", "replace-create-first",
   "replace-delete-first", "slow-apply", "stack", "update"]'
 present=$(find "$here/scenarios" -name expected.json | while read -r file; do basename "$(dirname "$file")"; done | jq -R . | jq -s .)
 check "required scenarios: none missing" '[]' "$(jq -n --argjson required "$required" --argjson present "$present" '$required - $present')"
@@ -132,7 +132,7 @@ for scenario in "$here"/scenarios/*/; do
   name=$(basename "$scenario")
   copy_project "$work/copy" "$base"
   "$here/scenario.sh" "$name" "$work/copy"
-  expected=$(jq 'del(.run, .then_plan)' "$scenario/expected.json")
+  expected=$(jq 'del(.run, .then_plan, .gruntled)' "$scenario/expected.json")
   check "$name" "$expected" "$(run "$(jq -r .run "$scenario/expected.json")" "$work/copy")"
   if jq -e .then_plan "$scenario/expected.json" >/dev/null; then
     check "$name: plan afterwards" "$(jq .then_plan "$scenario/expected.json")" "$(run plan "$work/copy")"
@@ -151,7 +151,7 @@ done
 check "S3 backend: apply" "$(all_units applied)" "$(run apply "$work/s3-first")"
 check "S3 backend: plan from another copy" "$(all_units no_changes)" "$(run plan "$work/s3-second")"
 "$here/scenario.sh" drift "$work/s3-second"
-check "S3 backend: drift" "$(jq 'del(.run)' "$here/scenarios/drift/expected.json")" "$(run plan "$work/s3-first")"
+check "S3 backend: drift" "$(jq 'del(.run, .gruntled)' "$here/scenarios/drift/expected.json")" "$(run plan "$work/s3-first")"
 
 if ((failures > 0)); then
   echo "$failures checks failed"
