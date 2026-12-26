@@ -1,7 +1,8 @@
 //go:build level1
 
 // Package level1 tests the image's gruntled command against the throwaway project, using local state.
-// Run it with test/level1.sh.
+// With the tag level2 as well, they use encrypted state in S3 instead.
+// Run it with test/level1.sh or test/level2.sh.
 package level1
 
 import (
@@ -21,6 +22,16 @@ import (
 // base is a copy of the project that has been applied.
 var base string
 
+// Where projects keep their state. Level 2 replaces these to keep it in S3.
+var (
+	// createState gives a new project its own empty state.
+	createState = func(project string) error { return nil }
+	// copyState copies the state of one project to another.
+	copyState = func(from, to string) error {
+		return os.CopyFS(filepath.Join(to, ".state"), os.DirFS(filepath.Join(from, ".state")))
+	}
+)
+
 func TestMain(m *testing.M) {
 	var err error
 	if base, err = applyBase(); err != nil {
@@ -37,6 +48,9 @@ func applyBase() (string, error) {
 		return "", err
 	}
 	if err := os.CopyFS(project, os.DirFS("../project")); err != nil {
+		return "", err
+	}
+	if err := createState(project); err != nil {
 		return "", err
 	}
 	apply := exec.Command("terragrunt", "run", "--all", "--non-interactive", "--", "apply", "-auto-approve")
@@ -257,6 +271,9 @@ func newProject(t *testing.T) string {
 	if err := os.CopyFS(project, os.DirFS("../project")); err != nil {
 		t.Fatal(err)
 	}
+	if err := createState(project); err != nil {
+		t.Fatal(err)
+	}
 	return project
 }
 
@@ -264,7 +281,7 @@ func newProject(t *testing.T) string {
 func appliedProject(t *testing.T) string {
 	t.Helper()
 	project := newProject(t)
-	if err := os.CopyFS(filepath.Join(project, ".state"), os.DirFS(filepath.Join(base, ".state"))); err != nil {
+	if err := copyState(base, project); err != nil {
 		t.Fatal(err)
 	}
 	return project
