@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,6 +19,8 @@ type Unit struct {
 	Result Result
 	// Plan is nil if the unit has no valid plan JSON.
 	Plan *Plan
+	// Dependencies names the units this one depends on directly.
+	Dependencies []string
 }
 
 // Result is a unit's result in Terragrunt's report. The report can hold values other than these.
@@ -85,10 +88,11 @@ func PlanAll(dir string) (units []Unit, err error) {
 	}
 
 	// The run generates the units of stacks, so look for units after it.
-	names, err := find(dir)
+	dependencies, err := find(dir)
 	if err != nil {
 		return nil, err
 	}
+	names := slices.Collect(maps.Keys(dependencies))
 	results := readReport(reportFile)
 	for name := range results {
 		if !slices.Contains(names, name) {
@@ -98,37 +102,47 @@ func PlanAll(dir string) (units []Unit, err error) {
 	slices.Sort(names)
 	for _, name := range names {
 		units = append(units, Unit{
-			Name:   name,
-			Result: results[name],
-			Plan:   readPlan(filepath.Join(jsonDir, name, "tfplan.json")),
+			Name:         name,
+			Result:       results[name],
+			Plan:         readPlan(filepath.Join(jsonDir, name, "tfplan.json")),
+			Dependencies: dependencies[name],
 		})
 	}
 	return units, nil
 }
 
-// find returns the name of every unit under dir.
-func find(dir string) ([]string, error) {
-	cmd := exec.Command("terragrunt", "find", "--json")
+// find returns every unit under dir, with the names of the units it depends on directly.
+func find(dir string) (map[string][]string, error) {
+	cmd := exec.Command("terragrunt", "find", "--json", "--dependencies")
 	cmd.Dir = dir
 	output, err := cmd.Output()
 	if err != nil {
 		return nil, fmt.Errorf("terragrunt find: %w", err)
 	}
-	var found []struct{ Type, Path string }
+	var found []struct {
+		Type, Path   string
+		Dependencies []string
+	}
 	if err := json.Unmarshal(output, &found); err != nil {
 		return nil, fmt.Errorf("terragrunt find: %w", err)
 	}
-	var names []string
+	units := make(map[string][]string, len(found))
 	for _, component := range found {
 		// A stack is never planned itself, only the units it generates.
 		if component.Type != "stack" {
-			names = append(names, component.Path)
+			for i, path := range component.Dependencies {
+				// A dependency on a unit's file is listed as that file. Terragrunt won't plan the dependent.
+				if info, err := os.Stat(filepath.Join(dir, path)); err == nil && !info.IsDir() {
+					component.Dependencies[i] = filepath.Dir(path)
+				}
+			}
+			units[component.Path] = component.Dependencies
 		}
 	}
-	if len(names) == 0 {
+	if len(units) == 0 {
 		return nil, fmt.Errorf("no units found in %s", dir)
 	}
-	return names, nil
+	return units, nil
 }
 
 // readReport returns the result of each unit in a report, or nothing if the report is missing or invalid.

@@ -9,5 +9,6 @@
     "network": { "status": "changes", "import": 1 },
     "secrets": { "status": "no_changes" },
     "standalone": { "status": "no_changes" }
-  }
+  },
+  "gruntled": { "risk": "medium", "provisional": ["app/api", "app/web", "database", "dns"] }
 }
