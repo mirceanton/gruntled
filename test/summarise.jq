@@ -8,10 +8,11 @@ def tally($name; condition): if condition then {($name): 1} else {} end;
 def resource_counts:
   .change.actions as $actions
   | ({
-      "create": "create", "update": "update", "delete": "destroy", "forget": "forget",
-      "delete,create": "replace", "create,delete": "replace", "no-op": "", "read": ""
-    }[$actions | join(",")] // error("unrecognised actions: \($actions)")) as $name
-  | tally($name; $name != ""), tally("import"; .change.importing), tally("move"; .previous_address);
+      "create": ["create"], "update": ["update"], "delete": ["destroy"], "forget": ["forget"],
+      "delete,create": ["replace"], "create,delete": ["replace"], "forget,create": ["forget", "create"],
+      "no-op": [], "read": []
+    }[$actions | join(",")] // error("unrecognised actions: \($actions)")) as $names
+  | {($names[]): 1}, tally("import"; .change.importing), tally("move"; .previous_address);
 
 def counts:
   reduce (
