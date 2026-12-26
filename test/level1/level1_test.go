@@ -41,16 +41,13 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-// applyBase leaves its directory behind. It goes when level1.sh removes the container.
+// applyBase leaves its directory behind. It goes when the container is removed.
 func applyBase() (string, error) {
 	project, err := os.MkdirTemp("", "base-")
 	if err != nil {
 		return "", err
 	}
-	if err := os.CopyFS(project, os.DirFS("../project")); err != nil {
-		return "", err
-	}
-	if err := createState(project); err != nil {
+	if err := copyProject(project); err != nil {
 		return "", err
 	}
 	apply := exec.Command("terragrunt", "run", "--all", "--non-interactive", "--", "apply", "-auto-approve")
@@ -59,6 +56,14 @@ func applyBase() (string, error) {
 		return "", fmt.Errorf("%w\n%s", err, output)
 	}
 	return project, nil
+}
+
+// copyProject copies the project to dir and gives the copy its own empty state.
+func copyProject(dir string) error {
+	if err := os.CopyFS(dir, os.DirFS("../project")); err != nil {
+		return err
+	}
+	return createState(dir)
 }
 
 func TestToolVersions(t *testing.T) {
@@ -312,10 +317,7 @@ Risk: high
 func newProject(t *testing.T) string {
 	t.Helper()
 	project := t.TempDir()
-	if err := os.CopyFS(project, os.DirFS("../project")); err != nil {
-		t.Fatal(err)
-	}
-	if err := createState(project); err != nil {
+	if err := copyProject(project); err != nil {
 		t.Fatal(err)
 	}
 	return project

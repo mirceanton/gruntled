@@ -119,14 +119,16 @@ func TestUnusablePassphrase(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 			checkPlan(t, appliedProject(t), 1, `
-UNIT        STATUS   CREATE  UPDATE  DESTROY
-app/api     blocked  -       -       -
-app/web     blocked  -       -       -
-database    blocked  -       -       -
-dns         blocked  -       -       -
-network     failed   -       -       -
-secrets     failed   -       -       -
-standalone  failed   -       -       -
+UNIT        STATUS   CREATE  UPDATE  REPLACE  DESTROY  IMPORT  FORGET  MOVE  OUTPUT  PROVISIONAL
+app/api     blocked  -       -       -        -        -       -       -     -       no
+app/web     blocked  -       -       -        -        -       -       -     -       no
+database    blocked  -       -       -        -        -       -       -     -       no
+dns         blocked  -       -       -        -        -       -       -     -       no
+network     failed   -       -       -        -        -       -       -     -       no
+secrets     failed   -       -       -        -        -       -       -     -       no
+standalone  failed   -       -       -        -        -       -       -     -       no
+
+Risk: high
 `, "TF_ENCRYPTION="+test.encryption)
 		})
 	}
