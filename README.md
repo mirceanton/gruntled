@@ -2,7 +2,7 @@
 
 A private GitOps runner for [Terragrunt](https://terragrunt.gruntwork.io) and [OpenTofu](https://opentofu.org).
 
-> **Status:** early development. Only a first version of `gruntled plan` exists.
+> **Status:** early development. Only first versions of `gruntled plan` and `gruntled drift` exist.
 
 Running Terragrunt from a public repo's CI tends to put full plans in public logs. `gruntled` runs it on your own
 hardware instead. GitHub gets unit names, change counts, a risk level and a link. Full plans and errors stay in a
@@ -62,7 +62,7 @@ With the binary, run `gruntled plan` there instead.
 - `-it` gives `gruntled` a terminal. Full plans are printed only on a terminal, so leave it out in CI.
 - `--tmpfs /scratch` keeps plan files in memory. They hold sensitive values in plain text until `gruntled` deletes them.
 - `/data/results` is where runs are saved. Without that mount they are lost with the container.
-- `gruntled-cache` keeps providers between runs. `.terragrunt-cache` in the repo links to them, so later runs need it.
+- `gruntled-cache` keeps providers between runs, so they are downloaded only once.
 
 On a terminal it prints every unit's full plan or error, then a summary. Anywhere else, such as a pipe, a file or a CI
 log, it prints only the summary. It does the same on a terminal when `CI` is set to anything but `false`. Add
@@ -80,6 +80,29 @@ the directory named after the run, such as `20261226T140312Z-plan`, yourself. Ol
 The summary shows each unit's status with a count for every kind of change, then the risk level of the whole run. A unit
 is provisional when one it depends on also has changes, because applying those can change its own plan. The command
 exits 0 only if every unit was planned.
+
+Every run covers every unit in full. Terragrunt's filter files and variables such as `TG_FILTER` are ignored, and a
+`.terragrunt-excludes` file stops the run. A unit that has an `exclude` block for plans, or is planned with arguments
+such as `-target` or `-refresh=false`, is reported as unknown. So is a unit that Terragrunt skips, for example because
+it is behind a link to a directory or its file is called `terragrunt.hcl.json`. The
+[design](docs/design.md#full-coverage) has the details.
+
+Every run downloads module sources again, because Terragrunt's cache can hide changes to a module. The downloads go to a
+new directory in `infrastructure/.terragrunt-cache`, which is deleted afterwards. Existing caches aren't used or changed,
+so a unit whose state is in its cache, because it has no backend, looks as if it was never applied. `TG_SOURCE` and
+`TG_SOURCE_MAP` are ignored. A submodule under `infrastructure/` that isn't checked out is reported as unknown.
+
+The `tofu` on the `PATH` must be OpenTofu itself, not a version manager's shim or a wrapper script. Those can add arguments
+after `gruntled` has checked them, so a partial plan could count as a full one.
+
+To check for drift, run `gruntled drift` in a checkout of what was last applied, because changes that aren't applied yet
+count as drift too. It plans every unit and prints the same output, plus a result:
+
+| Result | Meaning | Exit code |
+|---|---|---|
+| `clean` | Every unit was planned, and none has changes | 0 |
+| `drifted` | Every unit was planned, and at least one has changes | 2 |
+| `incomplete` | A unit failed, was blocked or is unknown, even if others have changes | 1 |
 
 ## Development
 

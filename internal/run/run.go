@@ -45,12 +45,13 @@ func (o *Outcome) Unexplained() bool {
 	return false
 }
 
-// Plan plans every unit and saves the run. A unit that isn't planned makes the run's status failed, but isn't an error.
-// If ctx is cancelled, Plan stops Terragrunt, deletes the scratch files and records the run as interrupted.
-func Plan(ctx context.Context, config Config) (*Outcome, error) {
+// Execute plans every unit and saves the run. A unit that isn't planned makes the run's status failed, but isn't an
+// error, and neither is drift. If ctx is cancelled, Execute stops Terragrunt, deletes the scratch files and records the
+// run as interrupted.
+func Execute(ctx context.Context, config Config, kind result.Kind) (*Outcome, error) {
 	// Terragrunt creates files in the repo, so this must come first.
 	commit := git.Commit(ctx, config.Repo)
-	saved, err := store.Start(config.Results, result.KindPlan, commit, time.Now())
+	saved, err := store.Start(config.Results, kind, commit, time.Now())
 	if err != nil {
 		return nil, err
 	}
@@ -58,7 +59,7 @@ func Plan(ctx context.Context, config Config) (*Outcome, error) {
 	units, tools, err := planAll(ctx, config, saved)
 	outcome := &Outcome{
 		Status:  store.Failed,
-		Summary: result.Summarise(saved.ID, result.KindPlan, commit, tools, result.Classify(units)),
+		Summary: result.Summarise(saved.ID, kind, commit, tools, result.Classify(units)),
 		Units:   units,
 		Dir:     saved.Dir,
 		LogFile: saved.LogFile(),
@@ -68,7 +69,7 @@ func Plan(ctx context.Context, config Config) (*Outcome, error) {
 		outcome.Status, err = store.Interrupted, errors.New("interrupted")
 	case err == nil:
 		err = saved.SaveResults(units, outcome.Summary)
-		if err == nil && outcome.Summary.Result == result.Complete {
+		if err == nil && outcome.Summary.Result != result.Incomplete {
 			outcome.Status = store.Succeeded
 		}
 	}
@@ -105,9 +106,16 @@ func planAll(ctx context.Context, config Config, saved *store.Run) (units []terr
 		err = errors.Join(err, readErr, log.Close())
 	}()
 	dir := filepath.Join(config.Repo, config.WorkingDir)
+	missing, inside, err := git.MissingSubmodules(ctx, dir)
+	if err != nil {
+		return nil, tools, err
+	}
+	if inside {
+		return nil, tools, fmt.Errorf("%s is in a submodule that isn't checked out: %s", config.WorkingDir, terragrunt.CheckOutSubmodules)
+	}
 	if tools, err = terragrunt.ToolVersions(ctx, dir, log); err != nil {
 		return nil, tools, err
 	}
-	units, err = terragrunt.PlanAll(ctx, dir, scratch, log)
+	units, err = terragrunt.PlanAll(ctx, dir, scratch, missing, log)
 	return units, tools, err
 }

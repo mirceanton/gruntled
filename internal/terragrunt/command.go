@@ -21,7 +21,7 @@ const interruptGrace = 5 * time.Second
 func command(ctx context.Context, dir, name string, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "TG_NO_COLOR=true")
+	cmd.Env = append(withoutCoverageSettings(os.Environ()), "TG_NO_COLOR=true")
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGINT) }
 	cmd.WaitDelay = interruptGrace

@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"text/tabwriter"
@@ -22,10 +23,15 @@ import (
 )
 
 func main() {
+	if filepath.Base(os.Args[0]) == terragrunt.StandInName {
+		err := terragrunt.StandIn(os.Args)
+		fmt.Fprintln(os.Stderr, "gruntled:", err)
+		os.Exit(1)
+	}
 	command, full, err := parseArgs(os.Args[1:])
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "gruntled:", err)
-		fmt.Fprintln(os.Stderr, "usage: gruntled plan [--output full] | gruntled version")
+		fmt.Fprintln(os.Stderr, "usage: gruntled plan|drift [--output full] | gruntled version")
 		os.Exit(1)
 	}
 	if command == "version" {
@@ -36,26 +42,37 @@ func main() {
 		return
 	}
 	// Never restore the default handling: a second signal must not stop the cleanup after the first.
-	ctx, _ := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
-	ok, err := plan(ctx, os.Stdout, full || printsFullByDefault(os.Stdout))
+	ctx, _ := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
+	outcome, err := plan(ctx, os.Stdout, result.Kind(command), full || printsFullByDefault(os.Stdout))
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "gruntled:", err)
-	}
-	if err != nil || !ok {
 		os.Exit(1)
+	}
+	os.Exit(exitCode(outcome))
+}
+
+// exitCode returns the exit code for a run. Only a run that succeeded can exit with anything but 1.
+func exitCode(outcome *run.Outcome) int {
+	switch {
+	case outcome.Status != store.Succeeded:
+		return 1
+	case outcome.Summary.Result == result.Drifted:
+		return 2
+	default:
+		return 0
 	}
 }
 
 // parseArgs returns the command, and reports whether private output was requested.
 func parseArgs(args []string) (command string, full bool, err error) {
-	if len(args) == 0 || args[0] != "plan" && args[0] != "version" {
-		return "", false, errors.New("the command must be plan or version")
+	if len(args) == 0 || args[0] != "plan" && args[0] != "drift" && args[0] != "version" {
+		return "", false, errors.New("the command must be plan, drift or version")
 	}
 	command = args[0]
 	flags := flag.NewFlagSet(command, flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	var output string
-	if command == "plan" {
+	if command != "version" {
 		flags.StringVar(&output, "output", "", "")
 	}
 	if err := flags.Parse(args[1:]); err != nil {
@@ -77,34 +94,34 @@ func printsFullByDefault(stdout *os.File) bool {
 	return term.IsTerminal(int(stdout.Fd())) && (ci == "" || ci == "false")
 }
 
-// plan plans every unit and prints the results. It reports whether every unit was planned. Only the public summary is
-// printed unless full is set.
-func plan(ctx context.Context, w io.Writer, full bool) (bool, error) {
+// plan plans every unit, for a plan or a drift check. It prints and returns the results. Only the
+// public summary is printed unless full is set.
+func plan(ctx context.Context, w io.Writer, kind result.Kind, full bool) (*run.Outcome, error) {
 	config, err := run.ConfigFromEnv(".")
 	if err != nil {
-		return false, err
+		return nil, err
 	}
-	outcome, err := run.Plan(ctx, config)
+	outcome, err := run.Execute(ctx, config, kind)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	if full {
 		printPrivate(w, outcome.Units)
 	}
 	if err := printSummary(w, outcome.Summary); err != nil {
-		return false, err
+		return nil, err
 	}
 	if full {
 		if outcome.Unexplained() {
 			if err := printLogEnd(w, outcome.LogFile); err != nil {
-				return false, err
+				return nil, err
 			}
 		}
 		fmt.Fprintf(w, "\nSaved in %s\n", outcome.Dir)
 	} else if outcome.Unexplained() {
 		fmt.Fprintf(os.Stderr, "gruntled: some units are unknown, details are in the private log of run %s\n", outcome.Summary.RunID)
 	}
-	return outcome.Status == store.Succeeded, nil
+	return outcome, nil
 }
 
 func printPrivate(w io.Writer, units []terragrunt.Unit) {
@@ -131,8 +148,8 @@ func printLogEnd(w io.Writer, file string) error {
 	return nil
 }
 
-// printSummary writes a table of the results and the risk level. It takes only the public summary, because it also runs
-// in public CI.
+// printSummary writes a table of the results, what a drift check found and the risk level. It takes only the public
+// summary, because it also runs in public CI.
 func printSummary(w io.Writer, summary result.PublicSummary) error {
 	table := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(table, "UNIT\tSTATUS\tCREATE\tUPDATE\tREPLACE\tDESTROY\tIMPORT\tFORGET\tMOVE\tOUTPUT\tPROVISIONAL")
@@ -148,6 +165,10 @@ func printSummary(w io.Writer, summary result.PublicSummary) error {
 		}
 		fmt.Fprintf(table, "%s\t%s\t%s\t%s\n", unit.Name, unit.Status, counts, provisional)
 	}
-	fmt.Fprintf(table, "\nRisk: %s\n", summary.Risk)
+	fmt.Fprintln(table)
+	if summary.Kind == result.KindDrift {
+		fmt.Fprintf(table, "Result: %s\n", summary.Result)
+	}
+	fmt.Fprintf(table, "Risk: %s\n", summary.Risk)
 	return table.Flush()
 }

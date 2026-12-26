@@ -25,23 +25,49 @@ type PublicUnit struct {
 	Counts *Counts `json:"counts,omitempty"`
 }
 
-// Completion says whether a run covered every unit.
+// Completion says whether a run covered every unit and, for a drift check that did, what it found.
 type Completion string
 
 const (
-	Complete   Completion = "complete"
+	// Complete means that every unit was planned. A drift check says Clean or Drifted instead.
+	Complete Completion = "complete"
+	// Clean means that no unit has changes.
+	Clean Completion = "clean"
+	// Drifted means that at least one unit has changes.
+	Drifted Completion = "drifted"
+	// Incomplete means that at least one unit wasn't planned, whatever the others show.
 	Incomplete Completion = "incomplete"
 )
 
+// completion returns the result of a run with these units.
+func completion(kind Kind, units []Unit) Completion {
+	if len(units) == 0 {
+		return Incomplete
+	}
+	changed := false
+	for _, unit := range units {
+		if !unit.Status.Planned() {
+			return Incomplete
+		}
+		changed = changed || unit.Status == Changes
+	}
+	switch {
+	case kind != KindDrift:
+		return Complete
+	case changed:
+		return Drifted
+	default:
+		return Clean
+	}
+}
+
 // Summarise returns the public summary of a run.
 func Summarise(runID string, kind Kind, commit string, tools terragrunt.Versions, units []Unit) PublicSummary {
-	summary := PublicSummary{Schema: 1, RunID: runID, Kind: kind, Commit: commit, Result: Complete, Risk: RunRisk(units), Tools: tools}
+	summary := PublicSummary{Schema: 1, RunID: runID, Kind: kind, Commit: commit, Result: completion(kind, units), Risk: RunRisk(units), Tools: tools}
 	for _, unit := range units {
 		public := PublicUnit{Name: unit.Name, Status: unit.Status, Provisional: unit.Provisional}
 		if unit.Status.Planned() {
 			public.Counts = &unit.Counts
-		} else {
-			summary.Result = Incomplete
 		}
 		summary.Units = append(summary.Units, public)
 	}
