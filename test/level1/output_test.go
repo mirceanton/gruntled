@@ -230,6 +230,44 @@ func redirect(t *testing.T, stream *io.Writer, buffer *bytes.Buffer, target stri
 	}
 }
 
+// In markerProject secrets has changes, but database fails, so nobody can say that the rest only drifted.
+func TestIncompleteDrift(t *testing.T) {
+	t.Parallel()
+	project := markerProject(t)
+	for _, test := range []struct {
+		name, stdout string
+		full         bool
+	}{
+		{"terminal", "terminal", true},
+		{"pipe", "pipe", false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			run := newRun(t, "drift", project)
+			read := redirect(t, &run.cmd.Stdout, &run.stdout, test.stdout)
+			if exit := run.run(t); exit != 1 {
+				t.Errorf("exit code %d, want 1", exit)
+			}
+			read()
+			run.checkScratch(t)
+			run.checkSaved(t, "drift", "incomplete", "failed")
+			if !test.full {
+				run.checkNothingPrivate(t)
+			}
+			output := run.stdout.String()
+			for _, want := range []string{`(?m)^database +failed `, `(?m)^secrets +changes `, `(?m)^Result: incomplete\r?$`} {
+				if !regexp.MustCompile(want).MatchString(output) {
+					t.Errorf("%s is missing from:\n%s", want, output)
+				}
+			}
+			for _, private := range []string{marker, "This unit fails to plan on purpose."} {
+				if strings.Contains(output, private) != test.full {
+					t.Errorf("printed %q: %t, want %t", private, !test.full, test.full)
+				}
+			}
+		})
+	}
+}
+
 func TestWrongArguments(t *testing.T) {
 	t.Parallel()
 	for _, args := range [][]string{{"--output", "everything"}, {"--unknown"}, {"extra"}} {

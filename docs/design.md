@@ -2,7 +2,7 @@
 
 A private GitOps runner for Terragrunt and OpenTofu.
 
-Status: agreed design, being built in the order of section 12. `gruntled plan` exists in a first version. Date: 2026-12-26.
+Status: agreed design, being built in the order of section 12. First versions of `gruntled plan` and `gruntled drift` exist. Date: 2026-12-26.
 
 ## 1. Summary
 
@@ -240,11 +240,14 @@ Counts on an apply are labelled "planned", since they come from step 3. This add
 2. If the last apply failed, report "not converged" instead of checking for drift.
 3. Plan all units as above.
 
+Steps 1 and 2 belong to the server. `gruntled drift` has no `last-applied.json`, so it checks the checkout it runs in, and
+changes there that aren't applied yet count as drift.
+
 | Result | Meaning |
 |---|---|
 | `clean` | Every unit succeeded with no changes |
 | `drifted` | Every unit succeeded and at least one has changes |
-| `incomplete` | Any unit failed or was blocked, even if others show drift |
+| `incomplete` | Any unit failed, was blocked or is unknown, even if others show drift |
 
 Only `clean` can close the drift issue.
 
@@ -322,7 +325,8 @@ A resource that is forgotten and then created again is high risk because of the 
 
 `provisional` is true when a unit this one depends on, directly or through other units, also has changes in the same plan. Its real changes may differ after the dependency is applied, so a unit with no changes can be provisional too.
 
-- `result` is `complete` when every unit was planned, otherwise `incomplete`.
+- `result` is `complete` when every unit was planned, otherwise `incomplete`. A drift check says `clean` or `drifted`
+  instead of `complete`, see section 5.
 - `counts` is left out for a unit that wasn't planned, because zeros would look like no changes.
 - The run ID is the UTC start time and the kind, plus the PR if there is one. If it is taken, it gets a suffix: `-2`, `-3`.
 - A CLI run has no `pr`. Its `commit` is the short `HEAD`, read before Terragrunt creates files. It is left out when there
@@ -344,7 +348,7 @@ private/log.txt              full Terragrunt log
 
 ### `run.json`
 
-Holds the run's kind, commit, attempt number, start and end times, status and the lock identity used. Plans take no lock, so theirs has no lock identity. Status is `running`, `succeeded`, `failed`, `interrupted` or `blocked`. Files are written to a temporary name and then renamed, so the UI never reads half a file.
+Holds the run's kind, commit, attempt number, start and end times, status and the lock identity used. Plans take no lock, so theirs has no lock identity. Status is `running`, `succeeded`, `failed`, `interrupted` or `blocked`. A drift check that finds drift has `succeeded`. Files are written to a temporary name and then renamed, so the UI never reads half a file.
 
 ## 7. GitHub output
 
@@ -489,10 +493,12 @@ The latest run for each open PR is always kept.
 | `gruntled apply` | 0 when every unit applied, 1 otherwise |
 | `gruntled drift` | 0 clean, 2 drifted, 1 incomplete |
 
-`plan` prints the full readable plan and any errors only when its standard output is an interactive terminal, or when
-`--output full` is given. Otherwise it prints only the public summary, so a pipe, a file, a CI log and `docker run` without
-`-t` are safe without any setting. As an extra safeguard, the summary is also the default on a terminal when `CI` has any
-value other than `false`. An empty `CI` counts as not set.
+Wrong arguments, an interrupt and any other error also exit 1. `drift` prints its result above the risk level.
+
+`plan` and `drift` print the full readable plan and any errors only when their standard output is an interactive
+terminal, or when `--output full` is given. Otherwise they print only the public summary, so a pipe, a file, a CI log
+and `docker run` without `-t` are safe without any setting. As an extra safeguard, the summary is also the default on a
+terminal when `CI` has any value other than `false`. An empty `CI` counts as not set.
 
 If a unit is `unknown` without an error of its own, such as after a syntax error in any unit, only the log says why. Full
 output then ends with the last lines of the log and its path. Otherwise a message on standard error names the run whose

@@ -61,18 +61,32 @@ func TestSummaryFormat(t *testing.T) {
 
 func TestSummaryResult(t *testing.T) {
 	for _, test := range []struct {
-		status Status
-		want   Completion
+		name        string
+		statuses    []Status
+		plan, drift Completion
 	}{
-		{NoChanges, Complete},
-		{Changes, Complete},
-		{Failed, Incomplete},
-		{Blocked, Incomplete},
-		{Unknown, Incomplete},
+		{"no changes", []Status{NoChanges, NoChanges}, Complete, Clean},
+		{"changes", []Status{NoChanges, Changes, NoChanges}, Complete, Drifted},
+		{"failed", []Status{NoChanges, Failed, NoChanges}, Incomplete, Incomplete},
+		{"blocked", []Status{NoChanges, Blocked, NoChanges}, Incomplete, Incomplete},
+		{"unknown", []Status{NoChanges, Unknown, NoChanges}, Incomplete, Incomplete},
+		{"unrecognised", []Status{NoChanges, "new", NoChanges}, Incomplete, Incomplete},
+		{"failed after changes", []Status{Changes, Failed}, Incomplete, Incomplete},
+		{"blocked after changes", []Status{Changes, Blocked}, Incomplete, Incomplete},
+		{"unknown after changes", []Status{Changes, Unknown}, Incomplete, Incomplete},
+		{"changes after unknown", []Status{Unknown, Changes}, Incomplete, Incomplete},
+		{"no units", nil, Incomplete, Incomplete},
 	} {
-		units := []Unit{{Name: "a", Status: NoChanges}, {Name: "b", Status: test.status}, {Name: "c", Status: Changes}}
-		if got := Summarise("", KindPlan, "", terragrunt.Versions{}, units).Result; got != test.want {
-			t.Errorf("with a unit that is %s: got %s, want %s", test.status, got, test.want)
-		}
+		t.Run(test.name, func(t *testing.T) {
+			var units []Unit
+			for _, status := range test.statuses {
+				units = append(units, Unit{Name: "unit", Status: status})
+			}
+			for kind, want := range map[Kind]Completion{KindPlan: test.plan, KindDrift: test.drift} {
+				if got := Summarise("", kind, "", terragrunt.Versions{}, units).Result; got != want {
+					t.Errorf("%s: got %s, want %s", kind, got, want)
+				}
+			}
+		})
 	}
 }

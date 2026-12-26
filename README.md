@@ -2,7 +2,8 @@
 
 A private GitOps runner for [Terragrunt](https://terragrunt.gruntwork.io) and [OpenTofu](https://opentofu.org).
 
-> **Status:** early development. Only a first version of `gruntled plan` exists, and there are no releases yet.
+> **Status:** early development. Only first versions of `gruntled plan` and `gruntled drift` exist, and there are no
+> releases yet.
 
 Running Terragrunt from a public repo's CI tends to put full plans in public logs. `gruntled` runs it on your own
 hardware instead. GitHub gets unit names, change counts, a risk level and a link. Full plans and errors stay in a
@@ -59,6 +60,15 @@ the directory named after the run, such as `20261226T140312Z-plan`, yourself. Ol
 The summary shows each unit's status with a count for every kind of change, then the risk level of the whole run. A unit
 is provisional when one it depends on also has changes, because applying those can change its own plan. The command
 exits 0 only if every unit was planned.
+
+To check for drift, run `gruntled drift` in a checkout of what was last applied, because changes that aren't applied yet
+count as drift too. It plans every unit and prints the same output, plus a result:
+
+| Result | Meaning | Exit code |
+|---|---|---|
+| `clean` | Every unit was planned, and none has changes | 0 |
+| `drifted` | Every unit was planned, and at least one has changes | 2 |
+| `incomplete` | A unit failed, was blocked or is unknown, even if others have changes | 1 |
 
 ## Development
 

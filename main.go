@@ -17,46 +17,56 @@ import (
 
 	"github.com/mirceanton/gruntled/internal/result"
 	"github.com/mirceanton/gruntled/internal/run"
-	"github.com/mirceanton/gruntled/internal/store"
 	"github.com/mirceanton/gruntled/internal/terragrunt"
 )
 
 func main() {
-	full, err := parseArgs(os.Args[1:])
+	kind, full, err := parseArgs(os.Args[1:])
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "gruntled:", err)
-		fmt.Fprintln(os.Stderr, "usage: gruntled plan [--output full]")
+		fmt.Fprintln(os.Stderr, "usage: gruntled plan|drift [--output full]")
 		os.Exit(1)
 	}
 	// Never restore the default handling: a second signal must not stop the cleanup after the first.
 	ctx, _ := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
-	ok, err := plan(ctx, os.Stdout, full || printsFullByDefault(os.Stdout))
+	completion, err := plan(ctx, os.Stdout, kind, full || printsFullByDefault(os.Stdout))
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "gruntled:", err)
-	}
-	if err != nil || !ok {
 		os.Exit(1)
+	}
+	os.Exit(exitCode(completion))
+}
+
+// exitCode returns the exit code for a run's result.
+func exitCode(completion result.Completion) int {
+	switch completion {
+	case result.Complete, result.Clean:
+		return 0
+	case result.Drifted:
+		return 2
+	default:
+		return 1
 	}
 }
 
-// parseArgs reports whether private output was requested.
-func parseArgs(args []string) (full bool, err error) {
-	if len(args) == 0 || args[0] != "plan" {
-		return false, errors.New("the command must be plan")
+// parseArgs returns the kind of run, and whether private output was requested.
+func parseArgs(args []string) (kind result.Kind, full bool, err error) {
+	if len(args) == 0 || args[0] != "plan" && args[0] != "drift" {
+		return "", false, errors.New("the command must be plan or drift")
 	}
-	flags := flag.NewFlagSet("plan", flag.ContinueOnError)
+	flags := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	output := flags.String("output", "", "")
 	if err := flags.Parse(args[1:]); err != nil {
-		return false, err
+		return "", false, err
 	}
 	if flags.NArg() > 0 {
-		return false, fmt.Errorf("unexpected argument %q", flags.Arg(0))
+		return "", false, fmt.Errorf("unexpected argument %q", flags.Arg(0))
 	}
 	if *output != "" && *output != "full" {
-		return false, fmt.Errorf("--output must be full, not %q", *output)
+		return "", false, fmt.Errorf("--output must be full, not %q", *output)
 	}
-	return *output == "full", nil
+	return result.Kind(args[0]), *output == "full", nil
 }
 
 // printsFullByDefault reports whether private output is safe to print without being requested: only on a terminal,
@@ -66,34 +76,38 @@ func printsFullByDefault(stdout *os.File) bool {
 	return term.IsTerminal(int(stdout.Fd())) && (ci == "" || ci == "false")
 }
 
-// plan plans every unit and prints the results. It reports whether every unit was planned. Only the public summary is
-// printed unless full is set.
-func plan(ctx context.Context, w io.Writer, full bool) (bool, error) {
+// plan plans every unit, for a plan or a drift check. It prints the results and returns how the run went. Only the
+// public summary is printed unless full is set.
+func plan(ctx context.Context, w io.Writer, kind result.Kind, full bool) (result.Completion, error) {
 	config, err := run.ConfigFromEnv(".")
 	if err != nil {
-		return false, err
+		return "", err
 	}
-	outcome, err := run.Plan(ctx, config)
+	start := run.Plan
+	if kind == result.KindDrift {
+		start = run.Drift
+	}
+	outcome, err := start(ctx, config)
 	if err != nil {
-		return false, err
+		return "", err
 	}
 	if full {
 		printPrivate(w, outcome.Units)
 	}
 	if err := printSummary(w, outcome.Summary); err != nil {
-		return false, err
+		return "", err
 	}
 	if full {
 		if outcome.Unexplained() {
 			if err := printLogEnd(w, outcome.LogFile); err != nil {
-				return false, err
+				return "", err
 			}
 		}
 		fmt.Fprintf(w, "\nSaved in %s\n", outcome.Dir)
 	} else if outcome.Unexplained() {
 		fmt.Fprintf(os.Stderr, "gruntled: some units are unknown, details are in the private log of run %s\n", outcome.Summary.RunID)
 	}
-	return outcome.Status == store.Succeeded, nil
+	return outcome.Summary.Result, nil
 }
 
 func printPrivate(w io.Writer, units []terragrunt.Unit) {
@@ -120,8 +134,8 @@ func printLogEnd(w io.Writer, file string) error {
 	return nil
 }
 
-// printSummary writes a table of the results and the risk level. It takes only the public summary, because it also runs
-// in public CI.
+// printSummary writes a table of the results, what a drift check found and the risk level. It takes only the public
+// summary, because it also runs in public CI.
 func printSummary(w io.Writer, summary result.PublicSummary) error {
 	table := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(table, "UNIT\tSTATUS\tCREATE\tUPDATE\tREPLACE\tDESTROY\tIMPORT\tFORGET\tMOVE\tOUTPUT\tPROVISIONAL")
@@ -137,6 +151,10 @@ func printSummary(w io.Writer, summary result.PublicSummary) error {
 		}
 		fmt.Fprintf(table, "%s\t%s\t%s\t%s\n", unit.Name, unit.Status, counts, provisional)
 	}
-	fmt.Fprintf(table, "\nRisk: %s\n", summary.Risk)
+	fmt.Fprintln(table)
+	if summary.Kind == result.KindDrift {
+		fmt.Fprintf(table, "Result: %s\n", summary.Result)
+	}
+	fmt.Fprintf(table, "Risk: %s\n", summary.Risk)
 	return table.Flush()
 }

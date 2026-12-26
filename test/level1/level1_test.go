@@ -116,6 +116,23 @@ Risk: none
 `)
 }
 
+// A clean copy matches its code.
+func TestCleanDrift(t *testing.T) {
+	t.Parallel()
+	run, exit := runCommand(t, "drift", appliedProject(t))
+	if exit != 0 {
+		t.Errorf("exit code %d, want 0", exit)
+	}
+	if got := run.stdout.String(); !strings.HasSuffix(got, "\n\nResult: clean\nRisk: none\n") {
+		t.Errorf("got:\n%s", got)
+	}
+	run.checkSaved(t, "drift", "clean", "succeeded")
+}
+
+// driftScenarios are checked with gruntled drift instead of gruntled plan, which costs no extra plans. Other tests plan
+// the same kinds of change.
+var driftScenarios = []string{"drift", "import", "output-only"}
+
 // Every scenario that plans must give the result in its expected.json.
 func TestScenarios(t *testing.T) {
 	t.Parallel()
@@ -147,7 +164,11 @@ func TestScenarios(t *testing.T) {
 			t.Parallel()
 			project := appliedProject(t)
 			applyScenario(t, scenario, project)
-			stdout, exit := runPlan(t, project)
+			command := "plan"
+			if slices.Contains(driftScenarios, scenario) {
+				command = "drift"
+			}
+			run, exit := runCommand(t, command, project)
 
 			wantExit := 0
 			want := []string{"UNIT STATUS CREATE UPDATE REPLACE DESTROY IMPORT FORGET MOVE OUTPUT PROVISIONAL"}
@@ -162,9 +183,15 @@ func TestScenarios(t *testing.T) {
 					wantExit = 1
 				}
 			}
-			want = append(want, "", "Risk: "+expected.Gruntled.Risk)
+			want = append(want, "")
+			if command == "drift" {
+				want = append(want, "Result: drifted")
+				wantExit = 2
+				run.checkSaved(t, "drift", "drifted", "succeeded")
+			}
+			want = append(want, "Risk: "+expected.Gruntled.Risk)
 			var got []string
-			for line := range strings.Lines(stdout) {
+			for line := range strings.Lines(run.stdout.String()) {
 				got = append(got, strings.Join(strings.Fields(line), " "))
 			}
 			if !slices.Equal(got, want) {
@@ -367,11 +394,18 @@ func checkPlan(t *testing.T, project string, wantExit int, want string, env ...s
 	}
 }
 
-// runPlan runs gruntled plan without a terminal, with env added to its environment, and returns its output and exit code.
-// It also checks what every such plan must do: print no errors, delete its files and publish nothing private.
+// runPlan runs gruntled plan like runCommand, and returns its output and exit code.
 func runPlan(t *testing.T, project string, env ...string) (string, int) {
 	t.Helper()
-	run := newPlan(t, project)
+	run, exit := runCommand(t, "plan", project, env...)
+	return run.stdout.String(), exit
+}
+
+// runCommand runs a gruntled command without a terminal, with env added to its environment, and returns its exit code.
+// It also checks what every such run must do: print no errors, delete its files and publish nothing private.
+func runCommand(t *testing.T, command, project string, env ...string) (*planRun, int) {
+	t.Helper()
+	run := newRun(t, command, project)
 	run.cmd.Env = append(run.cmd.Env, env...)
 	exit := run.run(t)
 	// The summary can't explain why a unit is unknown, so it says where to look.
@@ -380,10 +414,10 @@ func runPlan(t *testing.T, project string, env ...string) (string, int) {
 	}
 	run.checkScratch(t)
 	run.checkNothingPrivate(t)
-	return run.stdout.String(), exit
+	return run, exit
 }
 
-// planRun is one gruntled plan with its own results and scratch directories.
+// planRun is one gruntled plan or drift check with its own results and scratch directories.
 type planRun struct {
 	cmd              *exec.Cmd
 	stdout, stderr   bytes.Buffer
@@ -392,8 +426,13 @@ type planRun struct {
 
 func newPlan(t *testing.T, project string, args ...string) *planRun {
 	t.Helper()
+	return newRun(t, "plan", project, args...)
+}
+
+func newRun(t *testing.T, command, project string, args ...string) *planRun {
+	t.Helper()
 	run := &planRun{results: t.TempDir(), scratch: t.TempDir()}
-	run.cmd = exec.Command("gruntled", append([]string{"plan"}, args...)...)
+	run.cmd = exec.Command("gruntled", append([]string{command}, args...)...)
 	run.cmd.Dir = project
 	// CI is unset, because safe output must not depend on it.
 	run.cmd.Env = append(os.Environ(), "CI=", "GRUNTLED_RESULTS_DIR="+run.results, "GRUNTLED_SCRATCH_DIR="+run.scratch)
@@ -484,4 +523,22 @@ func (r *planRun) status(t *testing.T) string {
 		t.Fatalf("run.json: %v", err)
 	}
 	return record.Status
+}
+
+// checkSaved checks the kind of the only run, the result in its summary and the status in its record.
+func (r *planRun) checkSaved(t *testing.T, kind, result, status string) {
+	t.Helper()
+	var summary struct{ Kind, Result string }
+	if err := json.Unmarshal([]byte(r.read(t, "summary.json")), &summary); err != nil {
+		t.Fatalf("summary.json: %v", err)
+	}
+	if summary.Kind != kind || summary.Result != result {
+		t.Errorf("summary.json has kind %q and result %q, want %q and %q", summary.Kind, summary.Result, kind, result)
+	}
+	if id := filepath.Base(r.dir(t)); !strings.HasSuffix(id, "Z-"+kind) {
+		t.Errorf("run ID %q doesn't name the kind %s", id, kind)
+	}
+	if got := r.status(t); got != status {
+		t.Errorf("status %q, want %q", got, status)
+	}
 }

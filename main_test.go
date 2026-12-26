@@ -6,7 +6,27 @@ import (
 	"testing"
 
 	"github.com/creack/pty"
+
+	"github.com/mirceanton/gruntled/internal/result"
 )
+
+// The exit codes are in section 10 of docs/design.md.
+func TestExitCode(t *testing.T) {
+	for _, test := range []struct {
+		result result.Completion
+		want   int
+	}{
+		{result.Complete, 0},
+		{result.Clean, 0},
+		{result.Drifted, 2},
+		{result.Incomplete, 1},
+		{"", 1},
+	} {
+		if got := exitCode(test.result); got != test.want {
+			t.Errorf("%q: got %d, want %d", test.result, got, test.want)
+		}
+	}
+}
 
 func TestPrintsFullByDefault(t *testing.T) {
 	pseudo, terminal, err := pty.Open()

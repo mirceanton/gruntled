@@ -48,9 +48,19 @@ func (o *Outcome) Unexplained() bool {
 // Plan plans every unit and saves the run. A unit that isn't planned makes the run's status failed, but isn't an error.
 // If ctx is cancelled, Plan stops Terragrunt, deletes the scratch files and records the run as interrupted.
 func Plan(ctx context.Context, config Config) (*Outcome, error) {
+	return plan(ctx, config, result.KindPlan)
+}
+
+// Drift is like Plan, but its summary says whether the infrastructure still matches the code. Finding drift doesn't make
+// the run's status failed.
+func Drift(ctx context.Context, config Config) (*Outcome, error) {
+	return plan(ctx, config, result.KindDrift)
+}
+
+func plan(ctx context.Context, config Config, kind result.Kind) (*Outcome, error) {
 	// Terragrunt creates files in the repo, so this must come first.
 	commit := git.Commit(ctx, config.Repo)
-	saved, err := store.Start(config.Results, result.KindPlan, commit, time.Now())
+	saved, err := store.Start(config.Results, kind, commit, time.Now())
 	if err != nil {
 		return nil, err
 	}
@@ -58,7 +68,7 @@ func Plan(ctx context.Context, config Config) (*Outcome, error) {
 	units, tools, err := planAll(ctx, config, saved)
 	outcome := &Outcome{
 		Status:  store.Failed,
-		Summary: result.Summarise(saved.ID, result.KindPlan, commit, tools, result.Classify(units)),
+		Summary: result.Summarise(saved.ID, kind, commit, tools, result.Classify(units)),
 		Units:   units,
 		Dir:     saved.Dir,
 		LogFile: saved.LogFile(),
@@ -68,7 +78,7 @@ func Plan(ctx context.Context, config Config) (*Outcome, error) {
 		outcome.Status, err = store.Interrupted, errors.New("interrupted")
 	case err == nil:
 		err = saved.SaveResults(units, outcome.Summary)
-		if err == nil && outcome.Summary.Result == result.Complete {
+		if err == nil && outcome.Summary.Result != result.Incomplete {
 			outcome.Status = store.Succeeded
 		}
 	}
