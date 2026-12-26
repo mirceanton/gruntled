@@ -72,6 +72,7 @@ Tested locally with Terragrunt 1.2.0 and OpenTofu 1.13.2, using throwaway units 
 | An import has the action `no-op`, plus an `importing` field | Check `importing` separately from the action |
 | A move has the action `no-op`, plus `previous_address` | Count moves separately |
 | Replacement is `["delete","create"]` or `["create","delete"]` | Handle both orders |
+| Replacing a resource that has `lifecycle { destroy = false }` is `["forget","create"]`, with or without `create_before_destroy` | Count one forget and one create. The reverse order was never seen, so it is unrecognised |
 | Output-only changes have no resource changes, only `output_changes` | Count outputs separately |
 | Encrypted state worked with `dependency` outputs, on a local backend and on S3-style storage (RustFS) | Encryption is viable. Repeat the test on R2 |
 | With `use_lockfile` on RustFS, a second apply of the same unit was refused while the first ran | Locking can be tested fully in Docker |
@@ -263,6 +264,7 @@ that list are skipped, because only the units they generate are planned.
 | `["delete"]` | destroy |
 | `["delete","create"]` or `["create","delete"]` | replace |
 | `["forget"]` | forget |
+| `["forget","create"]` | one forget and one create |
 | `importing` is set | import, in addition to any action |
 | `previous_address` is set | move, in addition to any action |
 | `output_changes` other than `no-op` | output change |
@@ -277,6 +279,8 @@ that list are skipped, because only the units they generate are planned.
 | Medium | Any update, import or move |
 | Low | Only creates or output changes |
 | None | No changes |
+
+A resource that is forgotten and then created again is high risk because of the forget.
 
 ### `summary.json` (safe to publish)
 
@@ -616,7 +620,7 @@ exercises provider downloads, lock files and the provider cache.
 
 Tests copy the project to a temporary directory and then apply a named scenario to the copy:
 
-- **Changes:** create, update, replace in both orders, destroy, import, forget, move and output-only.
+- **Changes:** create, update, replace in both orders, destroy, import, forget, forget and create, move and output-only.
 - **Failures:** a unit that fails to plan, one whose failure is ignored, one that fails partway through an apply, and a slow one to interrupt.
 - **Repo changes:** edit `globals.hcl`, edit the shared module, add a unit, remove a unit, add a stack.
 - **Drift:** change the stored state outside the project.

@@ -1,0 +1,17 @@
+diff --git a/infrastructure/dns/main.tf b/infrastructure/dns/main.tf
+--- a/infrastructure/dns/main.tf
++++ b/infrastructure/dns/main.tf
+@@ -7,7 +7,12 @@ variable "target" {
+ }
+ 
+ resource "terraform_data" "apex" {
+-  input = "${var.environment}.example.invalid -> ${var.target}"
++  input            = "${var.environment}.example.invalid -> ${var.target}"
++  triggers_replace = "v2"
++
++  lifecycle {
++    destroy = false
++  }
+ }
+ 
+ resource "terraform_data" "www" {

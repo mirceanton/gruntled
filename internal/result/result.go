@@ -100,6 +100,9 @@ func count(plan *terragrunt.Plan) (Status, Counts) {
 			counts.Destroy++
 		case "forget":
 			counts.Forget++
+		case "forget,create":
+			counts.Forget++
+			counts.Create++
 		default:
 			return Unknown, Counts{}
 		}

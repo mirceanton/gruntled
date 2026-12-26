@@ -94,7 +94,7 @@ all_units() {
 
 # Every scenario the project must offer. Others can be added without listing them here.
 required='["add-unit", "apply-failure", "create", "destroy", "drift", "edit-globals", "edit-module", "forget",
-  "ignored-failure", "import", "move", "output-only", "plan-failure", "remove-unit", "replace-create-first",
+  "forget-and-create", "ignored-failure", "import", "move", "output-only", "plan-failure", "remove-unit", "replace-create-first",
   "replace-delete-first", "slow-apply", "stack", "update"]'
 present=$(find "$here/scenarios" -name expected.json | while read -r file; do basename "$(dirname "$file")"; done | jq -R . | jq -s .)
 check "required scenarios: none missing" '[]' "$(jq -n --argjson required "$required" --argjson present "$present" '$required - $present')"

@@ -28,6 +28,7 @@ func TestClassify(t *testing.T) {
 		{"replace, delete first", "succeeded", resources(`["delete", "create"]`), Unit{Status: Changes, Counts: Counts{Replace: 1}}},
 		{"replace, create first", "succeeded", resources(`["create", "delete"]`), Unit{Status: Changes, Counts: Counts{Replace: 1}}},
 		{"forget", "succeeded", resources(`["forget"]`), Unit{Status: Changes, Counts: Counts{Forget: 1}}},
+		{"forget, then create", "succeeded", resources(`["forget", "create"]`), Unit{Status: Changes, Counts: Counts{Create: 1, Forget: 1}}},
 		{"import", "succeeded", `{"format_version": "1.2", "resource_changes": [{"change": {"actions": ["no-op"], "importing": {"id": "a"}}}]}`,
 			Unit{Status: Changes, Counts: Counts{Import: 1}}},
 		{"import with an unknown ID", "succeeded", `{"format_version": "1.2", "resource_changes": [{"change": {"actions": ["no-op"], "importing": {}}}]}`,
@@ -47,7 +48,7 @@ func TestClassify(t *testing.T) {
 
 		{"unrecognised action", "succeeded", resources(`["create"]`, `["explode"]`), Unit{Status: Unknown}},
 		{"no action", "succeeded", resources(`[]`), Unit{Status: Unknown}},
-		{"unrecognised pair of actions", "succeeded", resources(`["forget", "create"]`), Unit{Status: Unknown}},
+		{"unrecognised pair of actions", "succeeded", resources(`["create", "forget"]`), Unit{Status: Unknown}},
 		{"import with an unrecognised action", "succeeded",
 			`{"format_version": "1.2", "resource_changes": [{"change": {"actions": ["explode"], "importing": {"id": "a"}}}]}`,
 			Unit{Status: Unknown}},

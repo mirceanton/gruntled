@@ -19,6 +19,7 @@ func TestRunRisk(t *testing.T) {
 		{"replace", []Unit{changed(Counts{Replace: 1})}, High},
 		{"destroy", []Unit{changed(Counts{Destroy: 1})}, High},
 		{"forget", []Unit{changed(Counts{Forget: 1})}, High},
+		{"forget and create", []Unit{changed(Counts{Create: 1, Forget: 1})}, High},
 		{"failed", []Unit{{Status: Failed}}, High},
 		{"blocked", []Unit{{Status: Blocked}}, High},
 		{"unknown", []Unit{{Status: Unknown}}, High},
