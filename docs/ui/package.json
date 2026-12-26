@@ -1,0 +1,12 @@
+{
+  "name": "gruntled-ui-mocks",
+  "private": true,
+  "description": "Tools that build the mocks. The app itself does not use Node.",
+  "scripts": { "build": "python3 build.py ." },
+  "devDependencies": {
+    "@tailwindcss/cli": "4.3.5",
+    "basecoat-css": "1.5.2",
+    "lucide-static": "1.96.0",
+    "tailwindcss": "4.3.5"
+  }
+}
