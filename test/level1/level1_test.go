@@ -6,11 +6,14 @@ package level1
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -89,55 +92,88 @@ standalone  no_changes  0       0       0
 `)
 }
 
+// Every scenario that plans must give the result in its expected.json.
 func TestScenarios(t *testing.T) {
 	t.Parallel()
-	for _, test := range []struct {
-		scenario string
-		wantExit int
-		want     string
-	}{
-		{"create", 0, `
-UNIT        STATUS      CREATE  UPDATE  DESTROY
-app/api     no_changes  0       0       0
-app/web     no_changes  0       0       0
-database    changes     1       0       0
-dns         no_changes  0       0       0
-network     no_changes  0       0       0
-secrets     no_changes  0       0       0
-standalone  no_changes  0       0       0
-`},
-		{"update", 0, `
-UNIT        STATUS      CREATE  UPDATE  DESTROY
-app/api     no_changes  0       0       0
-app/web     no_changes  0       0       0
-database    changes     0       1       0
-dns         no_changes  0       0       0
-network     no_changes  0       0       0
-secrets     no_changes  0       0       0
-standalone  no_changes  0       0       0
-`},
-		{"destroy", 0, `
-UNIT        STATUS      CREATE  UPDATE  DESTROY
-app/api     no_changes  0       0       0
-app/web     no_changes  0       0       0
-database    no_changes  0       0       0
-dns         changes     0       0       1
-network     no_changes  0       0       0
-secrets     no_changes  0       0       0
-standalone  no_changes  0       0       0
-`},
-		{"plan-failure", 1, planFailure},
-	} {
-		t.Run(test.scenario, func(t *testing.T) {
+	files, err := filepath.Glob("../scenarios/*/expected.json")
+	if err != nil || len(files) == 0 {
+		t.Fatalf("no scenarios found: %v", err)
+	}
+	for _, file := range files {
+		var expected struct {
+			Run   string
+			Units map[string]expectedUnit
+		}
+		data, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(data, &expected); err != nil {
+			t.Fatalf("%s: %v", file, err)
+		}
+		if expected.Run != "plan" {
+			continue
+		}
+		scenario := filepath.Base(filepath.Dir(file))
+		t.Run(scenario, func(t *testing.T) {
 			t.Parallel()
 			project := appliedProject(t)
-			applyScenario(t, test.scenario, project)
-			checkPlan(t, project, test.wantExit, test.want)
+			applyScenario(t, scenario, project)
+			stdout, exit := runPlan(t, project)
+
+			wantExit := 0
+			want := []string{"UNIT STATUS CREATE UPDATE DESTROY"}
+			for _, name := range slices.Sorted(maps.Keys(expected.Units)) {
+				unit := expected.Units[name]
+				want = append(want, name+" "+unit.row())
+				if !unit.planned() {
+					wantExit = 1
+				}
+			}
+			var got []string
+			for line := range strings.Lines(stdout) {
+				got = append(got, strings.Join(strings.Fields(line), " "))
+			}
+			if !slices.Equal(got, want) {
+				t.Errorf("got:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+			}
+			if exit != wantExit {
+				t.Errorf("exit code %d, want %d", exit, wantExit)
+			}
 		})
 	}
 }
 
-const planFailure = `
+// expectedUnit is a unit in a scenario's expected.json.
+type expectedUnit struct {
+	Status                        string
+	Create, Update, Destroy       int
+	Replace, Import, Forget, Move int
+}
+
+// planned reports whether gruntled should show the unit as planned. It can't count some changes yet (issue #3), so a
+// unit with one of them is unknown.
+func (u expectedUnit) planned() bool {
+	return (u.Status == "no_changes" || u.Status == "changes") && u.Replace+u.Import+u.Forget+u.Move == 0
+}
+
+func (u expectedUnit) row() string {
+	switch {
+	case u.planned():
+		return fmt.Sprintf("%s %d %d %d", u.Status, u.Create, u.Update, u.Destroy)
+	case u.Status == "changes":
+		return "unknown - - -"
+	default:
+		return u.Status + " - - -"
+	}
+}
+
+// Terragrunt exits 0 after an interrupted run even if units failed, so the report must decide.
+func TestExitCodeIsNotTrusted(t *testing.T) {
+	t.Parallel()
+	project := appliedProject(t)
+	applyScenario(t, "plan-failure", project)
+	checkPlan(t, project, 1, `
 UNIT        STATUS      CREATE  UPDATE  DESTROY
 app/api     blocked     -       -       -
 app/web     blocked     -       -       -
@@ -146,14 +182,28 @@ dns         blocked     -       -       -
 network     no_changes  0       0       0
 secrets     no_changes  0       0       0
 standalone  no_changes  0       0       0
-`
+`, tamper(t, `exit_code=0`)...)
+}
 
-// Terragrunt exits 0 after an interrupted run even if units failed, so the report must decide.
-func TestExitCodeIsNotTrusted(t *testing.T) {
+// A stack's units don't exist until Terragrunt generates them during the run.
+func TestGeneratedUnitMissingFromReport(t *testing.T) {
 	t.Parallel()
 	project := appliedProject(t)
-	applyScenario(t, "plan-failure", project)
-	checkPlan(t, project, 1, planFailure, tamper(t, `exit_code=0`)...)
+	applyScenario(t, "stack", project)
+	checkPlan(t, project, 1, `
+UNIT                               STATUS      CREATE  UPDATE  DESTROY
+app/api                            no_changes  0       0       0
+app/web                            no_changes  0       0       0
+database                           no_changes  0       0       0
+dns                                no_changes  0       0       0
+network                            no_changes  0       0       0
+secrets                            no_changes  0       0       0
+stack/.terragrunt-stack/generated  unknown     -       -       -
+standalone                         no_changes  0       0       0
+`, tamper(t, `
+		edited=$(jq 'map(select(.Name | startswith("stack/") | not))' "$report")
+		echo "$edited" >"$report"
+	`)...)
 }
 
 func TestMissingResultsAreUnknown(t *testing.T) {
@@ -177,9 +227,16 @@ standalone   no_changes  0       0       0
 	`)...)
 }
 
-func TestMissingReport(t *testing.T) {
+func TestUnusableReport(t *testing.T) {
 	t.Parallel()
-	checkPlan(t, appliedProject(t), 1, `
+	for _, test := range []struct{ name, commands string }{
+		{"missing", `rm "$report"`},
+		{"cut short", `truncate -s 100 "$report"`},
+		{"one invalid entry", `edited=$(jq '.[0].Name = 1' "$report"); echo "$edited" >"$report"`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			checkPlan(t, appliedProject(t), 1, `
 UNIT        STATUS   CREATE  UPDATE  DESTROY
 app/api     unknown  -       -       -
 app/web     unknown  -       -       -
@@ -188,7 +245,9 @@ dns         unknown  -       -       -
 network     unknown  -       -       -
 secrets     unknown  -       -       -
 standalone  unknown  -       -       -
-`, tamper(t, `rm "$report"`)...)
+`, tamper(t, test.commands)...)
+		})
+	}
 }
 
 // newProject returns a copy of the project that has never been applied.
@@ -232,8 +291,21 @@ func tamper(t *testing.T, commands string) []string {
 	return []string{"PATH=" + bin + ":" + os.Getenv("PATH"), "TAMPER=" + commands}
 }
 
-// checkPlan runs gruntled plan and compares everything it prints with want. env is added to its environment.
+// checkPlan runs gruntled plan and compares its exit code and everything it prints.
 func checkPlan(t *testing.T, project string, wantExit int, want string, env ...string) {
+	t.Helper()
+	stdout, exit := runPlan(t, project, env...)
+	if exit != wantExit {
+		t.Errorf("exit code %d, want %d", exit, wantExit)
+	}
+	if want := strings.TrimPrefix(want, "\n"); stdout != want {
+		t.Errorf("got:\n%s\nwant:\n%s", stdout, want)
+	}
+}
+
+// runPlan runs gruntled plan with env added to its environment, and returns its output and exit code. It also checks
+// what every plan must do: print no errors and delete its files.
+func runPlan(t *testing.T, project string, env ...string) (string, int) {
 	t.Helper()
 	scratch := t.TempDir()
 	var stdout, stderr bytes.Buffer
@@ -247,12 +319,6 @@ func checkPlan(t *testing.T, project string, wantExit int, want string, env ...s
 	if err := plan.Run(); err != nil && !errors.As(err, &exitError) {
 		t.Fatal(err)
 	}
-	if got := plan.ProcessState.ExitCode(); got != wantExit {
-		t.Errorf("exit code %d, want %d", got, wantExit)
-	}
-	if got, want := stdout.String(), strings.TrimPrefix(want, "\n"); got != want {
-		t.Errorf("got:\n%s\nwant:\n%s", got, want)
-	}
 	if stderr.Len() > 0 {
 		t.Errorf("unexpected error output:\n%s", &stderr)
 	}
@@ -260,4 +326,5 @@ func checkPlan(t *testing.T, project string, wantExit int, want string, env ...s
 	if left, _ := filepath.Glob(filepath.Join(scratch, "gruntled-*")); len(left) > 0 {
 		t.Errorf("plan files were not deleted: %v", left)
 	}
+	return stdout.String(), plan.ProcessState.ExitCode()
 }

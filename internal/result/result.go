@@ -35,28 +35,28 @@ type Unit struct {
 	Counts Counts
 }
 
-// Classify returns the result of every unit in run, in the same order.
-func Classify(run terragrunt.Run) []Unit {
-	units := make([]Unit, 0, len(run.Units))
-	for _, name := range run.Units {
-		unit := Unit{Name: name, Status: Unknown}
-		switch run.Results[name] {
-		case "succeeded":
-			if plan, ok := run.Plans[name]; ok {
-				unit.Status, unit.Counts = count(plan)
+// Classify returns the result of each unit, in the same order.
+func Classify(planned []terragrunt.Unit) []Unit {
+	units := make([]Unit, len(planned))
+	for i, p := range planned {
+		unit := Unit{Name: p.Name, Status: Unknown}
+		switch p.Result {
+		case terragrunt.Succeeded:
+			if p.Plan != nil {
+				unit.Status, unit.Counts = count(p.Plan)
 			}
-		case "failed":
+		case terragrunt.Failed:
 			unit.Status = Failed
-		case "early exit":
+		case terragrunt.EarlyExit:
 			unit.Status = Blocked
 		}
-		units = append(units, unit)
+		units[i] = unit
 	}
 	return units
 }
 
 // count counts the changes in a plan. A change it can't count makes the unit unknown.
-func count(plan terragrunt.Plan) (Status, Counts) {
+func count(plan *terragrunt.Plan) (Status, Counts) {
 	status := NoChanges
 	var counts Counts
 	for _, resource := range plan.ResourceChanges {

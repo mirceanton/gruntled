@@ -1,7 +1,6 @@
 package result
 
 import (
-	"encoding/json"
 	"testing"
 
 	"github.com/mirceanton/gruntled/internal/terragrunt"
@@ -11,19 +10,19 @@ func TestClassify(t *testing.T) {
 	const unchanged = `{"format_version": "1.2"}`
 	for _, test := range []struct {
 		name         string
-		reportResult string
+		reportResult terragrunt.Result
 		plan         string
 		want         Unit
 	}{
 		{"no changes", "succeeded", unchanged, Unit{Status: NoChanges}},
 		{"no-op and read", "succeeded", resources(`["no-op"]`, `["read"]`), Unit{Status: NoChanges}},
-		{"unchanged output", "succeeded", `{"output_changes": {"a": {"actions": ["no-op"]}}}`, Unit{Status: NoChanges}},
+		{"unchanged output", "succeeded", `{"format_version": "1.2", "output_changes": {"a": {"actions": ["no-op"]}}}`, Unit{Status: NoChanges}},
 		{"create", "succeeded", resources(`["create"]`), Unit{Status: Changes, Counts: Counts{Create: 1}}},
 		{"update", "succeeded", resources(`["update"]`), Unit{Status: Changes, Counts: Counts{Update: 1}}},
 		{"destroy", "succeeded", resources(`["delete"]`), Unit{Status: Changes, Counts: Counts{Destroy: 1}}},
 		{"several", "succeeded", resources(`["create"]`, `["update"]`, `["create"]`, `["no-op"]`),
 			Unit{Status: Changes, Counts: Counts{Create: 2, Update: 1}}},
-		{"changed output", "succeeded", `{"output_changes": {"a": {"actions": ["update"]}}}`, Unit{Status: Changes}},
+		{"changed output", "succeeded", `{"format_version": "1.2", "output_changes": {"a": {"actions": ["update"]}}}`, Unit{Status: Changes}},
 
 		{"failed", "failed", "", Unit{Status: Failed}},
 		{"failed with a plan", "failed", unchanged, Unit{Status: Failed}},
@@ -38,25 +37,21 @@ func TestClassify(t *testing.T) {
 		{"replace", "succeeded", resources(`["delete", "create"]`), Unit{Status: Unknown}},
 		{"replace, create first", "succeeded", resources(`["create", "delete"]`), Unit{Status: Unknown}},
 		{"forget", "succeeded", resources(`["forget"]`), Unit{Status: Unknown}},
-		{"import", "succeeded", `{"resource_changes": [{"change": {"actions": ["no-op"], "importing": {"id": "a"}}}]}`,
+		{"import", "succeeded", `{"format_version": "1.2", "resource_changes": [{"change": {"actions": ["no-op"], "importing": {"id": "a"}}}]}`,
 			Unit{Status: Unknown}},
-		{"move", "succeeded", `{"resource_changes": [{"previous_address": "a.b", "change": {"actions": ["no-op"]}}]}`,
+		{"move", "succeeded", `{"format_version": "1.2", "resource_changes": [{"previous_address": "a.b", "change": {"actions": ["no-op"]}}]}`,
 			Unit{Status: Unknown}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			run := terragrunt.Run{Units: []string{"unit"}, Results: map[string]string{}, Plans: map[string]terragrunt.Plan{}}
-			if test.reportResult != "" {
-				run.Results["unit"] = test.reportResult
-			}
+			unit := terragrunt.Unit{Name: "unit", Result: test.reportResult}
 			if test.plan != "" {
-				var plan terragrunt.Plan
-				if err := json.Unmarshal([]byte(test.plan), &plan); err != nil {
+				var err error
+				if unit.Plan, err = terragrunt.ParsePlan([]byte(test.plan)); err != nil {
 					t.Fatal(err)
 				}
-				run.Plans["unit"] = plan
 			}
 			test.want.Name = "unit"
-			if got := Classify(run); len(got) != 1 || got[0] != test.want {
+			if got := Classify([]terragrunt.Unit{unit}); len(got) != 1 || got[0] != test.want {
 				t.Errorf("got %+v, want %+v", got, test.want)
 			}
 		})
@@ -65,7 +60,7 @@ func TestClassify(t *testing.T) {
 
 // resources returns plan JSON with one resource for each list of actions.
 func resources(actions ...string) string {
-	plan := `{"resource_changes": [`
+	plan := `{"format_version": "1.2", "resource_changes": [`
 	for i, a := range actions {
 		if i > 0 {
 			plan += ","

@@ -21,13 +21,13 @@ def counts:
   ) as $item ({}; .[$item.key] += $item.value);
 
 def planned($plan):
-  if $plan == null then {status: "unknown"}
+  if $plan == null or $plan.errored then {status: "unknown"}
   else ($plan | counts) as $counts
   | {status: (if $counts == {} then "no_changes" else "changes" end)} + $counts
   end;
 
 ($report | map({(.Name): .Result}) | add // {}) as $results
-| ($units | map(.path)) + ($results | keys) | unique
+| ($units | map(select(.type != "stack").path)) + ($results | keys) | unique
 | map({(.): (
     . as $unit
     | $results[$unit]

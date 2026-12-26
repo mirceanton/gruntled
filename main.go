@@ -30,7 +30,7 @@ func main() {
 
 // plan plans every unit and writes a table of the results. It reports whether every unit was planned.
 func plan(w io.Writer) (bool, error) {
-	run, err := terragrunt.PlanAll(workingDir)
+	units, err := terragrunt.PlanAll(workingDir)
 	if err != nil {
 		return false, err
 	}
@@ -38,7 +38,7 @@ func plan(w io.Writer) (bool, error) {
 	ok := true
 	table := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(table, "UNIT\tSTATUS\tCREATE\tUPDATE\tDESTROY")
-	for _, unit := range result.Classify(run) {
+	for _, unit := range result.Classify(units) {
 		if !unit.Status.Planned() {
 			ok = false
 			fmt.Fprintf(table, "%s\t%s\t-\t-\t-\n", unit.Name, unit.Status)

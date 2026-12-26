@@ -24,14 +24,20 @@ It has no approval step, policy engine or multi-repo support, and it never plans
 
 ## Trying it
 
-Build the image, then plan a repo whose units are under `infrastructure/`:
+Build the image from this repo:
 
 ```sh
 docker build --tag gruntled .
-docker run --rm --volume "$PWD:/repo" --volume gruntled-cache:/root/.cache gruntled plan
 ```
 
-Keep the cache volume between runs: Terragrunt stores providers there, and `.terragrunt-cache` in the repo links to them.
+Then go to the root of the repo you want to plan, whose units must be under `infrastructure/`, and run:
+
+```sh
+docker run --rm --tmpfs /tmp --volume "$PWD:/repo" --volume gruntled-cache:/root/.cache gruntled plan
+```
+
+- `--tmpfs /tmp` keeps plan files in memory. They hold sensitive values in plain text until `gruntled` deletes them.
+- `gruntled-cache` keeps providers between runs. `.terragrunt-cache` in the repo links to them, so later runs need it.
 
 It prints each unit's status with its create, update and destroy counts, and exits 0 only if every unit was planned. A
 unit with any other kind of resource change shows as `unknown` for now.

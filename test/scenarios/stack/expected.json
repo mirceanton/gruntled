@@ -1,0 +1,14 @@
+{
+  "run": "plan",
+  "exit_code": 0,
+  "units": {
+    "app/api": { "status": "no_changes" },
+    "app/web": { "status": "no_changes" },
+    "database": { "status": "no_changes" },
+    "dns": { "status": "no_changes" },
+    "network": { "status": "no_changes" },
+    "secrets": { "status": "no_changes" },
+    "stack/.terragrunt-stack/generated": { "status": "changes", "output": 1 },
+    "standalone": { "status": "no_changes" }
+  }
+}
