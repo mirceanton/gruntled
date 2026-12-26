@@ -1,0 +1,31 @@
+# gruntled
+
+A private GitOps runner for [Terragrunt](https://terragrunt.gruntwork.io) and [OpenTofu](https://opentofu.org).
+
+> **Status:** design only. Nothing is built yet, so there is nothing to install.
+
+Running Terragrunt from a public repo's CI tends to put full plans in public logs. `gruntled` runs it on your own
+hardware instead. GitHub gets unit names, change counts, a risk level and a link. Full plans and errors stay in a
+private UI.
+
+## What it will do
+
+- **CLI:** `gruntled plan`, `apply` and `drift`, on a laptop or in CI.
+- **Server:** one Kubernetes deployment per repo that plans pull requests, applies `main`, and runs scheduled applies
+  and drift checks.
+- **Private UI:** a read-only view of plans, errors, drift and run history.
+
+Results come from Terragrunt's run report and OpenTofu's plan JSON, not from log text. A failed or blocked unit is
+never reported as unchanged.
+
+## What it won't do
+
+It has no approval step, policy engine or multi-repo support, and it never plans pull requests from forks.
+
+## Documentation
+
+- [Design](docs/design.md), including the [build plan](docs/design.md#12-build-plan)
+
+## License
+
+[MIT](LICENSE)
