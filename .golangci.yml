@@ -1,0 +1,10 @@
+version: "2"
+run:
+  build-tags: [level1]
+linters:
+  settings:
+    errcheck:
+      # Output is buffered, so errors show up when it is flushed.
+      exclude-functions: [fmt.Fprintf, fmt.Fprintln]
+formatters:
+  enable: [gofmt]

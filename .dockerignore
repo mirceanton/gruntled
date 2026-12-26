@@ -1,0 +1,9 @@
+*
+!go.mod
+!main.go
+!internal
+!test
+**/.state
+**/.terraform
+**/.terragrunt-cache
+**/backend.tf
