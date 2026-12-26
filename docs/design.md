@@ -214,7 +214,8 @@ Comparing `main` with the *last successful apply*, not the previous commit, mean
    `find` would miss them.
 5. Classify each unit and count its changes.
 6. Save `tofu show -no-color` output for each unit in the private bundle. Run `tofu` itself, because `terragrunt show`
-   refuses a plan made with mock outputs. If the plan of a unit that succeeded can't be shown, the unit is `unknown`.
+   refuses a plan made with mock outputs. It doesn't read the unit's code, so plan encryption must be set through
+   `TF_ENCRYPTION`. If the plan of a unit that succeeded can't be shown, the unit is `unknown`.
 7. Delete `/scratch/<id>`, including after a failure.
 8. Write `summary.json`, then update the check and comment.
 
