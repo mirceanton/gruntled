@@ -1,6 +1,7 @@
 # AGENTS.md
 
-`gruntled` is a Go CLI and server that wraps Terragrunt. It is at the design stage: no code exists yet.
+`gruntled` is a Go CLI and server that wraps Terragrunt. It is being built one GitHub issue at a time, so parts of
+the design don't exist yet.
 
 [docs/design.md](docs/design.md) is the source of truth. Read the sections covering your task before writing code, and
 build in the order of its build plan (section 12), starting at phase 1. Phase 0 is done separately in the Terraform repos.
