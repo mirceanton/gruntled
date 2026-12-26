@@ -1,0 +1,13 @@
+diff --git a/modules/app/main.tf b/modules/app/main.tf
+index f1ac46f..7d9ad60 100644
+--- a/modules/app/main.tf
++++ b/modules/app/main.tf
+@@ -15,7 +15,7 @@ resource "terraform_data" "app" {
+     name          = var.name
+     environment   = var.environment
+     database_host = var.database_host
+-    port          = 8080
++    port          = 9090
+   }
+ }
+ 

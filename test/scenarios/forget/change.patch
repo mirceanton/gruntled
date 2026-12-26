@@ -1,0 +1,17 @@
+diff --git a/infrastructure/dns/main.tf b/infrastructure/dns/main.tf
+index c62564a..7055912 100644
+--- a/infrastructure/dns/main.tf
++++ b/infrastructure/dns/main.tf
+@@ -10,6 +10,10 @@ resource "terraform_data" "apex" {
+   input = "${var.environment}.example.invalid -> ${var.target}"
+ }
+ 
+-resource "terraform_data" "www" {
+-  input = "www.${var.environment}.example.invalid -> ${var.target}"
++removed {
++  from = terraform_data.www
++
++  lifecycle {
++    destroy = false
++  }
+ }

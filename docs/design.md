@@ -602,7 +602,11 @@ Tests copy the project to a temporary directory and then apply a named scenario 
 - **Repo changes:** edit `globals.hcl`, edit the shared module, add a unit, remove a unit.
 - **Drift:** change the stored state outside the project.
 
-For levels 2 and 3, the same project uses the RustFS backend. Level 3 pushes the copy to a local git remote.
+Each scenario is a directory in `test/scenarios/` holding its changes and an `expected.json`. `test/scenario.sh` applies
+one to a copy, and `test/check.sh` checks them all using Terragrunt alone.
+
+For levels 2 and 3, the same project uses the RustFS backend, chosen in the copy's `backend.hcl`. Level 3 pushes the copy to a
+local git remote.
 
 **Done when:** a clean copy applies fully, a second plan shows no changes, and each scenario gives the expected counts or
 failure using Terragrunt alone, before `gruntled` is involved.

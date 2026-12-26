@@ -1,0 +1,26 @@
+{
+  "run": "apply",
+  "exit_code": 1,
+  "units": {
+    "app/api": { "status": "blocked" },
+    "app/web": { "status": "blocked" },
+    "database": { "status": "failed" },
+    "dns": { "status": "blocked" },
+    "network": { "status": "applied" },
+    "secrets": { "status": "applied" },
+    "standalone": { "status": "applied" }
+  },
+  "then_plan": {
+    "exit_code": 0,
+    "replace_order": [["delete", "create"]],
+    "units": {
+      "app/api": { "status": "no_changes" },
+      "app/web": { "status": "no_changes" },
+      "database": { "status": "changes", "replace": 1 },
+      "dns": { "status": "no_changes" },
+      "network": { "status": "no_changes" },
+      "secrets": { "status": "no_changes" },
+      "standalone": { "status": "no_changes" }
+    }
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "run": "plan",
+  "exit_code": 0,
+  "units": {
+    "app/api": { "status": "changes", "update": 1 },
+    "app/web": { "status": "changes", "update": 1 },
+    "database": { "status": "changes", "update": 1 },
+    "dns": { "status": "changes", "update": 2 },
+    "network": { "status": "no_changes" },
+    "secrets": { "status": "no_changes" },
+    "standalone": { "status": "no_changes" }
+  }
+}

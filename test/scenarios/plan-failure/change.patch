@@ -1,0 +1,17 @@
+diff --git a/infrastructure/database/main.tf b/infrastructure/database/main.tf
+index 03fd757..281a55e 100644
+--- a/infrastructure/database/main.tf
++++ b/infrastructure/database/main.tf
+@@ -41,3 +41,12 @@ resource "terraform_data" "database" {
+ output "host" {
+   value = "database-${random_id.suffix.hex}.example.invalid"
+ }
++
++resource "terraform_data" "invalid" {
++  lifecycle {
++    precondition {
++      condition     = var.environment != "test"
++      error_message = "This unit fails to plan on purpose."
++    }
++  }
++}
