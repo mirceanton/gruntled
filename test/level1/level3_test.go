@@ -1,0 +1,175 @@
+//go:build level1 && level2 && level3
+
+package level1
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/mirceanton/gruntled/test/github"
+)
+
+// TestServe plays GitHub for a server that test/level3.sh runs from the real image in another container. They share the
+// secrets and the server's volume.
+func TestServe(t *testing.T) {
+	const keyFile = "/secrets/app/private-key.pem"
+	secret := func(name, value string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join("/secrets/terragrunt", name), []byte(value+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, dir := range []string{"/secrets/app", "/secrets/terragrunt"} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "TF_ENCRYPTION"} {
+		secret(name, os.Getenv(name))
+	}
+	hub := github.Start(t, ":8080")
+	hub.NewKey(t, keyFile)
+	if err := os.CopyFS(hub.Work, os.DirFS(appliedProject(t))); err != nil {
+		t.Fatal(err)
+	}
+	hub.Push(t)
+	if err := os.WriteFile("/secrets/ready", nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	push := func(number int) string {
+		t.Helper()
+		commit := hub.Push(t)
+		hub.SetPullRequest(number, commit)
+		return commit
+	}
+	expect := func(commit, conclusion string, rows ...string) {
+		t.Helper()
+		waitFor(t, "a check on "+commit, func() bool { return len(hub.Checks(commit)) > 0 })
+		check := hub.Checks(commit)[0]
+		if check.Conclusion != conclusion {
+			t.Errorf("got %s, want %s", check.Conclusion, conclusion)
+		}
+		for _, row := range rows {
+			if !strings.Contains(check.Output.Summary, row) {
+				t.Errorf("%q is missing from:\n%s", row, check.Output.Summary)
+			}
+		}
+	}
+
+	t.Log("a new pull request, without destroys")
+	hub.Checkout(t, "create")
+	applyScenario(t, "create", hub.Work)
+	first := push(1)
+	expect(first, "success", "| `database` | changes | 1 | 0 | 0 | 0 |", "6 units have no changes.")
+
+	t.Log("a new commit that replaces a resource, while main moves")
+	hub.Checkout(t, "main")
+	edit(t, filepath.Join(hub.Work, "infrastructure/standalone/main.tf"), "output ", "output \"added_to_main\" {\n  value = 1\n}\n\noutput ")
+	hub.Push(t)
+	hub.Checkout(t, "create")
+	edit(t, filepath.Join(hub.Work, "infrastructure/database/main.tf"), "byte_length = 4", "byte_length = 8")
+	expect(push(1), "neutral", "| `standalone` | changes | 0 | 0 | 0 | 0 | 1 output |")
+
+	t.Log("a failed unit, and a plan that shows the marker")
+	hub.Checkout(t, "marker")
+	applyScenario(t, "plan-failure", hub.Work)
+	edit(t, filepath.Join(hub.Work, "infrastructure/secrets/main.tf"), `sensitive("`, `sensitive("NEW-`)
+	expect(push(2), "failure", "| `database` | failed | - |", "| `dns` | blocked | - |", "| `secrets` | changes | 0 | 1 |")
+	// Without this the search for the marker would prove nothing.
+	for file, private := range map[string]string{
+		"private/plans/secrets.txt": marker, "private/errors/database.txt": "fails to plan on purpose",
+	} {
+		if data, err := os.ReadFile(onlyRun(t, "pr2", file)); err != nil || !strings.Contains(string(data), private) {
+			t.Errorf("%s doesn't contain %q: %v\n%s", file, private, err, data)
+		}
+	}
+
+	t.Log("secrets that are replaced while the server runs")
+	hub.Checkout(t, "secrets")
+	secret("AWS_SECRET_ACCESS_KEY", "wrong")
+	expect(push(3), "failure", "| `network` | failed | - |")
+	secret("AWS_SECRET_ACCESS_KEY", os.Getenv("AWS_SECRET_ACCESS_KEY"))
+	hub.NewKey(t, keyFile)
+	expect(push(3), "success")
+
+	t.Log("GitHub goes away during a plan")
+	hub.Checkout(t, "outage")
+	commit := push(4)
+	waitFor(t, "the plan to start", func() bool { return len(runs(t, "pr4")) == 1 })
+	hub.SetDown(true)
+	record := func() (run struct {
+		Status   string
+		PostedAt *time.Time `json:"posted_at"`
+	}) {
+		t.Helper()
+		data, err := os.ReadFile(onlyRun(t, "pr4", "run.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(data, &run); err != nil {
+			t.Fatal(err)
+		}
+		return run
+	}
+	waitFor(t, "the plan to finish", func() bool { return record().Status == "succeeded" })
+	time.Sleep(2 * time.Second)
+	if record().PostedAt != nil || len(hub.Checks(commit)) > 0 {
+		t.Error("the check was posted while GitHub was down")
+	}
+	hub.SetDown(false)
+	expect(commit, "success")
+	if found := runs(t, "pr4"); len(found) != 1 {
+		t.Errorf("the commit was planned %d times", len(found))
+	}
+	if len(hub.Checks(first)) != 1 {
+		t.Errorf("the first commit has %d checks, want 1", len(hub.Checks(first)))
+	}
+
+	received := hub.Received()
+	for _, private := range []string{
+		marker, "fails to plan on purpose", "terraform_data", "random_", "database_password", "mock-", "PRIVATE KEY",
+		os.Getenv("AWS_SECRET_ACCESS_KEY"), "fake-passphrase-for-tests",
+	} {
+		if strings.Contains(received, private) {
+			t.Errorf("GitHub received %q", private)
+		}
+	}
+	// The cache is on the volume, or every plan would download the providers again.
+	if cached, err := os.ReadDir("/data/cache/providers"); err != nil || len(cached) == 0 {
+		t.Errorf("no providers were cached: %v", err)
+	}
+}
+
+func waitFor(t *testing.T, what string, done func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(2 * time.Minute); !done(); time.Sleep(100 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+	}
+}
+
+// runs returns the directories of a pull request's runs.
+func runs(t *testing.T, pr string) []string {
+	t.Helper()
+	found, err := filepath.Glob("/data/results/runs/*-" + pr + "*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return found
+}
+
+// onlyRun returns a file of a pull request's only run.
+func onlyRun(t *testing.T, pr, file string) string {
+	t.Helper()
+	found := runs(t, pr)
+	if len(found) != 1 {
+		t.Fatalf("got runs %v, want one", found)
+	}
+	return filepath.Join(found[0], file)
+}

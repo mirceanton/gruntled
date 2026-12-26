@@ -79,10 +79,11 @@ func ParsePlan(data []byte) (*Plan, error) {
 	return &plan, nil
 }
 
-// ToolVersions returns the versions of the tools that run in dir.
-func ToolVersions(ctx context.Context, dir string, log io.Writer) (Versions, error) {
+// ToolVersions returns the versions of the tools that run in dir. env is the environment of the tools, here and in
+// PlanAll, or nil for the one of this process.
+func ToolVersions(ctx context.Context, dir string, env []string, log io.Writer) (Versions, error) {
 	var versions Versions
-	text, err := output(ctx, dir, log, "terragrunt", "--version")
+	text, err := output(ctx, dir, env, log, "terragrunt", "--version")
 	if err != nil {
 		return versions, err
 	}
@@ -93,7 +94,7 @@ func ToolVersions(ctx context.Context, dir string, log io.Writer) (Versions, err
 	}
 	versions.Terragrunt = strings.TrimPrefix(fields[2], "v")
 
-	text, err = output(ctx, dir, log, "tofu", "version", "-json")
+	text, err = output(ctx, dir, env, log, "tofu", "version", "-json")
 	if err != nil {
 		return versions, err
 	}
@@ -112,12 +113,12 @@ func ToolVersions(ctx context.Context, dir string, log io.Writer) (Versions, err
 // It leaves saved plans and plan JSON in scratch. Plan JSON holds sensitive values in plain text, so the caller must
 // delete scratch. Nothing writes to it any more once PlanAll returns, even if ctx is cancelled. What the tools print
 // goes to log, which is private.
-func PlanAll(ctx context.Context, dir, scratch string, log *os.File) ([]Unit, error) {
+func PlanAll(ctx context.Context, dir string, env []string, scratch string, log *os.File) ([]Unit, error) {
 	plansDir := filepath.Join(scratch, "plans")
 	jsonDir := filepath.Join(scratch, "json")
 	reportFile := filepath.Join(scratch, "report.json")
 
-	cmd := command(ctx, dir, "terragrunt", "run", "--all",
+	cmd := command(ctx, dir, env, "terragrunt", "run", "--all",
 		"--out-dir", plansDir, "--json-out-dir", jsonDir,
 		"--report-file", reportFile, "--report-format", "json",
 		"--", "plan", "-lock=false")
@@ -129,7 +130,7 @@ func PlanAll(ctx context.Context, dir, scratch string, log *os.File) ([]Unit, er
 	}
 
 	// The run generates the units of stacks, so look for units after it.
-	dependencies, err := find(ctx, dir, log)
+	dependencies, err := find(ctx, dir, env, log)
 	if err != nil {
 		return nil, err
 	}
@@ -155,7 +156,7 @@ func PlanAll(ctx context.Context, dir, scratch string, log *os.File) ([]Unit, er
 		wait.Go(func() {
 			slots <- struct{}{}
 			defer func() { <-slots }()
-			show(ctx, dir, filepath.Join(plansDir, name, "tfplan.tfplan"), &units[i])
+			show(ctx, dir, env, filepath.Join(plansDir, name, "tfplan.tfplan"), &units[i])
 		})
 	}
 	wait.Wait()
@@ -166,9 +167,9 @@ func PlanAll(ctx context.Context, dir, scratch string, log *os.File) ([]Unit, er
 // have one that can be reviewed.
 //
 // It runs tofu itself, because Terragrunt can't show a plan that was made with a dependency's mock outputs.
-func show(ctx context.Context, dir, file string, unit *Unit) {
+func show(ctx context.Context, dir string, env []string, file string, unit *Unit) {
 	var stderr bytes.Buffer
-	text, err := output(ctx, dir, &stderr, "tofu", "show", "-no-color", file)
+	text, err := output(ctx, dir, env, &stderr, "tofu", "show", "-no-color", file)
 	if err == nil {
 		unit.PlanText = strings.TrimSpace(string(text)) + "\n"
 	} else if unit.Result == Succeeded {
@@ -178,8 +179,8 @@ func show(ctx context.Context, dir, file string, unit *Unit) {
 }
 
 // find returns every unit under dir, with the names of the units it depends on directly.
-func find(ctx context.Context, dir string, log io.Writer) (map[string][]string, error) {
-	text, err := output(ctx, dir, log, "terragrunt", "find", "--json", "--dependencies")
+func find(ctx context.Context, dir string, env []string, log io.Writer) (map[string][]string, error) {
+	text, err := output(ctx, dir, env, log, "terragrunt", "find", "--json", "--dependencies")
 	if err != nil {
 		return nil, err
 	}

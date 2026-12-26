@@ -8,6 +8,8 @@ type PublicSummary struct {
 	Schema int    `json:"schema"`
 	RunID  string `json:"run_id"`
 	Kind   Kind   `json:"kind"`
+	// PR is the pull request that was planned, or 0.
+	PR int `json:"pr,omitempty"`
 	// Commit is empty if no commit matches what was planned.
 	Commit string              `json:"commit,omitempty"`
 	Result Completion          `json:"result"`

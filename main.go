@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"slices"
 	"strings"
 	"syscall"
 	"text/tabwriter"
@@ -17,19 +18,27 @@ import (
 
 	"github.com/mirceanton/gruntled/internal/result"
 	"github.com/mirceanton/gruntled/internal/run"
+	"github.com/mirceanton/gruntled/internal/server"
 	"github.com/mirceanton/gruntled/internal/store"
 	"github.com/mirceanton/gruntled/internal/terragrunt"
 )
 
 func main() {
+	// Never restore the default handling: a second signal must not stop the cleanup after the first.
+	ctx, _ := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	if slices.Equal(os.Args[1:], []string{"serve"}) {
+		if err := server.Run(ctx, os.Stderr); err != nil {
+			fmt.Fprintln(os.Stderr, "gruntled:", err)
+			os.Exit(1)
+		}
+		return
+	}
 	full, err := parseArgs(os.Args[1:])
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "gruntled:", err)
-		fmt.Fprintln(os.Stderr, "usage: gruntled plan [--output full]")
+		fmt.Fprintln(os.Stderr, "usage: gruntled plan [--output full] | gruntled serve")
 		os.Exit(1)
 	}
-	// Never restore the default handling: a second signal must not stop the cleanup after the first.
-	ctx, _ := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	ok, err := plan(ctx, os.Stdout, full || printsFullByDefault(os.Stdout))
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "gruntled:", err)
@@ -42,7 +51,7 @@ func main() {
 // parseArgs reports whether private output was requested.
 func parseArgs(args []string) (full bool, err error) {
 	if len(args) == 0 || args[0] != "plan" {
-		return false, errors.New("the command must be plan")
+		return false, errors.New("the command must be plan or serve")
 	}
 	flags := flag.NewFlagSet("plan", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)

@@ -1,0 +1,28 @@
+// Package forge is the only way to reach GitHub. Its results can only be public ones.
+package forge
+
+import (
+	"context"
+
+	"github.com/mirceanton/gruntled/internal/result"
+)
+
+// Forge is a repo on GitHub, or on something like it. Nothing here may accept error text, resource names or plan
+// contents: results are published only as a PublicSummary.
+type Forge interface {
+	// ListPullRequests returns the open pull requests.
+	ListPullRequests(ctx context.Context) ([]PullRequest, error)
+	// Fetch updates a branch of the bare repo in dir and adds a commit to it. It creates the repo if needed.
+	Fetch(ctx context.Context, dir, branch, commit string) error
+	// SetCheck posts the result of a run on a commit.
+	SetCheck(ctx context.Context, commit string, summary result.PublicSummary) error
+}
+
+// PullRequest is an open pull request.
+type PullRequest struct {
+	Number int
+	// Head is the full hash of the newest commit.
+	Head string
+	// Fork means that the commit comes from another repo, so it must never be planned.
+	Fork bool
+}

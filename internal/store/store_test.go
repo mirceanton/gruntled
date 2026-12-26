@@ -124,7 +124,7 @@ func TestNewFilesAppearWhole(t *testing.T) {
 
 func newRun(t *testing.T, root string) *Run {
 	t.Helper()
-	run, err := Start(root, result.KindPlan, "c15c54e", start)
+	run, err := Start(root, result.KindPlan, "c15c54e", nil, start)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"slices"
 	"syscall"
 	"time"
 )
@@ -17,11 +18,15 @@ import (
 const interruptGrace = 5 * time.Second
 
 // command prepares a command in its own process group, so a signal reaches everything it starts and Ctrl-C reaches only
-// gruntled. Cancelling ctx interrupts the group. Start it with run or output.
-func command(ctx context.Context, dir, name string, args ...string) *exec.Cmd {
+// gruntled. Cancelling ctx interrupts the group. env is its whole environment, or nil for the one of
+// this process. Start it with run or output.
+func command(ctx context.Context, dir string, env []string, name string, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "TG_NO_COLOR=true")
+	if env == nil {
+		env = os.Environ()
+	}
+	cmd.Env = append(slices.Clone(env), "TG_NO_COLOR=true")
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGINT) }
 	cmd.WaitDelay = interruptGrace
@@ -38,8 +43,8 @@ func run(cmd *exec.Cmd) error {
 }
 
 // output runs a command and returns what it prints. The error doesn't include what it wrote to stderr, which is private.
-func output(ctx context.Context, dir string, stderr io.Writer, name string, args ...string) ([]byte, error) {
-	cmd := command(ctx, dir, name, args...)
+func output(ctx context.Context, dir string, env []string, stderr io.Writer, name string, args ...string) ([]byte, error) {
+	cmd := command(ctx, dir, env, name, args...)
 	var stdout bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, stderr
 	if err := run(cmd); err != nil {
