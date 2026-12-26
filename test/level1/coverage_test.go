@@ -358,8 +358,8 @@ func TestPathsArePrivate(t *testing.T) {
 	}
 
 	if os.Geteuid() == 0 {
-		// Root can read every directory, so a file system error needs another cause.
-		t.Skip("root can read every directory")
+		// Root can read every directory. TestScanErrorIsPrivate covers this without root.
+		return
 	}
 	shell(t, project, `rm infrastructure/dns/`+marker+`* && mkdir -m 0 infrastructure/`+marker)
 	unreadable := newRun(t, "drift", project)

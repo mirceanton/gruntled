@@ -398,7 +398,7 @@ func TestCommit(t *testing.T) {
 		}
 		return strings.TrimSpace(string(output))
 	}
-	// Terragrunt's files aren't ignored here, so the commit has to be read before they appear.
+	// Nothing is ignored here, so the second plan would find any file that the first one left behind.
 	if err := os.Remove(filepath.Join(project, ".gitignore")); err != nil {
 		t.Fatal(err)
 	}
@@ -411,7 +411,12 @@ func TestCommit(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for _, want := range []string{head, ""} {
+	for i, want := range []string{head, head, ""} {
+		if i == 2 {
+			if err := os.WriteFile(filepath.Join(project, "uncommitted"), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
 		run := newPlan(t, project)
 		run.run(t)
 		for _, file := range []string{"run.json", "summary.json"} {
@@ -419,9 +424,8 @@ func TestCommit(t *testing.T) {
 			if err := json.Unmarshal([]byte(run.read(t, file)), &saved); err != nil {
 				t.Fatal(err)
 			}
-			// The first plan left files behind, so the second one has uncommitted changes.
 			if saved.Commit != want {
-				t.Errorf("%s has commit %q, want %q", file, saved.Commit, want)
+				t.Errorf("plan %d: %s has commit %q, want %q", i+1, file, saved.Commit, want)
 			}
 		}
 	}
