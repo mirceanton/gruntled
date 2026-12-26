@@ -32,6 +32,9 @@ const (
 	checkSuffix = ".check"
 )
 
+// ErrStandIn means that gruntled couldn't be put in place of OpenTofu, which has nothing to do with the project.
+var ErrStandIn = errors.New("can't put gruntled in place of OpenTofu")
+
 // createStandIn creates the stand-in in scratch and returns its path.
 func createStandIn(scratch string) (string, error) {
 	self, err := os.Executable()
@@ -103,7 +106,7 @@ func realTofu() (string, error) {
 
 // recordCheck checks the arguments of a plan and saves the result next to it, for planCheck.
 func recordCheck(plans string, args []string) error {
-	file, problem := checkPlanArguments(args)
+	file, problem := checkPlanArguments(nil, args)
 	if !strings.HasPrefix(file, plans+string(filepath.Separator)) {
 		// This isn't the plan of a unit. If it should have been, planCheck finds nothing, so the unit becomes unknown.
 		return nil
@@ -135,8 +138,8 @@ func planCheck(file string) error {
 // checkPlanArguments returns the file that a tofu plan command saves its plan to, and an error if the plan isn't full.
 //
 // An argument that narrows the plan counts even if a later one undoes it. One that isn't recognised counts too.
-func checkPlanArguments(args []string) (file string, err error) {
-	flags, err := checkArguments("plan", args)
+func checkPlanArguments(env, args []string) (file string, err error) {
+	flags, err := checkArguments("plan", env, args)
 	if out := flags.Lookup("out"); out != nil {
 		file = out.Value.String()
 	}
@@ -153,10 +156,11 @@ func checkPlanArguments(args []string) (file string, err error) {
 
 // checkArguments parses the arguments of a tofu plan or apply command, and returns an error unless it is known to cover
 // the whole unit. It includes the arguments in TF_CLI_ARGS and the command's own variable, like OpenTofu does.
-func checkArguments(command string, args []string) (flags *flag.FlagSet, err error) {
+// env is used like in command.
+func checkArguments(command string, env, args []string) (flags *flag.FlagSet, err error) {
 	var added []string
 	for _, name := range []string{"TF_CLI_ARGS_" + command, "TF_CLI_ARGS"} {
-		words, parseErr := shellwords.Parse(os.Getenv(name))
+		words, parseErr := shellwords.Parse(getenv(env, name))
 		if parseErr != nil {
 			err = errors.Join(err, fmt.Errorf("the %s may not cover the whole unit: %s can't be read: %w", command, name, parseErr))
 		}

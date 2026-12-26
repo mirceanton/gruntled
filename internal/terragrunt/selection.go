@@ -25,24 +25,36 @@ var coverageSettings = []string{
 	"QUEUE_INCLUDE_DIR", "QUEUE_INCLUDE_EXTERNAL", "QUEUE_INCLUDE_UNITS_READING", "QUEUE_STRICT_INCLUDE", "UNITS_THAT_INCLUDE",
 	"WORKING_DIR",
 	"SOURCE", "SOURCE_MAP", "CAS_OFFLINE", "CAS_PROBE_TTL",
-	// These matter for an apply. They use saved plans or mock values, ignore failed dependencies or the order, or delete state
-	// that couldn't be saved.
-	"OUT_DIR", "JSON_OUT_DIR", "NO_DEPENDENCY_OUTPUTS", "QUEUE_IGNORE_ERRORS", "QUEUE_IGNORE_DAG_ORDER", "SOURCE_UPDATE",
 	// These exist only with the TERRAGRUNT_ prefix.
 	"EXCLUDES_FILE", "EXCLUDE_DIR", "IGNORE_EXTERNAL_DEPENDENCIES", "INCLUDE_DIR", "INCLUDE_EXTERNAL_DEPENDENCIES",
-	"MODULES_THAT_INCLUDE", "STRICT_INCLUDE", "IGNORE_DEPENDENCY_ERRORS", "IGNORE_DEPENDENCY_ORDER",
+	"MODULES_THAT_INCLUDE", "STRICT_INCLUDE",
 }
 
-// withoutCoverageSettings returns an environment without those variables, and without TF_DATA_DIR, which can make OpenTofu
+// applySettings holds more variables like that, which are removed only for an apply. They make it use saved plans or mock
+// values, ignore failed dependencies or the order, or delete state that couldn't be saved.
+var applySettings = []string{
+	"OUT_DIR", "JSON_OUT_DIR", "NO_DEPENDENCY_OUTPUTS", "QUEUE_IGNORE_ERRORS", "QUEUE_IGNORE_DAG_ORDER", "SOURCE_UPDATE",
+	// These exist only with the TERRAGRUNT_ prefix.
+	"IGNORE_DEPENDENCY_ERRORS", "IGNORE_DEPENDENCY_ORDER",
+}
+
+// withoutCoverageSettings returns an environment without coverageSettings, and without TF_DATA_DIR, which can make OpenTofu
 // use modules that it installed in an earlier run.
 func withoutCoverageSettings(environment []string) []string {
+	return slices.DeleteFunc(withoutSettings(environment, coverageSettings), func(variable string) bool {
+		return strings.HasPrefix(variable, "TF_DATA_DIR=")
+	})
+}
+
+// withoutSettings returns an environment without the given Terragrunt settings, whichever prefix they have.
+func withoutSettings(environment, settings []string) []string {
 	return slices.DeleteFunc(slices.Clone(environment), func(variable string) bool {
 		name, _, _ := strings.Cut(variable, "=")
 		setting, found := strings.CutPrefix(name, "TG_")
 		if !found {
 			setting, found = strings.CutPrefix(name, "TERRAGRUNT_")
 		}
-		return found && slices.Contains(coverageSettings, setting) || name == "TF_DATA_DIR"
+		return found && slices.Contains(settings, setting)
 	})
 }
 
@@ -60,13 +72,23 @@ func checkExcludesFile(dir string) error {
 
 // checkConfigName returns an error if Terragrunt is told to use another name for unit files. It would then run those units
 // as well, but gruntled doesn't pass the setting on and doesn't look for them.
-func checkConfigName() error {
+func checkConfigName(env []string) error {
 	for _, name := range []string{"TG_CONFIG", "TERRAGRUNT_CONFIG"} {
-		if value := os.Getenv(name); value != "" && filepath.Base(value) != unitFile {
+		if value := getenv(env, name); value != "" && filepath.Base(value) != unitFile {
 			return fmt.Errorf("%s names another file, but gruntled only runs units in %s files: unset it and rename the files", name, unitFile)
 		}
 	}
 	return nil
+}
+
+// CheckSettings returns an error if a variable in env, which is used like in PlanAll, keeps every unit from being planned
+// in full, or from being applied if apply is set. The error is private.
+func CheckSettings(env []string, apply bool) error {
+	_, err := checkPlanArguments(env, nil)
+	if apply {
+		err = errors.Join(err, checkApplyArguments(env, nil))
+	}
+	return errors.Join(checkConfigName(env), err)
 }
 
 const (
@@ -80,8 +102,8 @@ const (
 // CheckOutSubmodules says how to fix a missing submodule.
 const CheckOutSubmodules = "run git submodule update --init --recursive"
 
-// disk is what scanDisk found. All names are relative to the directory that Terragrunt runs in.
-type disk struct {
+// onDisk is what scanDisk found. All names are relative to the directory that Terragrunt runs in.
+type onDisk struct {
 	// units and stacks hold the directories that Terragrunt should find.
 	units, stacks []string
 	// problems says why units in a directory can't be run or can't be ruled out. The names are published, but the texts
@@ -89,7 +111,7 @@ type disk struct {
 	problems map[string]string
 }
 
-func (d *disk) addProblem(name, problem string) {
+func (d *onDisk) addProblem(name, problem string) {
 	if d.problems[name] != "" {
 		problem = d.problems[name] + "\n" + problem
 	}
@@ -98,8 +120,8 @@ func (d *disk) addProblem(name, problem string) {
 
 // scanDisk looks for units and stacks under dir. It skips the same directories as Terragrunt. missingSubmodules holds the
 // absolute paths of submodules that aren't checked out. The error is safe to publish. log is private and has the details.
-func scanDisk(ctx context.Context, dir string, missingSubmodules []string, log io.Writer) (disk, error) {
-	found := disk{problems: make(map[string]string)}
+func scanDisk(ctx context.Context, dir string, missingSubmodules []string, log io.Writer) (onDisk, error) {
+	found := onDisk{problems: make(map[string]string)}
 	generated := make(map[string]bool)
 	skipped := make(map[string]string)
 	links := newLinkScanner(missingSubmodules)

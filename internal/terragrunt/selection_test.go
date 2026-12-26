@@ -173,7 +173,7 @@ func TestCheckConfigName(t *testing.T) {
 		t.Setenv("TG_CONFIG", "")
 		t.Setenv("TERRAGRUNT_CONFIG", "")
 		t.Setenv(test.name, test.value)
-		err := checkConfigName()
+		err := checkConfigName(nil)
 		if (err == nil) != test.ok {
 			t.Errorf("%s=%s: got error %v", test.name, test.value, err)
 		}

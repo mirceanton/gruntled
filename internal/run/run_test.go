@@ -1,0 +1,102 @@
+package run
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/mirceanton/gruntled/internal/result"
+	"github.com/mirceanton/gruntled/internal/store"
+)
+
+// Every kind of run can be excused, and then leaves nothing. Without the tools, each of them fails.
+func TestExcuse(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	problem := errors.New("not the project's fault")
+	for _, kind := range []result.Kind{result.KindPlan, result.KindDrift, result.KindApply} {
+		for _, excused := range []error{nil, problem} {
+			var asked error
+			dir := t.TempDir()
+			config := Config{
+				Repo: dir, Results: filepath.Join(dir, "results"), Scratch: filepath.Join(dir, "scratch"),
+				Excuse: func(failure error) error {
+					asked = failure
+					return excused
+				},
+			}
+			_, err := Execute(t.Context(), config, kind)
+			if err == nil || asked == nil || errors.Is(err, problem) != (excused != nil) {
+				t.Errorf("%s: got error %v after an excuse for %v", kind, err, asked)
+			}
+			runs, err := os.ReadDir(filepath.Join(config.Results, "runs"))
+			if err != nil || (len(runs) == 0) != (excused != nil) {
+				t.Errorf("%s, excused: %v: got runs %v and error %v", kind, excused, runs, err)
+			}
+		}
+	}
+}
+
+// An apply that has started may have changed something, so nothing can excuse it. Its record stays, and so do its downloads,
+// which can hold the only copy of a state.
+func TestStartedApplyIsNotExcused(t *testing.T) {
+	dir := t.TempDir()
+	bin, calls := filepath.Join(dir, "bin"), filepath.Join(dir, "calls")
+	for _, path := range []string{bin, calls, filepath.Join(dir, "repo", "dns")} {
+		if err := os.MkdirAll(path, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for path, text := range map[string]string{
+		filepath.Join(dir, "repo", "dns", "terragrunt.hcl"): "",
+		filepath.Join(bin, "tofu"):                          "#!/bin/sh\nenv >'" + calls + "'/$$\necho OpenTofu v1.13.2\n",
+		// Its apply leaves a state that couldn't be saved.
+		filepath.Join(bin, "terragrunt"): "#!/bin/sh\nenv >'" + calls + `'/$$
+case "$*" in
+  --version) echo "terragrunt version v1.2.0" ;;
+  find*) echo '[{"type": "unit", "path": "dns"}]' ;;
+  *" apply "*)
+    while [ "$1" != --download-dir ]; do shift; done
+    echo state >"$2/errored.tfstate"
+    ;;
+esac
+`,
+	} {
+		if err := os.WriteFile(path, []byte(text), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	t.Setenv("ONLY_IN_PROCESS", "1")
+	config := Config{
+		Repo: filepath.Join(dir, "repo"), Results: filepath.Join(dir, "results"), Scratch: filepath.Join(dir, "scratch"),
+		Env:    []string{"PATH=" + os.Getenv("PATH"), "GIVEN=1"},
+		Excuse: func(error) error { return errors.New("not the project's fault") },
+	}
+	outcome, err := Execute(t.Context(), config, result.KindApply)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if outcome.Status != store.Failed || len(outcome.Units) != 1 {
+		t.Errorf("got status %s and units %v, want one unit that failed", outcome.Status, outcome.Units)
+	}
+	if _, err := os.Stat(filepath.Join(outcome.Dir, "summary.json")); err != nil {
+		t.Error(err)
+	}
+	kept, _ := filepath.Glob(filepath.Join(config.Repo, ".terragrunt-cache", "gruntled-apply-*", "errored.tfstate"))
+	if len(kept) != 1 {
+		t.Errorf("got %d unsaved states, want 1", len(kept))
+	}
+
+	envs, _ := filepath.Glob(filepath.Join(calls, "*"))
+	if len(envs) < 5 {
+		t.Errorf("got %d calls of the tools, want versions, plan, find, apply and find", len(envs))
+	}
+	for _, file := range envs {
+		env, err := os.ReadFile(file)
+		if err != nil || !strings.Contains(string(env), "GIVEN=1") || strings.Contains(string(env), "ONLY_IN_PROCESS") {
+			t.Errorf("a tool didn't get the given environment (error %v):\n%s", err, env)
+		}
+	}
+}

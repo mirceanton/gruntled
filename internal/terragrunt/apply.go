@@ -13,10 +13,14 @@ import (
 	"os/user"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/mirceanton/gruntled/internal/process"
 )
 
 // An interrupt must give OpenTofu all the time it needs to save its state and release its lock. Terragrunt kills OpenTofu 30
@@ -45,8 +49,8 @@ const (
 //
 // It deletes the directory with the downloaded sources only if every unit was applied. Otherwise that can hold state that
 // couldn't be saved.
-func ApplyAll(ctx context.Context, dir, scratch string, missingSubmodules []string, planned []Unit, log *os.File) ([]Unit, error) {
-	if err := errors.Join(checkConfigName(), checkExcludesFile(dir), deletePlans(scratch)); err != nil {
+func ApplyAll(ctx context.Context, dir string, env []string, scratch string, missingSubmodules []string, planned []Unit, log *os.File) ([]Unit, error) {
+	if err := errors.Join(checkConfigName(env), checkExcludesFile(dir), deletePlans(scratch)); err != nil {
 		return nil, err
 	}
 	scratch = filepath.Join(scratch, "apply")
@@ -55,7 +59,7 @@ func ApplyAll(ctx context.Context, dir, scratch string, missingSubmodules []stri
 	}
 	tofu, err := createStandIn(scratch)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", ErrStandIn, err)
 	}
 	downloads, err := createDownloadDir(dir, "gruntled-apply-")
 	if err != nil {
@@ -65,12 +69,13 @@ func ApplyAll(ctx context.Context, dir, scratch string, missingSubmodules []stri
 	applies := filepath.Join(scratch, appliesDir)
 	reportFile := filepath.Join(scratch, "report.json")
 
-	cmd := command(context.WithoutCancel(ctx), dir, "terragrunt", "run", "--all", "--non-interactive",
+	cmd := command(context.WithoutCancel(ctx), dir, env, "terragrunt", "run", "--all", "--non-interactive",
 		"--no-filters-file", "--tf-path", tofu, "--download-dir", downloads,
 		// There are no saved plans here. This only makes Terragrunt tell the stand-in which unit it applies.
 		"--out-dir", applies,
 		"--report-file", reportFile, "--report-format", "json",
 		"--", "apply", "-auto-approve", "-lock-timeout=5m")
+	cmd.Env = withoutSettings(cmd.Env, applySettings)
 	cmd.Stdout, cmd.Stderr = log, log
 	fmt.Fprintln(log, "Applying every unit.")
 	started, err := runApplies(ctx, cmd, scratch)
@@ -79,14 +84,17 @@ func ApplyAll(ctx context.Context, dir, scratch string, missingSubmodules []stri
 	}
 	// Like for a plan, the exit code can't be trusted either way.
 	var exitError *exec.ExitError
-	if errors.As(err, &exitError) {
+	if errors.As(err, &exitError) && exitError.Exited() {
 		err = nil
+	}
+	if err != nil {
+		err = fmt.Errorf("terragrunt run: %w", err)
 	}
 
 	// What was applied must be reported even after an interrupt.
 	after, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Minute)
 	defer cancel()
-	found, findErr := findUnits(after, dir, reportFile, missingSubmodules, log)
+	found, findErr := findUnits(after, dir, env, reportFile, missingSubmodules, log)
 	if findErr != nil {
 		// The report is all there is, so nobody knows whether these are all the units.
 		err = errors.Join(err, findErr)
@@ -179,14 +187,33 @@ func (u Unit) Locked() bool {
 	return u.Applied == Failed && strings.HasPrefix(u.ErrorText, "The state is locked by ")
 }
 
-// LockIdentity returns the name that OpenTofu puts in the locks it takes. It is private.
-func LockIdentity() string {
-	var name string
-	if current, err := user.Current(); err == nil {
-		name = current.Username
-	}
+// LockIdentity returns the name that OpenTofu puts in the locks it takes. It is private. env is OpenTofu's environment, used
+// like in command.
+func LockIdentity(env []string) string {
 	host, _ := os.Hostname()
-	return name + "@" + host
+	return userName(env) + "@" + host
+}
+
+// userName returns the user name that OpenTofu sees. On Linux that comes from its own environment if the user isn't listed,
+// which is common in containers. user.Current would use the environment of this process.
+func userName(env []string) string {
+	if runtime.GOOS != "linux" {
+		current, err := user.Current()
+		if err != nil {
+			return ""
+		}
+		return current.Username
+	}
+	users, _ := os.ReadFile("/etc/passwd")
+	for line := range strings.Lines(string(users)) {
+		if fields := strings.Split(line, ":"); len(fields) > 2 && fields[2] == strconv.Itoa(os.Getuid()) {
+			return fields[0]
+		}
+	}
+	if getenv(env, "HOME") == "" {
+		return ""
+	}
+	return getenv(env, "USER")
 }
 
 // runApplies runs Terragrunt until neither it nor any apply is left, and reports whether it started at all. If ctx is
@@ -225,7 +252,7 @@ func runApplies(ctx context.Context, cmd *exec.Cmd, scratch string) (started boo
 		}
 		err = errors.Join(err, stopErr)
 	}
-	killGroup(group)
+	process.KillGroup(group)
 	return true, err
 }
 
@@ -309,7 +336,7 @@ func runApply(scratch, tofu string, args []string) error {
 	for {
 		select {
 		case <-exited: //nolint:errcheck // ProcessState says more.
-			killGroup(cmd.Process.Pid)
+			process.KillGroup(cmd.Process.Pid)
 			result := ""
 			if !cmd.ProcessState.Success() {
 				result = fmt.Sprintf("OpenTofu's apply failed: %s", cmd.ProcessState)
@@ -360,7 +387,7 @@ func applyCheck(file string) error {
 
 // checkApply returns an error if a unit must not be applied. It runs in the directory that OpenTofu runs in.
 func checkApply(args []string) error {
-	if err := checkApplyArguments(args); err != nil {
+	if err := checkApplyArguments(nil, args); err != nil {
 		return fmt.Errorf("gruntled refused to apply this unit: %w", err)
 	}
 	dir, err := os.Getwd()
@@ -378,9 +405,9 @@ func checkApply(args []string) error {
 const unsavedState = "errored.tfstate"
 
 // checkApplyArguments returns an error unless a tofu apply command locks the state and is known to apply the whole unit
-// without a saved plan.
-func checkApplyArguments(args []string) error {
-	flags, err := checkArguments("apply", args)
+// without a saved plan. env is used like in command.
+func checkApplyArguments(env, args []string) error {
+	flags, err := checkArguments("apply", env, args)
 	if flags.NArg() > 0 {
 		err = errors.Join(err, errors.New("an apply must not use a saved plan, which may have been made with mock values"))
 	}

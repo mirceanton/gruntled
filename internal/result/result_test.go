@@ -150,7 +150,7 @@ func TestClassifyApply(t *testing.T) {
 			if units[0].Status != test.want || RunRisk(units) != test.risk {
 				t.Errorf("got %s with %s risk, want %s with %s", units[0].Status, RunRisk(units), test.want, test.risk)
 			}
-			summary := Summarise("", KindApply, "", terragrunt.Versions{}, units)
+			summary := Summarise("", KindApply, 0, "", terragrunt.Versions{}, units)
 			if complete := summary.Result == Complete; complete != (test.want == Applied) {
 				t.Errorf("got result %s", summary.Result)
 			}

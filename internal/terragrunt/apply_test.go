@@ -39,7 +39,7 @@ func TestCheckApplyArguments(t *testing.T) {
 			t.Setenv("TF_CLI_ARGS_apply", test.applyOnly)
 			// These belong to another command.
 			t.Setenv("TF_CLI_ARGS_plan", "-target=a.b")
-			err := checkApplyArguments(append(test.extra, "-auto-approve", "-input=false", "-lock-timeout=5m"))
+			err := checkApplyArguments(nil, append(test.extra, "-auto-approve", "-input=false", "-lock-timeout=5m"))
 			if test.want == "" {
 				if err != nil {
 					t.Errorf("got error %v", err)

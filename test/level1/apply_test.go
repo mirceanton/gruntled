@@ -85,7 +85,7 @@ func appendTo(t *testing.T, project, unit, text string) {
 	}
 }
 
-func waitFor(t *testing.T, file string) {
+func waitForFile(t *testing.T, file string) {
 	t.Helper()
 	for deadline := time.Now().Add(2 * time.Minute); ; time.Sleep(20 * time.Millisecond) {
 		if _, err := os.Stat(file); err == nil {
@@ -340,7 +340,7 @@ func startSlowApply(t *testing.T, project string) *planRun {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = run.cmd.Process.Signal(syscall.SIGTERM); _ = run.cmd.Wait() })
-	waitFor(t, filepath.Join(project, "infrastructure/database/slow-started"))
+	waitForFile(t, filepath.Join(project, "infrastructure/database/slow-started"))
 	return run
 }
 
@@ -417,7 +417,7 @@ func TestInterruptedApplyMayTakeLong(t *testing.T) {
 	if err := run.cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, file+".started")
+	waitForFile(t, file+".started")
 	took := run.interruptApply(t, syscall.SIGTERM)
 	if _, err := os.Stat(file); err != nil {
 		t.Errorf("OpenTofu had no time to save its state, only %v", took)
@@ -439,7 +439,7 @@ func TestApplyInterruptedWhilePlanning(t *testing.T) {
 	if err := run.cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, started)
+	waitForFile(t, started)
 	if err := run.cmd.Process.Signal(syscall.SIGINT); err != nil {
 		t.Fatal(err)
 	}

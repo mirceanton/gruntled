@@ -1,0 +1,231 @@
+package forge
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/mirceanton/gruntled/internal/git"
+	"github.com/mirceanton/gruntled/internal/reason"
+	"github.com/mirceanton/gruntled/internal/result"
+)
+
+// GitHubConfig says which repo to use and how to sign in.
+type GitHubConfig struct {
+	// Repo is owner/name.
+	Repo string
+	// APIURL is the API's base URL, and GitURL is the repo's git remote.
+	APIURL, GitURL string
+	// AppID identifies the GitHub App, and KeyFile holds its private key. The file is read again before each use.
+	AppID, KeyFile string
+	// PublicURL is the base URL of the private UI, for links.
+	PublicURL string
+}
+
+// GitHub is a repo on GitHub, used as a GitHub App. It isn't safe for concurrent use.
+type GitHub struct {
+	config GitHubConfig
+	client http.Client
+	token  installationToken
+}
+
+// NewGitHub returns the configured repo. It doesn't connect to it yet.
+func NewGitHub(config GitHubConfig) *GitHub {
+	return &GitHub{config: config, client: http.Client{Timeout: 30 * time.Second}}
+}
+
+var commitHash = regexp.MustCompile(`^[0-9a-f]{40}([0-9a-f]{24})?$`)
+
+// ListPullRequests implements Forge.
+func (g *GitHub) ListPullRequests(ctx context.Context) ([]PullRequest, error) {
+	const perPage = 100
+	var open []PullRequest
+	for page := 1; ; page++ {
+		type side struct {
+			SHA  string
+			Ref  string
+			Repo *struct{ ID int64 }
+		}
+		var found []struct {
+			Number     int
+			Head, Base side
+		}
+		path := fmt.Sprintf("/repos/%s/pulls?state=open&per_page=%d&page=%d", g.config.Repo, perPage, page)
+		if err := g.call(ctx, http.MethodGet, path, nil, &found); err != nil {
+			return nil, err
+		}
+		for _, pr := range found {
+			// The hash is passed to git, so it must not be anything else.
+			if !commitHash.MatchString(pr.Head.SHA) {
+				return nil, reason.New("GitHub sent an invalid commit")
+			}
+			// A fork that has been deleted has no repo.
+			own := pr.Head.Repo != nil && pr.Base.Repo != nil && pr.Head.Repo.ID != 0 && pr.Head.Repo.ID == pr.Base.Repo.ID
+			open = append(open, PullRequest{Number: pr.Number, Head: pr.Head.SHA, Base: pr.Base.Ref, Fork: !own})
+		}
+		if len(found) < perPage {
+			return open, nil
+		}
+	}
+}
+
+// Fetch implements Forge.
+func (g *GitHub) Fetch(ctx context.Context, dir, branch, commit string) error {
+	token, err := g.signIn(ctx)
+	if err != nil {
+		return err
+	}
+	header := "Authorization: Basic " + base64.StdEncoding.EncodeToString([]byte("x-access-token:"+token))
+	err = git.Fetch(ctx, dir, g.config.GitURL, header, branch, commit)
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, git.ErrRemote):
+		return unavailable(err)
+	case errors.Is(err, git.ErrMissing):
+		return reason.Wrap("GitHub doesn't have the commit", err)
+	case errors.Is(err, git.ErrSlow):
+		return reason.Wrap("fetching the commit took too long", err)
+	case errors.Is(err, git.ErrDamaged):
+		return reason.Wrap("the clone was damaged and will be fetched again", err)
+	default:
+		return reason.Wrap("the clone can't be updated", err)
+	}
+}
+
+func unavailable(err error) error {
+	return reason.Wrap("GitHub is unavailable", fmt.Errorf("%w: %w", ErrUnavailable, err))
+}
+
+// SetCheck implements Forge.
+func (g *GitHub) SetCheck(ctx context.Context, commit string, summary result.PublicSummary) error {
+	type output struct {
+		Title   string `json:"title"`
+		Summary string `json:"summary"`
+	}
+	name := "gruntled " + string(summary.Kind)
+	id, err := g.findCheck(ctx, commit, name, summary.RunID)
+	if err != nil {
+		return err
+	}
+	method, path := http.MethodPost, "/repos/"+g.config.Repo+"/check-runs"
+	if id != 0 {
+		method, path = http.MethodPatch, fmt.Sprintf("%s/%d", path, id)
+		// A check can't move to another commit.
+		commit = ""
+	}
+	link := strings.TrimRight(g.config.PublicURL, "/") + "/runs/" + summary.RunID
+	return g.call(ctx, method, path, struct {
+		Name       string `json:"name"`
+		HeadSHA    string `json:"head_sha,omitempty"`
+		ExternalID string `json:"external_id"`
+		Status     string `json:"status"`
+		Conclusion string `json:"conclusion"`
+		DetailsURL string `json:"details_url"`
+		Output     output `json:"output"`
+	}{
+		name, commit, summary.RunID, "completed", conclusion(summary), link,
+		output{title(summary), text(summary, link)},
+	}, nil)
+}
+
+// findCheck returns the ID of the check that this App posted for a run, or 0. GitHub may have created it although no
+// answer arrived, or the server may have stopped before it could record that.
+func (g *GitHub) findCheck(ctx context.Context, commit, name, runID string) (int64, error) {
+	const perPage = 100
+	for page := 1; ; page++ {
+		var found struct {
+			Checks []struct {
+				ID         int64
+				ExternalID string `json:"external_id"`
+				App        struct {
+					ID       int64
+					ClientID string `json:"client_id"`
+				}
+			} `json:"check_runs"`
+		}
+		path := fmt.Sprintf("/repos/%s/commits/%s/check-runs?check_name=%s&filter=all&per_page=%d&page=%d",
+			g.config.Repo, commit, url.QueryEscape(name), perPage, page)
+		if err := g.call(ctx, http.MethodGet, path, nil, &found); err != nil {
+			return 0, err
+		}
+		for _, check := range found.Checks {
+			// The App can be configured with either of its IDs.
+			own := strconv.FormatInt(check.App.ID, 10) == g.config.AppID || check.App.ClientID == g.config.AppID
+			if own && check.ExternalID == runID {
+				return check.ID, nil
+			}
+		}
+		if len(found.Checks) < perPage {
+			return 0, nil
+		}
+	}
+}
+
+// call sends a request as the App's installation and reads the response into out, unless it is nil.
+func (g *GitHub) call(ctx context.Context, method, path string, body, out any) error {
+	token, err := g.signIn(ctx)
+	if err != nil {
+		return err
+	}
+	return g.send(ctx, method, path, token, body, out)
+}
+
+func (g *GitHub) send(ctx context.Context, method, path, token string, body, out any) error {
+	var content io.Reader
+	if body != nil {
+		data, err := json.Marshal(body)
+		if err != nil {
+			return err
+		}
+		content = bytes.NewReader(data)
+	}
+	request, err := http.NewRequestWithContext(ctx, method, strings.TrimRight(g.config.APIURL, "/")+path, content)
+	if err != nil {
+		return err
+	}
+	request.Header.Set("Accept", "application/vnd.github+json")
+	request.Header.Set("Authorization", "Bearer "+token)
+	request.Header.Set("User-Agent", "gruntled")
+	request.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	response, err := g.client.Do(request)
+	if err != nil {
+		return unavailable(err)
+	}
+	defer func() { _ = response.Body.Close() }()
+	if response.StatusCode >= 300 {
+		if response.StatusCode == http.StatusUnauthorized {
+			g.token = installationToken{}
+		}
+		var problem struct{ Message string }
+		_ = json.NewDecoder(io.LimitReader(response.Body, 1<<16)).Decode(&problem)
+		err := fmt.Errorf("%s %s: %s %s", method, request.URL.Path, response.Status, problem.Message)
+		if response.StatusCode >= 500 || rateLimited(response) {
+			return unavailable(err)
+		}
+		return reason.Wrap(fmt.Sprintf("GitHub refused a request with status %d", response.StatusCode), err)
+	}
+	if out == nil {
+		return nil
+	}
+	if err := json.NewDecoder(response.Body).Decode(out); err != nil {
+		return unavailable(fmt.Errorf("%s %s: %w", method, request.URL.Path, err))
+	}
+	return nil
+}
+
+// rateLimited reports whether GitHub refused a request only because there were too many.
+func rateLimited(response *http.Response) bool {
+	return response.StatusCode == http.StatusTooManyRequests || response.StatusCode == http.StatusForbidden &&
+		(response.Header.Get("Retry-After") != "" || response.Header.Get("X-RateLimit-Remaining") == "0")
+}

@@ -69,12 +69,63 @@ func TestWithoutCoverageSettings(t *testing.T) {
 		"TERRAGRUNT_WORKING_DIR=network", "TERRAGRUNT_CONFIG=other.hcl",
 		"TG_SOURCE=/old", "TG_SOURCE_MAP=git::x=/old", "TERRAGRUNT_SOURCE=/old", "TERRAGRUNT_SOURCE_MAP=git::x=/old",
 		"TG_CAS_OFFLINE=true", "TG_CAS_PROBE_TTL=24h", "TF_DATA_DIR=/old",
+	}
+	if got := withoutCoverageSettings(append(slices.Clone(dropped), kept...)); !slices.Equal(got, kept) {
+		t.Errorf("got %q, want %q", got, kept)
+	}
+}
+
+func TestWithoutApplySettings(t *testing.T) {
+	dropped := []string{
 		"TG_OUT_DIR=/plans", "TERRAGRUNT_OUT_DIR=/plans", "TG_JSON_OUT_DIR=/plans", "TG_NO_DEPENDENCY_OUTPUTS=true",
 		"TG_QUEUE_IGNORE_ERRORS=true", "TERRAGRUNT_IGNORE_DEPENDENCY_ERRORS=true", "TG_QUEUE_IGNORE_DAG_ORDER=true",
 		"TERRAGRUNT_IGNORE_DEPENDENCY_ORDER=true", "TG_SOURCE_UPDATE=true", "TERRAGRUNT_SOURCE_UPDATE=true",
 	}
-	if got := withoutCoverageSettings(append(slices.Clone(dropped), kept...)); !slices.Equal(got, kept) {
-		t.Errorf("got %q, want %q", got, kept)
+	// A plan keeps them.
+	if got := withoutCoverageSettings(dropped); !slices.Equal(got, dropped) {
+		t.Errorf("for a plan: got %q, want %q", got, dropped)
+	}
+	if got := withoutSettings(append(slices.Clone(dropped), "TG_PARALLELISM=2"), applySettings); !slices.Equal(got, []string{"TG_PARALLELISM=2"}) {
+		t.Errorf("for an apply: got %q", got)
+	}
+}
+
+// The settings are removed wherever the environment comes from, and only a given one is used if there is one.
+func TestCommandEnvironment(t *testing.T) {
+	t.Setenv("TG_FILTER", "process")
+	t.Setenv("OF_PROCESS", "yes")
+	given := []string{"TG_FILTER=given", "TF_DATA_DIR=/old", "KEPT=1"}
+	if got := command(t.Context(), ".", given, "tofu").Env; !slices.Equal(got, []string{"KEPT=1", "TG_NO_COLOR=true"}) {
+		t.Errorf("with an environment: got %q", got)
+	}
+	got := command(t.Context(), ".", nil, "tofu").Env
+	if !slices.Contains(got, "OF_PROCESS=yes") || slices.Contains(got, "TG_FILTER=process") {
+		t.Errorf("without one: got %q", got)
+	}
+}
+
+func TestCheckSettings(t *testing.T) {
+	// Settings of this process don't matter if an environment is given.
+	t.Setenv("TF_CLI_ARGS_plan", "-target=a.b")
+	for _, test := range []struct {
+		env         []string
+		plan, apply bool
+	}{
+		{nil, false, false},
+		{[]string{}, true, true},
+		{[]string{"TF_CLI_ARGS_plan=-parallelism=3", "TG_CONFIG=terragrunt.hcl"}, true, true},
+		{[]string{"TG_CONFIG=other.hcl"}, false, false},
+		{[]string{"TF_CLI_ARGS=-refresh=false"}, false, false},
+		{[]string{"TF_CLI_ARGS_plan=-target=a.b", "TF_CLI_ARGS_plan="}, true, true},
+		{[]string{"TF_CLI_ARGS_apply=-target=a.b"}, true, false},
+		{[]string{"TF_CLI_ARGS_apply=-lock=false"}, true, false},
+		{[]string{"TF_CLI_ARGS_apply=-parallelism=3"}, true, true},
+	} {
+		for apply, ok := range map[bool]bool{false: test.plan, true: test.apply} {
+			if err := CheckSettings(test.env, apply); (err == nil) != ok {
+				t.Errorf("%q, apply: %v: got error %v", test.env, apply, err)
+			}
+		}
 	}
 }
 
@@ -88,7 +139,7 @@ func TestToolVersionsExplainsArguments(t *testing.T) {
 	}
 	t.Setenv("PATH", bin)
 	t.Setenv("TF_CLI_ARGS", "-var=password=hunter2")
-	_, err := ToolVersions(t.Context(), ".", io.Discard)
+	_, err := ToolVersions(t.Context(), ".", nil, io.Discard)
 	if err == nil || !strings.Contains(err.Error(), "TF_CLI_ARGS_plan") || strings.Contains(err.Error(), "hunter2") {
 		t.Errorf("got error %v", err)
 	}
@@ -116,7 +167,7 @@ func TestToolVersions(t *testing.T) {
 				}
 			}
 			t.Setenv("PATH", bin)
-			got, err := ToolVersions(t.Context(), ".", io.Discard)
+			got, err := ToolVersions(t.Context(), ".", nil, io.Discard)
 			if got != test.want {
 				t.Errorf("got %+v, want %+v", got, test.want)
 			}

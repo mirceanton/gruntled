@@ -22,6 +22,36 @@ type Config struct {
 	Repo, WorkingDir string
 	// Results keeps every run, and Scratch holds files that are deleted when the run ends. Both are absolute.
 	Results, Scratch string
+	// PullRequest is what the checkout holds, merged into the branch it targets. It is nil outside the server.
+	PullRequest *store.PullRequest
+	// Env is the whole environment of Terragrunt and OpenTofu. If it is nil, they get the one of this process.
+	Env []string
+	// Excuse is asked about a run that is about to fail, with its error if there is one. If it returns an error, something
+	// other than the project is to blame, so the run is deleted and that error is returned. It can be nil.
+	// It isn't asked about an apply that has started, whose record and downloads must stay whatever is to blame.
+	Excuse func(error) error
+}
+
+// start records a new run.
+func start(ctx context.Context, config Config, kind result.Kind) (*store.Run, error) {
+	commit := ""
+	if config.PullRequest != nil {
+		// The checkout is a merge that exists nowhere else, so its own commit would mean nothing to anyone.
+		commit = config.PullRequest.Head[:7]
+	} else {
+		// Terragrunt creates files in the repo, so this must come first.
+		commit = git.Commit(ctx, config.Repo)
+	}
+	return store.Start(config.Results, kind, commit, config.PullRequest, time.Now())
+}
+
+// Fail records a run that failed before Terragrunt could start. reason is private.
+func Fail(ctx context.Context, config Config, kind result.Kind, reason string) error {
+	saved, err := start(ctx, config, kind)
+	if err != nil {
+		return err
+	}
+	return errors.Join(saved.SaveLog([]byte(reason+"\n")), saved.Finish(store.Failed, time.Now()))
 }
 
 // Outcome is what came out of a run that could classify its units.
@@ -57,9 +87,7 @@ func (o *Outcome) Locked() bool {
 //
 // Once an apply has started, Execute always returns what is known about the units, even along with an error.
 func Execute(ctx context.Context, config Config, kind result.Kind) (*Outcome, error) {
-	// Terragrunt creates files in the repo, so this must come first.
-	commit := git.Commit(ctx, config.Repo)
-	saved, err := store.Start(config.Results, kind, commit, time.Now())
+	saved, err := start(ctx, config, kind)
 	if err != nil {
 		return nil, err
 	}
@@ -71,11 +99,12 @@ func Execute(ctx context.Context, config Config, kind result.Kind) (*Outcome, er
 	}
 	outcome := &Outcome{
 		Status:  store.Failed,
-		Summary: result.Summarise(saved.ID, kind, commit, tools, classify(units)),
+		Summary: result.Summarise(saved.ID, kind, saved.PR(), saved.Commit(), tools, classify(units)),
 		Units:   units,
 		Dir:     saved.Dir,
 		LogFile: saved.LogFile(),
 	}
+	// ApplyAll returns units exactly when it has started.
 	applied := kind == result.KindApply && len(units) > 0
 	switch {
 	case applied:
@@ -96,6 +125,11 @@ func Execute(ctx context.Context, config Config, kind result.Kind) (*Outcome, er
 		err = saved.SaveResults(units, outcome.Summary)
 		if err == nil && outcome.Summary.Result != result.Incomplete {
 			outcome.Status = store.Succeeded
+		}
+	}
+	if outcome.Status == store.Failed && config.Excuse != nil && !applied {
+		if problem := config.Excuse(err); problem != nil {
+			return nil, errors.Join(problem, err, saved.Discard())
 		}
 	}
 	if err := errors.Join(err, saved.Finish(outcome.Status, time.Now())); err != nil {
@@ -125,6 +159,9 @@ func runUnits(ctx context.Context, config Config, kind result.Kind, saved *store
 		return nil, tools, err
 	}
 	defer func() {
+		if err != nil {
+			fmt.Fprintln(log, err)
+		}
 		text, readErr := os.ReadFile(log.Name())
 		if readErr == nil {
 			readErr = saved.SaveLog(text)
@@ -135,23 +172,26 @@ func runUnits(ctx context.Context, config Config, kind result.Kind, saved *store
 		err = errors.Join(err, readErr, log.Close())
 	}()
 	dir := filepath.Join(config.Repo, config.WorkingDir)
-	missing, inside, err := git.MissingSubmodules(ctx, dir)
+	missing, inside, err := git.MissingSubmodules(ctx, dir, log)
 	if err != nil {
 		return nil, tools, err
 	}
 	if inside {
 		return nil, tools, fmt.Errorf("%s is in a submodule that isn't checked out: %s", config.WorkingDir, terragrunt.CheckOutSubmodules)
 	}
-	if tools, err = terragrunt.ToolVersions(ctx, dir, log); err != nil {
+	if tools, err = terragrunt.ToolVersions(ctx, dir, config.Env, log); err != nil {
 		return nil, tools, err
 	}
-	units, err = terragrunt.PlanAll(ctx, dir, scratch, missing, log)
+	units, err = terragrunt.PlanAll(ctx, dir, config.Env, scratch, missing, log)
 	if kind != result.KindApply {
 		return units, tools, err
 	}
 	if err != nil {
 		return nil, tools, err
 	}
-	units, err = terragrunt.ApplyAll(ctx, dir, scratch, missing, units, log)
+	if err := saved.SetLockIdentity(terragrunt.LockIdentity(config.Env)); err != nil {
+		return nil, tools, err
+	}
+	units, err = terragrunt.ApplyAll(ctx, dir, config.Env, scratch, missing, units, log)
 	return units, tools, err
 }

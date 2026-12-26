@@ -8,6 +8,8 @@ type PublicSummary struct {
 	Schema int    `json:"schema"`
 	RunID  string `json:"run_id"`
 	Kind   Kind   `json:"kind"`
+	// PR is the pull request that was planned, or 0.
+	PR int `json:"pr,omitempty"`
 	// Commit is empty if no commit matches what was planned.
 	Commit string              `json:"commit,omitempty"`
 	Result Completion          `json:"result"`
@@ -63,9 +65,13 @@ func completion(kind Kind, units []Unit) Completion {
 	}
 }
 
-// Summarise returns the public summary of a run.
-func Summarise(runID string, kind Kind, commit string, tools terragrunt.Versions, units []Unit) PublicSummary {
-	summary := PublicSummary{Schema: 1, RunID: runID, Kind: kind, Commit: commit, Result: completion(kind, units), Risk: RunRisk(units), Tools: tools}
+// Summarise returns the public summary of a run. pr is 0 unless the run is for a pull request. A run that failed before
+// its units were known has none, so nothing is known about its risk either.
+func Summarise(runID string, kind Kind, pr int, commit string, tools terragrunt.Versions, units []Unit) PublicSummary {
+	summary := PublicSummary{Schema: 1, RunID: runID, Kind: kind, PR: pr, Commit: commit, Result: completion(kind, units), Risk: RunRisk(units), Tools: tools}
+	if len(units) == 0 {
+		summary.Risk = High
+	}
 	for _, unit := range units {
 		public := PublicUnit{Name: unit.Name, Status: unit.Status, Provisional: unit.Provisional}
 		switch {

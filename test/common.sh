@@ -6,7 +6,7 @@ if [[ $prefix != gruntled-test-* ]]; then
   exit 2
 fi
 
-# remove_on_exit <name>...: when the script ends, removes the containers, networks and images with these names.
+# remove_on_exit <name>...: when the script ends, removes the containers, networks, volumes and images with these names.
 remove_on_exit() {
   created=("${@/#/$prefix}")
   trap cleanup EXIT
@@ -23,6 +23,7 @@ cleanup() {
   {
     docker rm --force --volumes "${created[@]}" || true
     docker network rm "${created[@]}" || true
+    docker volume rm "${created[@]}" || true
     docker image rm "${created[@]}" || true
   } >/dev/null 2>&1 &
   wait

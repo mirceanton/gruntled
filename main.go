@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"text/tabwriter"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/mirceanton/gruntled/internal/result"
 	"github.com/mirceanton/gruntled/internal/run"
+	"github.com/mirceanton/gruntled/internal/server"
 	"github.com/mirceanton/gruntled/internal/store"
 	"github.com/mirceanton/gruntled/internal/terragrunt"
 )
@@ -29,10 +31,18 @@ func main() {
 		fmt.Fprintln(os.Stderr, "gruntled:", err)
 		os.Exit(1)
 	}
+	if slices.Equal(os.Args[1:], []string{"serve"}) {
+		ctx, _ := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
+		if err := server.Run(ctx, os.Stderr); err != nil {
+			fmt.Fprintln(os.Stderr, "gruntled:", err)
+			os.Exit(1)
+		}
+		return
+	}
 	command, full, err := parseArgs(os.Args[1:])
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "gruntled:", err)
-		fmt.Fprintln(os.Stderr, "usage: gruntled plan|apply|drift [--output full] | gruntled version")
+		fmt.Fprintln(os.Stderr, "usage: gruntled plan|apply|drift [--output full] | gruntled serve | gruntled version")
 		os.Exit(1)
 	}
 	if command == "version" {
@@ -74,7 +84,7 @@ func exitCode(outcome *run.Outcome) int {
 // parseArgs returns the command, and reports whether private output was requested.
 func parseArgs(args []string) (command string, full bool, err error) {
 	if len(args) == 0 || args[0] != "plan" && args[0] != "apply" && args[0] != "drift" && args[0] != "version" {
-		return "", false, errors.New("the command must be plan, apply, drift or version")
+		return "", false, errors.New("the command must be plan, apply, drift, serve or version")
 	}
 	command = args[0]
 	flags := flag.NewFlagSet(command, flag.ContinueOnError)

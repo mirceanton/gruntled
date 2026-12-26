@@ -2,7 +2,8 @@
 
 A private GitOps runner for Terragrunt and OpenTofu.
 
-Status: agreed design, being built in the order of section 12. First versions of `gruntled plan`, `gruntled apply` and `gruntled drift` exist. Date: 2026-12-26.
+Status: agreed design, being built in the order of section 12. First versions of `gruntled plan`, `gruntled apply`,
+`gruntled drift` and `gruntled serve` exist. Date: 2026-12-26.
 
 ## 1. Summary
 
@@ -123,6 +124,8 @@ Both containers use the same image.
 /data/work/repo.git                bare clone
 /data/work/apply/                  apply checkout, kept until the run is resolved
 /data/work/plan/                   plan checkout, replaced each run
+/data/work/last-problem.txt        details of the server's last problem, private
+/data/work/.gruntled               says that gruntled created the files above and can delete them
 /data/cache/providers              provider cache
 /data/state/last-applied.json      last commit applied successfully
 /data/state/blocked.json           present when applies are blocked
@@ -130,8 +133,9 @@ Both containers use the same image.
 ```
 
 A run also creates `.terragrunt-cache/gruntled-*` in the working directory for downloads, and deletes it like its scratch files.
-The one of an apply is called `gruntled-apply-*` and stays unless every unit was applied, see section 5.
-It isn't in scratch, because modules and providers can be too large for memory.
+It isn't in scratch, because modules and providers can be too large for memory. If the server is killed, it stays in the plan
+checkout until the next plan replaces that. The one of an apply is called `gruntled-apply-*` and stays unless every unit was
+applied, see section 5.
 
 The image sets `GRUNTLED_RESULTS_DIR=/data/results` and `GRUNTLED_SCRATCH_DIR=/scratch`. Without them, the CLI saves results
 in `$XDG_STATE_HOME/gruntled`, or `~/.local/state/gruntled`, and uses the system's temporary directory for scratch. Only the
@@ -142,6 +146,9 @@ SIGKILL or a power cut. Memory-backed scratch limits that to the life of the con
 on disk until someone deletes it.
 
 Mount only `/data/results` into the UI container.
+
+The server stops with an error if the work directory has a `repo.git`, `plan` or `last-problem.txt`, but no `.gruntled`,
+because it would delete someone else's files.
 
 ### Deployment
 
@@ -176,7 +183,10 @@ published, without another build. Pull requests run every step except publishing
 | Package | Responsibility |
 |---|---|
 | `terragrunt` | Runs commands, reads the report, plan JSON and dependency graph |
-| `git` | Reads the commit that is checked out |
+| `process` | Runs commands so that nothing they start outlives them |
+| `disk` | Says how much space is left, and deletes directories even if they are read-only |
+| `reason` | Keeps the public reason of an error apart from its private details |
+| `git` | Reads the commit that is checked out, fetches commits and checks out merges |
 | `result` | Classifies units, counts changes, sets the risk level, builds the public summary |
 | `store` | Writes and prunes run directories, and owns their layout |
 | `run` | Carries out a run: scratch files, Terragrunt, classification, saving and the run's status |
@@ -184,14 +194,17 @@ published, without another build. Pull requests run every step except publishing
 | `queue` | Ordering, replacement, retries and shutdown |
 | `server`, `ui` | Polling and schedules; read-only web pages |
 
-The `forge` package accepts only the `PublicSummary` type. That type has no field for error text, resource names or plan contents, so private data can't be passed to GitHub by mistake.
+All GitHub access goes through the `forge` package, including git fetches, because they need the App's token. It accepts results only as the `PublicSummary` type. That type has no field for error text, resource names or plan contents, so private data can't be passed to GitHub by mistake.
+
+The interface grows with the features that need it. In full:
 
 ```go
 type Forge interface {
     ListPullRequests(ctx context.Context) ([]PullRequest, error)
     BranchHead(ctx context.Context, branch string) (Commit, error)
     ChangedFiles(ctx context.Context, base, head string) ([]string, error)
-    SetCheck(ctx context.Context, sha string, s PublicSummary) error
+    Fetch(ctx context.Context, dir, branch, commit string) error
+    SetCheck(ctx context.Context, commit string, s PublicSummary) error
     UpsertComment(ctx context.Context, pr int, s PublicSummary) error
     UpsertDriftIssue(ctx context.Context, s PublicSummary) error
     CloseDriftIssue(ctx context.Context) error
@@ -206,6 +219,7 @@ type Forge interface {
 |---|---|
 | New commit on a same-repo PR, infrastructure files changed | Queue a plan |
 | New commit on a PR, no infrastructure files changed | Post a passing check: "No infrastructure changes" |
+| PR that targets another branch | Nothing, because merging it changes nothing that is applied. It is planned once it targets `main` |
 | Fork PR | Post a neutral check: "Not planned" |
 | `main` moved, infrastructure files changed since the last successful apply | Queue an apply |
 | Apply schedule | Queue an apply of `main` |
@@ -223,6 +237,7 @@ Comparing `main` with the *last successful apply*, not the previous commit, mean
 ### Plan
 
 1. Check out the PR **merged into current `main`**, because that is what will be applied. A merge conflict fails the check.
+   The merge commit exists only locally, so runs and checks name the PR's own commit.
 2. Read the secret files and build the child environment.
 3. Run:
 
@@ -244,6 +259,35 @@ Comparing `main` with the *last successful apply*, not the previous commit, mean
 7. Delete `/scratch/<id>` and the download directory, including after a failure.
 8. Write `summary.json`, then update the check and comment.
 
+A commit is planned once. The run records on disk say which commits are done, so a restart repeats nothing except an
+interrupted plan.
+
+A plan can also fail because of the server. The two are told apart without looking at error texts, because a PR controls
+some of them:
+
+- **Before each plan**, the server checks itself with nothing from the PR: it writes to its directories, looks for at least
+  1 MiB of free space on each volume and runs the tools. It also looks for Terragrunt secrets that keep every plan from
+  being full, such as `TF_CLI_ARGS_plan` with `-target`, or `TG_CONFIG` with another file name. If any of this fails, no
+  run is recorded and the next poll tries again, for as long as it takes. The same goes for secrets that can't be read.
+- **When a checkout fails**, git's exit code says whether it, or a process it started, was killed. Otherwise the server
+  looks for damage in its clone, checks out `main` alone and compares the size of the PR's files with the free space. If
+  all of that is fine, the PR is to blame, for example because of a file name that is too long.
+  If `main` alone fails, no PR is to blame, so the commit is tried again for as long as it takes.
+- **When a plan doesn't cover every unit**, the server may be to blame if Terragrunt was killed, a volume ran out of space
+  during the plan, or the server's check of itself fails now. The same goes if git can't list the checkout's submodules or
+  `gruntled` can't be put in place of OpenTofu, because nothing from the PR has run by then. If not, the PR is to blame,
+  for example because of a `.terragrunt-excludes` file.
+- If the PR is to blame, the run fails and is posted, and isn't repeated.
+- If the server may be to blame, no run is recorded and the commit is tried again. A PR can cause these problems too, for
+  example with a huge file, so a commit gets 5 attempts. The waits between them start at the poll interval and double, up
+  to 15 minutes. The last attempt counts as the PR's own failure. The attempts are counted in memory.
+- None of this may ever delete an apply that has started. Its record and its downloads stay, whatever is to blame.
+
+If OpenTofu is killed but Terragrunt isn't, Terragrunt reports a failed unit, and that is the PR's failure.
+
+A fetch stops when nothing arrives for 30 seconds, and in any case after 5 minutes. Before each fetch, the server removes
+what a git that was killed left in its clone, such as lock files. After a failure it replaces a clone that is damaged.
+
 #### Full coverage
 
 Every run covers every unit, from its current sources, and every unit's plan covers all of it. This holds for plans and drift
@@ -255,7 +299,6 @@ checks alike, because Terragrunt and OpenTofu say nothing about what they left o
 |---|---|
 | `TG_*` and `TERRAGRUNT_*` variables that select units, such as `TG_FILTER`, `TG_QUEUE_EXCLUDE_DIR` or `TG_WORKING_DIR`, including deprecated and hidden ones | Not passed to Terragrunt |
 | `TG_NO_STACK_GENERATE`, which hides the units of a stack | Not passed to Terragrunt |
-| `TG_QUEUE_IGNORE_ERRORS` and `TG_QUEUE_IGNORE_DAG_ORDER`, which run units after a failed dependency or before it | Not passed to Terragrunt |
 | A `.terragrunt-filters` file | Ignored, through `--no-filters-file` |
 | A `.terragrunt-excludes` file in the working directory | The run stops with an error, because `find` can't ignore it |
 | An `exclude` block that applies to plans | The report says `excluded`, so the unit is `unknown` |
@@ -274,6 +317,9 @@ private error text names the link. Other paths don't appear in public errors eit
 stack files, such as shared modules, have no effect. Like Terragrunt, `gruntled` doesn't look inside `.git`, `.terraform` and
 `.terragrunt-cache`. It finds submodules in Git's index. If Git can't read a repo that has a `.gitmodules` file, the run
 stops with an error. Files that a sparse checkout leaves out aren't noticed.
+
+The server doesn't fetch submodules. So if a repo has one in the working directory, it is always `unknown` and no plan of that
+repo is complete.
 
 A unit in the working directory itself is named after that directory, as in Terragrunt's report.
 
@@ -311,8 +357,9 @@ failed:
 | State in Terragrunt's cache, because the unit has no backend or a `local` one with a path in there | The cache is new in every run, so the next apply would create everything again |
 | An `errored.tfstate` where OpenTofu runs | Terragrunt can retry an apply by itself, which would create resources twice |
 
-`TG_OUT_DIR`, `TG_JSON_OUT_DIR`, `TG_NO_DEPENDENCY_OUTPUTS` and `TG_SOURCE_UPDATE` aren't passed on, because they make an apply
-use saved plans or mock values, or delete state. A `dependency` block that allows mocks for `apply` still gets them if the
+`TG_OUT_DIR`, `TG_JSON_OUT_DIR`, `TG_NO_DEPENDENCY_OUTPUTS` and `TG_SOURCE_UPDATE` aren't passed on to an apply, because they make
+it use saved plans or mock values, or delete state. Neither are `TG_QUEUE_IGNORE_ERRORS` and `TG_QUEUE_IGNORE_DAG_ORDER`, which
+apply units after a failed dependency or before it. A `dependency` block that allows mocks for `apply` still gets them if the
 dependency has no outputs at all. `gruntled` can't detect that, so list the commands in
 `mock_outputs_allowed_terraform_commands`.
 
@@ -449,6 +496,7 @@ A resource that is forgotten and then created again is high risk because of the 
 - `counts` is left out for a unit that wasn't planned, because zeros would look like no changes.
 - An apply has `planned_counts` instead of `counts`.
 - The run ID is the UTC start time and the kind, plus the PR if there is one. If it is taken, it gets a suffix: `-2`, `-3`.
+- For a PR, `commit` is the PR's newest commit, not the merge that was planned.
 - A CLI run has no `pr`. Its `commit` is the short `HEAD`, read before Terragrunt creates files. It is left out when there
   is no git repo or there are uncommitted changes, including untracked files.
 - An interrupted run has no `summary.json`, only a `run.json` with status `interrupted` and the private log. The same goes
@@ -470,7 +518,8 @@ private/log.txt              full Terragrunt log
 
 ### `run.json`
 
-Holds the run's kind, commit, attempt number, start and end times, status and the lock identity used. Plans take no lock, so theirs has no lock identity. An apply's is the `user@host` that OpenTofu writes into its locks. Status is `running`, `succeeded`, `failed`, `interrupted` or `blocked`. A drift check that finds drift has `succeeded`. Files are written to a temporary name and then renamed, so the UI never reads half a file.
+Holds the run's kind, commit, attempt number, start and end times, status and the lock identity used. A PR run also has
+`pr`, `head` with the full hash of the PR's commit, and `posted_at` once GitHub has the result. Plans take no lock, so theirs has no lock identity. An apply's is the `user@host` that OpenTofu writes into its locks. Status is `running`, `succeeded`, `failed`, `interrupted` or `blocked`. A drift check that finds drift has `succeeded`. Files are written to a temporary name and then renamed, so the UI never reads half a file.
 
 ## 7. GitHub output
 
@@ -481,6 +530,11 @@ Holds the run's kind, commit, attempt number, start and end times, status and th
 | Any unit failed, blocked or unknown, or a merge conflict | `failure` |
 
 `neutral` marks the risk without blocking the merge.
+
+The check is called `gruntled plan`. Its `external_id` is the run ID, so posting a result again updates the check instead
+of adding another. It shows the same table as the comment and links to the run. A run that failed before
+its units were known, such as after a merge conflict, has no `summary.json`. Its check fails without a table, and only the
+private log says why.
 
 Example comment:
 
@@ -504,6 +558,7 @@ Applies post a check on the `main` commit. Failed units never include the error 
 | Threat | Protection | Remaining risk |
 |---|---|---|
 | Plan contents reach public GitHub | `PublicSummary` type; the CLI prints only the summary unless it writes to a terminal or full output is requested | Unit names and counts are public |
+| Private data reaches the server's own log | For an error, it says only a fixed reason. The details, which can include file names, URLs and what git or GitHub said, go to `last-problem.txt` | None known |
 | A fork PR runs code with credentials | Forks are never checked out or planned | None from this path |
 | A same-repo PR runs malicious code | Only collaborators and bots can push branches; Renovate's 3-day release age | A bad provider version runs with real credentials during a plan |
 | Terragrunt reads the GitHub App key | The child process gets only the Terragrunt secrets | Same user and container, so malicious code could still read the file |
@@ -515,8 +570,8 @@ Applies post a check on the `main` commit. Failed units never include the error 
 
 ### Secrets
 
-- `/secrets/terragrunt/`: one file per environment variable. Only these are passed to Terragrunt, along with `HOME`, `PATH` and fixed `TG_*` settings.
-- `/secrets/app/`: the GitHub App key. It is never placed in a child environment.
+- `/secrets/terragrunt/`: one file per environment variable. Only these are passed to Terragrunt, along with `HOME`, `PATH` and fixed `TG_*` settings, which a secret can't replace. Settings that section 5 removes are removed here too. OpenTofu gets the same, plus the marker `GRUNTLED_STAND_IN` when Terragrunt starts it. One line end at the end of a file is ignored, and so are hidden files.
+- `/secrets/app/private-key.pem`: the GitHub App key. It is never placed in a child environment.
 - Files are re-read before every run. `cloud-terraform` replaces the TrueNAS and MikroTik state keys every 7 days, so a value read once at startup would stop working.
 - Mount the whole directory, not single files. Kubernetes `subPath` mounts and Docker single-file mounts can keep showing the old file after a secret is replaced.
 - `TF_ENCRYPTION` is delivered the same way. Keep the passphrase in 1Password with an offline copy: **losing it means losing the state**.
@@ -530,8 +585,8 @@ Applies post a check on the `main` commit. Failed units never include the error 
 | All apply attempts fail | Alert once. The next push or schedule tries again |
 | State can't be saved | No retry. Write `blocked.json`, keep the checkout, alert |
 | Lock held by someone else | Counts as a failed attempt, so it retries |
-| GitHub unavailable | Keep the result on disk and post it later. Polling backs off |
-| Volume full | Start no new runs, and alert |
+| GitHub unavailable | Keep the result on disk and post it later, unless the PR has been closed or has a new commit. Polling backs off, up to 15 minutes. A commit that can't be downloaded counts as GitHub being unavailable, unless GitHub says that it doesn't exist or the download is only too slow. A problem with one PR or on the server itself doesn't slow polling down |
+| Volume full | Start no new runs, and alert. Section 5 says what happens to a plan that was running |
 
 Default retries are 3 attempts, waiting 1 minute and then 2, doubling up to 15 minutes. A newer push replaces a waiting retry.
 
@@ -584,7 +639,8 @@ All variables use the `GRUNTLED_` prefix.
 | Variable | Default | Purpose |
 |---|---|---|
 | `REPO` | required | `owner/name` |
-| `BRANCH` | `main` | Branch to apply |
+| `GITHUB_APP_ID` | required | ID of the GitHub App. Its key is a secret, see section 8 |
+| `BRANCH` | `main` | Branch to apply, and that PRs must target to be planned. Elsewhere, this document calls it `main` |
 | `WORKING_DIR` | `infrastructure` | Where Terragrunt runs |
 | `INFRA_PATHS` | `root.hcl,infrastructure/**` | Paths that trigger runs |
 | `POLL_INTERVAL` | `1m` | GitHub polling |
@@ -604,6 +660,8 @@ All variables use the `GRUNTLED_` prefix.
 | `SECRETS_DIR` | `/secrets` | Where secret files are read from |
 | `RESULTS_DIR` | `/data/results` in the image, see section 4 | Where runs are saved |
 | `SCRATCH_DIR` | `/scratch` in the image, see section 4 | Where saved plans and plan JSON are kept during a run |
+| `WORK_DIR` | `/data/work` | Where the server keeps its clone and checkouts |
+| `CACHE_DIR` | `/data/cache` | Where the server keeps providers |
 | `GITHUB_API_URL` | `https://api.github.com` | Lets tests use a fake GitHub |
 | `GIT_URL` | from `REPO` | Lets tests use a local git remote |
 
@@ -802,6 +860,9 @@ one to a copy, and `test/check.sh` checks them all using Terragrunt alone.
 
 For levels 2 and 3, the same project uses the RustFS backend, chosen in the copy's `backend.hcl`. Level 3 pushes the copy to a
 local git remote.
+
+The fake GitHub API in `test/github/` accepts only what a GitHub App with a valid key could send, serves the git remote
+over HTTP with the same tokens, and records every request so tests can search all of it.
 
 **Done when:** a clean copy applies fully, a second plan shows no changes, and each scenario gives the expected counts or
 failure using Terragrunt alone, before `gruntled` is involved.
