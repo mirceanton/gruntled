@@ -38,6 +38,8 @@ type server struct {
 	log    *slog.Logger
 	// retries holds the commits that couldn't be planned yet.
 	retries map[store.PullRequest]retry
+	// titles holds the titles of the open pull requests.
+	titles map[int]string
 }
 
 // retry says when to try to plan a commit again.
@@ -59,7 +61,10 @@ func Run(ctx context.Context, log io.Writer) error {
 	if err := config.claim(); errors.Is(err, errForeign) {
 		return err
 	}
-	s := &server{config, forge.NewGitHub(config.github), slog.New(slog.NewTextHandler(log, nil)), map[store.PullRequest]retry{}}
+	s := &server{
+		config: config, forge: forge.NewGitHub(config.github), log: slog.New(slog.NewTextHandler(log, nil)),
+		retries: map[store.PullRequest]retry{},
+	}
 	s.log.Info("watching pull requests", "repo", config.github.Repo, "branch", config.branch, "interval", config.pollInterval)
 	for wait := config.pollInterval; ; {
 		if s.poll(ctx) {
@@ -102,6 +107,7 @@ func (s *server) poll(ctx context.Context) (available bool) {
 	maps.DeleteFunc(s.retries, func(old store.PullRequest, _ retry) bool {
 		return !slices.ContainsFunc(open, func(pr forge.PullRequest) bool { return pr.Number == old.Number && pr.Head == old.Head })
 	})
+	s.saveStatus(open)
 	available = true
 	for _, pr := range open {
 		// A fork's code must never run here, because it would run with the secrets.
@@ -121,6 +127,26 @@ func (s *server) poll(ctx context.Context) (available bool) {
 		}
 	}
 	return available
+}
+
+// saveStatus saves what the private UI can't know otherwise, because it has no access to GitHub.
+func (s *server) saveStatus(open []forge.PullRequest) {
+	status := store.ServerStatus{Repo: s.config.github.Repo, Branch: s.config.branch, PolledAt: time.Now()}
+	s.titles = make(map[int]string, len(open))
+	for _, pr := range open {
+		s.titles[pr.Number] = pr.Title
+		saved := store.OpenPullRequest{Number: pr.Number, Title: pr.Title, Head: pr.Head}
+		switch {
+		case pr.Fork:
+			saved.Skipped = "fork"
+		case pr.Base != s.config.branch:
+			saved.Skipped = "other_branch"
+		}
+		status.PullRequests = append(status.PullRequests, saved)
+	}
+	if err := store.SaveServerStatus(s.config.run.Results, status); err != nil {
+		s.report("could not save the status for the private UI", reason.Wrap("GRUNTLED_RESULTS_DIR can't be written to", err))
+	}
 }
 
 // update plans a pull request's commit and posts the result, unless that was done before. Results are read back from
@@ -170,7 +196,7 @@ func (s *server) update(ctx context.Context, pr store.PullRequest) error {
 // it, there are only a few attempts, with longer and longer waits. The last one counts against the pull request.
 func (s *server) plan(ctx context.Context, pr store.PullRequest) error {
 	config := s.config.run
-	config.PullRequest = &pr
+	config.PullRequest = &store.PullRequest{Number: pr.Number, Head: pr.Head, Title: s.titles[pr.Number]}
 	var err error
 	if config.Env, err = s.config.terragruntEnv(); err != nil {
 		return err

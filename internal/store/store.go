@@ -41,6 +41,7 @@ type record struct {
 	Kind      result.Kind `json:"kind"`
 	Commit    string      `json:"commit,omitempty"`
 	PR        int         `json:"pr,omitempty"`
+	Title     string      `json:"title,omitempty"`
 	Head      string      `json:"head,omitempty"`
 	Attempt   int         `json:"attempt"`
 	Status    Status      `json:"status"`
@@ -54,6 +55,8 @@ type PullRequest struct {
 	Number int
 	// Head is the full hash of the commit.
 	Head string
+	// Title is only for readers of the run.
+	Title string
 }
 
 // Start creates a run's directory under root and records it as running. commit can be empty, and pr
@@ -85,7 +88,8 @@ func Start(root string, kind result.Kind, commit string, pr *PullRequest, now ti
 		ID:  id,
 		Dir: filepath.Join(runs, id),
 		record: record{
-			RunID: id, Kind: kind, Commit: commit, PR: pr.Number, Head: pr.Head, Attempt: 1, Status: Running, StartedAt: now,
+			RunID: id, Kind: kind, Commit: commit, PR: pr.Number, Title: pr.Title, Head: pr.Head,
+			Attempt: 1, Status: Running, StartedAt: now,
 		},
 	}
 	return run, run.saveJSON("run.json", run.record)

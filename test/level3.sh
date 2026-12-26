@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs the level 3 tests: the real image as a server, next to a fake GitHub and encrypted state in a RustFS container.
+# Runs the level 3 tests: the real image as a server and as the private UI, next to a fake GitHub and encrypted state in a RustFS container.
 # Builds the images first, and removes everything it created. Needs only Docker.
 # Set GRUNTLED_TEST_PREFIX to choose the prefix of the containers, network, volumes and images. It must start with
 # gruntled-test-.
@@ -8,7 +8,7 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 # shellcheck source=test/common.sh
 source "$root/test/common.sh"
-remove_on_exit runner level3 rustfs network secrets data image
+remove_on_exit runner ui level3 rustfs network secrets data image
 
 start_rustfs &
 docker build --quiet --tag "${prefix}image" "$root" >/dev/null
@@ -33,8 +33,27 @@ docker run --detach --name "${prefix}runner" --network "${prefix}network" --tmpf
   --env GRUNTLED_PUBLIC_URL=https://gruntled.example.invalid --env GRUNTLED_POLL_INTERVAL=1s \
   "${prefix}image" serve >/dev/null
 
+# It gets the results read-only and nothing else: no secrets, no capabilities and no other directory it could write to.
+docker run --detach --name "${prefix}ui" --network "${prefix}network" --network-alias ui --read-only --cap-drop ALL \
+  --mount "type=volume,source=${prefix}data,target=/data/results,volume-subpath=results,readonly" \
+  --env GRUNTLED_PUBLIC_URL=https://gruntled.example.invalid "${prefix}image" ui >/dev/null
+
 docker logs --follow "${prefix}level3" 2>&1
 failed=$(docker wait "${prefix}level3")
+# The variables are for the shell in the container.
+# shellcheck disable=SC2016
+if ! docker exec "${prefix}ui" sh -c '[ ! -e /secrets ] && [ "$(ls /data)" = results ] && [ -e /data/results/status.json ] &&
+  ! touch /data/results/new 2>/dev/null && ! env | grep -E "AWS|TF_|SECRET|APP_ID"'; then
+  echo "FAIL: the UI can write to the results or see something else" >&2
+  failed=1
+fi
+docker stop "${prefix}ui" >/dev/null
+ui_log=$(docker logs "${prefix}ui" 2>&1)
+if [[ $(docker inspect --format '{{.State.ExitCode}}' "${prefix}ui") != 0 || $ui_log == *level=WARN* || $ui_log == *level=ERROR* ||
+  $ui_log != *"serving the private UI"* ]]; then
+  echo "FAIL: the UI didn't run and stop normally: $ui_log" >&2
+  failed=1
+fi
 docker stop "${prefix}runner" >/dev/null
 log=$(docker logs "${prefix}runner" 2>&1)
 if [[ $(docker inspect --format '{{.State.ExitCode}}' "${prefix}runner") != 0 ]]; then
@@ -46,8 +65,8 @@ if [[ $log != *"posted the check"* ]]; then
   failed=1
 fi
 for private in FAKE-SENSITIVE-MARKER "fails to plan on purpose" terraform_data random_ gruntled-test-fake-secret; do
-  if [[ $log == *"$private"* ]]; then
-    echo "FAIL: the server's log contains '$private'" >&2
+  if [[ $log$ui_log == *"$private"* ]]; then
+    echo "FAIL: a container's log contains '$private'" >&2
     failed=1
   fi
 done

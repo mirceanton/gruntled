@@ -2,7 +2,8 @@
 
 A private GitOps runner for [Terragrunt](https://terragrunt.gruntwork.io) and [OpenTofu](https://opentofu.org).
 
-> **Status:** early development. Only first versions of `gruntled plan`, `gruntled drift` and `gruntled serve` exist.
+> **Status:** early development. Only first versions of `gruntled plan`, `gruntled drift`, `gruntled serve` and
+> `gruntled ui` exist.
 
 Running Terragrunt from a public repo's CI tends to put full plans in public logs. `gruntled` runs it on your own
 hardware instead. GitHub gets unit names, change counts, a risk level and a link. Full plans and errors stay in a
@@ -104,6 +105,31 @@ count as drift too. It plans every unit and prints the same output, plus a resul
 | `drifted` | Every unit was planned, and at least one has changes | 2 |
 | `incomplete` | A unit failed, was blocked or is unknown, even if others have changes | 1 |
 
+## Private UI
+
+`gruntled ui` shows saved runs in the browser: what needs attention, open pull requests, and every plan and error in full.
+
+> [!WARNING]
+> **The UI has no login of its own.** Everyone who can reach its port can read every plan, including values that a provider
+> forgot to mark as sensitive. Publish it on `127.0.0.1` only, as below, or put it behind a reverse proxy that asks for a login
+> and is the only one that can reach it.
+
+```sh
+docker run --rm --read-only --publish 127.0.0.1:8080:8080 \
+  --volume "$HOME/.local/state/gruntled:/data/results:ro" ghcr.io/mirceanton/gruntled:<version> ui
+```
+
+Then open <http://localhost:8080>. With the binary, run `gruntled ui`, which listens on `127.0.0.1:8080` only.
+
+- Give the container nothing but the results, read-only. It needs no secrets, and refuses to start if it finds the server's.
+- Behind a reverse proxy, set `GRUNTLED_PUBLIC_URL` to the URL that readers open, such as `https://gruntled.example.com`, and
+  let the proxy pass on the `Host` header. Under any other name than that, `localhost` or an IP address, the UI refuses to
+  answer, because a website could otherwise read it through your browser.
+- `GRUNTLED_UI_ADDRESS` changes where it listens, and `TZ`, such as `Europe/Bucharest`, the time zone it shows.
+- `/healthz` is for health checks.
+
+Nothing in the UI can change anything. The pages also work without JavaScript.
+
 ## Development
 
 ```sh
@@ -113,6 +139,9 @@ test/level2.sh   # the same tests and a few more, with encrypted state in an S3 
 test/level3.sh   # runs the image as a server against a fake GitHub
 test/check.sh    # checks test/project itself, without gruntled
 ```
+
+After changing the UI's templates or styles, run `internal/ui/build-css.sh` and commit the stylesheet. It downloads Tailwind's
+standalone program, so it needs no Node.
 
 ## Documentation
 

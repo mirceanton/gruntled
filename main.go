@@ -22,6 +22,7 @@ import (
 	"github.com/mirceanton/gruntled/internal/server"
 	"github.com/mirceanton/gruntled/internal/store"
 	"github.com/mirceanton/gruntled/internal/terragrunt"
+	"github.com/mirceanton/gruntled/internal/ui"
 )
 
 func main() {
@@ -38,10 +39,18 @@ func main() {
 		}
 		return
 	}
+	if slices.Equal(os.Args[1:], []string{"ui"}) {
+		ctx, _ := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
+		if err := ui.Run(ctx, os.Stderr); err != nil {
+			fmt.Fprintln(os.Stderr, "gruntled:", err)
+			os.Exit(1)
+		}
+		return
+	}
 	command, full, err := parseArgs(os.Args[1:])
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "gruntled:", err)
-		fmt.Fprintln(os.Stderr, "usage: gruntled plan|drift [--output full] | gruntled serve | gruntled version")
+		fmt.Fprintln(os.Stderr, "usage: gruntled plan|drift [--output full] | gruntled serve | gruntled ui | gruntled version")
 		os.Exit(1)
 	}
 	if command == "version" {
@@ -76,7 +85,7 @@ func exitCode(outcome *run.Outcome) int {
 // parseArgs returns the command, and reports whether private output was requested.
 func parseArgs(args []string) (command string, full bool, err error) {
 	if len(args) == 0 || args[0] != "plan" && args[0] != "drift" && args[0] != "version" {
-		return "", false, errors.New("the command must be plan, drift, serve or version")
+		return "", false, errors.New("the command must be plan, drift, serve, ui or version")
 	}
 	command = args[0]
 	flags := flag.NewFlagSet(command, flag.ContinueOnError)

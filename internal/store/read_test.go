@@ -1,0 +1,240 @@
+package store_test
+
+import (
+	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/mirceanton/gruntled/internal/result"
+	"github.com/mirceanton/gruntled/internal/store"
+	"github.com/mirceanton/gruntled/internal/terragrunt"
+)
+
+var start = time.Date(2026, 12, 26, 14, 3, 12, 0, time.UTC)
+
+// planned saves a run of two units, one with a plan that destroys something.
+func planned(t *testing.T, root string, kind result.Kind, status store.Status) *store.Run {
+	t.Helper()
+	run, err := store.Start(root, kind, "c15c54e", nil, start)
+	if err != nil {
+		t.Fatal(err)
+	}
+	destroy, err := terragrunt.ParsePlan([]byte(`{"format_version": "1.2", "resource_changes": [{"change": {"actions": ["delete"]}}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	units := []terragrunt.Unit{
+		{Name: "app/api", Result: terragrunt.Succeeded, Plan: destroy, PlanText: "the plan"},
+		{Name: "network", Result: terragrunt.Succeeded, Plan: &terragrunt.Plan{}, PlanText: "No changes."},
+	}
+	summary := result.Summarise(run.ID, kind, 0, "c15c54e", terragrunt.Versions{}, result.Classify(units))
+	if err := errors.Join(run.SaveResults(units, summary), run.Finish(status, start.Add(time.Minute))); err != nil {
+		t.Fatal(err)
+	}
+	return run
+}
+
+// Only a run whose files all agree that it is complete may look like one.
+func TestOutcome(t *testing.T) {
+	replace := func(file, old, new string) func(*testing.T, string) {
+		return func(t *testing.T, dir string) {
+			t.Helper()
+			path := filepath.Join(dir, file)
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			changed := strings.ReplaceAll(string(data), old, new)
+			if changed == string(data) {
+				t.Fatalf("%q isn't in %s:\n%s", old, file, data)
+			}
+			if err := os.WriteFile(path, []byte(changed), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	remove := func(file string) func(*testing.T, string) {
+		return func(t *testing.T, dir string) {
+			t.Helper()
+			if err := os.Remove(filepath.Join(dir, file)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	both := func(changes ...func(*testing.T, string)) func(*testing.T, string) {
+		return func(t *testing.T, dir string) {
+			t.Helper()
+			for _, change := range changes {
+				change(t, dir)
+			}
+		}
+	}
+	asApply := both(replace("run.json", `"kind": "plan"`, `"kind": "apply"`), replace("summary.json", `"kind": "plan"`, `"kind": "apply"`),
+		replace("summary.json", `"counts"`, `"planned_counts"`), replace("summary.json", `"changes"`, `"applied"`),
+		replace("summary.json", `"no_changes"`, `"applied"`))
+	for name, test := range map[string]struct {
+		kind   result.Kind
+		status store.Status
+		change func(*testing.T, string)
+		want   store.Outcome
+	}{
+		"plan":                 {result.KindPlan, store.Succeeded, nil, store.Planned},
+		"drift":                {result.KindDrift, store.Succeeded, nil, store.Drifted},
+		"apply":                {result.KindPlan, store.Succeeded, asApply, store.Applied},
+		"failed":               {result.KindPlan, store.Failed, nil, store.DidFail},
+		"failed, no summary":   {result.KindPlan, store.Failed, remove("summary.json"), store.DidFail},
+		"interrupted":          {result.KindPlan, store.Interrupted, nil, store.WasInterrupted},
+		"running":              {result.KindPlan, store.Running, nil, store.IsRunning},
+		"blocked":              {result.KindPlan, "blocked", nil, store.WasBlocked},
+		"no record":            {result.KindPlan, store.Succeeded, remove("run.json"), store.Unknown},
+		"half a record":        {result.KindPlan, store.Succeeded, replace("run.json", "\n}", ""), store.Unknown},
+		"new status":           {result.KindPlan, "superseded", nil, store.Unknown},
+		"new kind":             {result.KindPlan, store.Succeeded, replace("run.json", `"plan"`, `"import"`), store.Unknown},
+		"another run's record": {result.KindPlan, store.Succeeded, replace("run.json", "20261226T140312Z-plan", "20261226T140312Z-plan-2"), store.Unknown},
+		"no end":               {result.KindPlan, store.Succeeded, replace("run.json", `"ended_at"`, `"other"`), store.Unknown},
+		"no summary":           {result.KindPlan, store.Succeeded, remove("summary.json"), store.Unknown},
+		"half a summary":       {result.KindPlan, store.Succeeded, replace("summary.json", "\n}", ""), store.Unknown},
+		"newer summary":        {result.KindPlan, store.Succeeded, replace("summary.json", `"schema": 1`, `"schema": 2`), store.Unknown},
+		"another run's":        {result.KindPlan, store.Succeeded, replace("summary.json", "20261226T140312Z-plan", "20261226T140312Z-plan-2"), store.Unknown},
+		"incomplete":           {result.KindPlan, store.Succeeded, replace("summary.json", `"complete"`, `"incomplete"`), store.Unknown},
+		"new result":           {result.KindPlan, store.Succeeded, replace("summary.json", `"complete"`, `"mostly"`), store.Unknown},
+		"new unit status":      {result.KindPlan, store.Succeeded, replace("summary.json", `"changes"`, `"skipped"`), store.Unknown},
+		"failed unit":          {result.KindPlan, store.Succeeded, replace("summary.json", `"changes"`, `"failed"`), store.Unknown},
+		"changes not counted":  {result.KindPlan, store.Succeeded, replace("summary.json", `"destroy": 1`, `"destroy": 0`), store.Unknown},
+		"counts missing":       {result.KindPlan, store.Succeeded, replace("summary.json", `"counts"`, `"other"`), store.Unknown},
+		"negative counts":      {result.KindPlan, store.Succeeded, replace("summary.json", `"destroy": 1`, `"destroy": -1`), store.Unknown},
+		"clean with changes":   {result.KindDrift, store.Succeeded, replace("summary.json", `"drifted"`, `"clean"`), store.Unknown},
+		"drift not drifted":    {result.KindDrift, store.Succeeded, replace("summary.json", `"drifted"`, `"complete"`), store.Unknown},
+		"no units":             {result.KindPlan, store.Succeeded, replace("summary.json", `"units"`, `"other"`), store.Unknown},
+		"apply not applied": {result.KindPlan, store.Succeeded, both(asApply, replace("summary.json", `"applied"`, `"no_changes"`)),
+			store.Unknown},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			run := planned(t, root, test.kind, test.status)
+			if test.change != nil {
+				test.change(t, run.Dir)
+			}
+			runs, total, err := store.ListRuns(root, 10)
+			if err != nil || total != 1 || len(runs) != 1 {
+				t.Fatalf("got %v, %d, %v", runs, total, err)
+			}
+			if got := runs[0].Outcome(); got != test.want {
+				t.Errorf("got %s, want %s (%s)", got, test.want, runs[0].Problem)
+			}
+			if (test.want == store.Unknown) != (runs[0].Problem != "") {
+				t.Errorf("got problem %q", runs[0].Problem)
+			}
+			// Nothing can be sorted or shown without a time.
+			if !runs[0].StartedAt.Equal(start) {
+				t.Errorf("started at %v", runs[0].StartedAt)
+			}
+			if one, err := store.ReadRun(root, run.ID); err != nil || one.Outcome() != test.want {
+				t.Errorf("got %v, %v", one, err)
+			}
+		})
+	}
+}
+
+func TestListRunsNewestFirst(t *testing.T) {
+	root := t.TempDir()
+	if runs, total, err := store.ListRuns(root, 10); err != nil || len(runs) != 0 || total != 0 {
+		t.Errorf("before the first run: %v, %d, %v", runs, total, err)
+	}
+	if _, _, err := store.ListRuns(filepath.Join(root, "missing"), 10); err == nil {
+		t.Error("a missing results directory looks like one without runs")
+	}
+	for i := range 11 {
+		if _, err := store.Start(root, result.KindPlan, "", nil, start.Add(time.Duration(i/10)*time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Neither is a run.
+	for _, name := range []string{"lost+found", "20261226T140312Z-<b>"} {
+		if err := os.Mkdir(filepath.Join(root, "runs", name), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runs, total, err := store.ListRuns(root, 3)
+	if err != nil || total != 11 {
+		t.Fatalf("got %d, %v", total, err)
+	}
+	var ids []string
+	for _, run := range runs {
+		ids = append(ids, run.ID)
+	}
+	if got := strings.Join(ids, " "); got != "20261226T150312Z-plan 20261226T140312Z-plan-10 20261226T140312Z-plan-9" {
+		t.Errorf("got %s", got)
+	}
+}
+
+// Run IDs and unit names can come from a URL and from a pull request.
+func TestReadStaysInRun(t *testing.T) {
+	root := t.TempDir()
+	run := planned(t, root, result.KindPlan, store.Succeeded)
+	secret := filepath.Join(root, "secret.txt")
+	if err := os.WriteFile(secret, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"", ".", "..", "../runs/" + run.ID, run.ID + "/", run.ID + "/private", "/etc", run.ID + "\x00",
+		"20261226T140312Z-plan-9", strings.Repeat("x", 5000)} {
+		if _, err := store.ReadRun(root, id); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("%q: got %v", id, err)
+		}
+	}
+	saved, err := store.ReadRun(root, run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if text, cut, err := saved.PlanText("app/api", 100); text != "the plan" || cut || err != nil {
+		t.Errorf("got %q, %v, %v", text, cut, err)
+	}
+	if text, cut, err := saved.PlanText("app/api", 3); text != "the" || !cut || err != nil {
+		t.Errorf("got %q, %v, %v", text, cut, err)
+	}
+	if err := os.Symlink(secret, filepath.Join(run.Dir, "private/plans/link.txt")); err != nil {
+		t.Fatal(err)
+	}
+	for _, unit := range []string{"", "..", "../../../../secret", "/etc/passwd", "../plans/network", "link", "missing", "a\x00b"} {
+		if text, _, err := saved.PlanText(unit, 100); err == nil {
+			t.Errorf("%q: got %q", unit, text)
+		}
+	}
+	if err := run.Discard(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ReadRun(root, run.ID); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("a deleted run: got %v", err)
+	}
+	if saved.Exists() {
+		t.Error("a deleted run exists")
+	}
+}
+
+func TestServerStatus(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "results")
+	if status, err := store.ReadServerStatus(root); status != nil || err != nil {
+		t.Errorf("without a server: %v, %v", status, err)
+	}
+	want := store.ServerStatus{Repo: "example/infrastructure", Branch: "main", PolledAt: start,
+		PullRequests: []store.OpenPullRequest{{Number: 7, Title: "Add <b>", Head: "abc"}, {Number: 8, Title: "Fork", Head: "def", Skipped: "fork"}}}
+	if err := store.SaveServerStatus(root, want); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.ReadServerStatus(root)
+	if err != nil || got.Repo != want.Repo || !got.PolledAt.Equal(start) || len(got.PullRequests) != 2 || got.PullRequests[0] != want.PullRequests[0] {
+		t.Errorf("got %+v, %v", got, err)
+	}
+	for _, damaged := range []string{"{", `{"schema": 2}`} {
+		if err := os.WriteFile(filepath.Join(root, "status.json"), []byte(damaged), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if status, err := store.ReadServerStatus(root); status != nil || err == nil {
+			t.Errorf("%s: got %v, %v", damaged, status, err)
+		}
+	}
+}

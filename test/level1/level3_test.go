@@ -5,6 +5,9 @@ package level1
 import (
 	"crypto/rand"
 	"encoding/json"
+	"html"
+	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -40,6 +43,10 @@ func TestServe(t *testing.T) {
 		t.Fatal(err)
 	}
 	hub.Push(t)
+	// The UI container mounts this directory, so it must exist before the server creates it.
+	if err := os.Mkdir("/data/results", 0o700); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile("/secrets/ready", nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -133,6 +140,8 @@ func TestServe(t *testing.T) {
 		t.Errorf("the first commit has %d checks, want 1", len(hub.Checks(first)))
 	}
 
+	checkUI(t, hub, first, commit)
+
 	received := hub.Received()
 	for _, private := range []string{
 		marker, "fails to plan on purpose", "terraform_data", "random_", "database_password", "mock-", "PRIVATE KEY",
@@ -149,6 +158,59 @@ func TestServe(t *testing.T) {
 	// The cache is on the volume, or every plan would download the providers again.
 	if cached, err := os.ReadDir("/data/cache/providers"); err != nil || len(cached) == 0 {
 		t.Errorf("no providers were cached: %v", err)
+	}
+}
+
+// checkUI opens the links that GitHub got in the private UI, which test/level3.sh runs in another container.
+func checkUI(t *testing.T, hub *github.Server, commits ...string) {
+	t.Helper()
+	const public = "https://gruntled.example.invalid"
+	open := func(method, link string) (int, string) {
+		t.Helper()
+		path, found := strings.CutPrefix(link, public)
+		if !found {
+			t.Fatalf("%s doesn't lead to the UI", link)
+		}
+		request, err := http.NewRequest(method, "http://ui:8080"+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// This is what a reverse proxy passes on.
+		request.Host = strings.TrimPrefix(public, "https://")
+		response, err := http.DefaultClient.Do(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = response.Body.Close() }()
+		body, err := io.ReadAll(response.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return response.StatusCode, html.UnescapeString(string(body))
+	}
+	expect := func(link string, parts ...string) {
+		t.Helper()
+		code, page := open(http.MethodGet, link)
+		if code != http.StatusOK {
+			t.Errorf("%s: got %d", link, code)
+		}
+		for _, part := range parts {
+			if !strings.Contains(page, part) {
+				t.Errorf("%s: %q is missing from:\n%s", link, part, page)
+			}
+		}
+	}
+	t.Log("the private UI")
+	for _, commit := range commits {
+		expect(hub.Checks(commit)[0].DetailsURL, "units with no changes")
+	}
+	expect(hub.Checks(commits[0])[0].DetailsURL, github.Title(1), "Low risk:", "terraform_data", "will be created", "To create")
+	failed := public + "/runs/" + filepath.Base(runs(t, "pr2")[0])
+	expect(failed, "The plan failed:", "fails to plan on purpose", marker, "What Terragrunt and OpenTofu printed")
+	expect(public+"/", github.Repo[strings.Index(github.Repo, "/")+1:], "#2 has no complete plan", "Open pull requests", github.Title(4), "Recent runs")
+	expect(public+"/runs?kind=PR+plan&result=Failed", "Showing 2 of ")
+	if code, _ := open(http.MethodPost, failed); code != http.StatusMethodNotAllowed {
+		t.Errorf("got %d for a POST", code)
 	}
 }
 

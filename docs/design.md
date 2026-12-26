@@ -2,8 +2,8 @@
 
 A private GitOps runner for Terragrunt and OpenTofu.
 
-Status: agreed design, being built in the order of section 12. First versions of `gruntled plan`, `gruntled drift` and
-`gruntled serve` exist. Date: 2026-12-26.
+Status: agreed design, being built in the order of section 12. First versions of `gruntled plan`, `gruntled drift`,
+`gruntled serve` and `gruntled ui` exist. Date: 2026-12-26.
 
 ## 1. Summary
 
@@ -118,7 +118,7 @@ Both containers use the same image.
 
 ```
 /data/results/runs/<run-id>/       run.json, summary.json, private/
-/data/results/status.json          queue, last poll, last apply, drift
+/data/results/status.json          what the UI can't learn from runs, see section 6
 /data/work/repo.git                bare clone
 /data/work/apply/                  apply checkout, kept until the run is resolved
 /data/work/plan/                   plan checkout, replaced each run
@@ -142,7 +142,8 @@ Scratch files are deleted after success, failure and an interrupt (SIGINT, SIGTE
 SIGKILL or a power cut. Memory-backed scratch limits that to the life of the container, but on a laptop the plan JSON stays
 on disk until someone deletes it.
 
-Mount only `/data/results` into the UI container.
+Mount only `/data/results` into the UI container, read-only. Both containers use the same user, because only the owner can read
+the results. If an init container or a volume subpath is used for the mount, `/data/results` must exist before the UI starts.
 
 The server stops with an error if the work directory has a `repo.git`, `plan` or `last-problem.txt`, but no `.gruntled`,
 because it would delete someone else's files.
@@ -185,7 +186,7 @@ published, without another build. Pull requests run every step except publishing
 | `reason` | Keeps the public reason of an error apart from its private details |
 | `git` | Reads the commit that is checked out, fetches commits and checks out merges |
 | `result` | Classifies units, counts changes, sets the risk level, builds the public summary |
-| `store` | Writes and prunes run directories, and owns their layout |
+| `store` | Writes, reads and prunes run directories, and owns their layout. It decides whether a saved run can be believed |
 | `run` | Carries out a run: scratch files, Terragrunt, classification, saving and the run's status |
 | `forge` | Interface plus the GitHub implementation |
 | `queue` | Ordering, replacement, retries and shutdown |
@@ -473,7 +474,45 @@ private/log.txt              full Terragrunt log
 ### `run.json`
 
 Holds the run's kind, commit, attempt number, start and end times, status and the lock identity used. A PR run also has
-`pr`, `head` with the full hash of the PR's commit, and `posted_at` once GitHub has the result. Plans take no lock, so theirs has no lock identity. Status is `running`, `succeeded`, `failed`, `interrupted` or `blocked`. A drift check that finds drift has `succeeded`. Files are written to a temporary name and then renamed, so the UI never reads half a file.
+`pr`, the PR's `title`, `head` with the full hash of the PR's commit, and `posted_at` once GitHub has the result. Plans take no lock, so theirs has no lock identity. Status is `running`, `succeeded`, `failed`, `interrupted` or `blocked`. A drift check that finds drift has `succeeded`. Files are written to a temporary name and then renamed, so the UI never reads half a file.
+
+### `status.json`
+
+The UI container can't reach GitHub, so the server saves what it learns there after every successful poll:
+
+```json
+{
+  "schema": 1,
+  "repo": "owner/name",
+  "branch": "main",
+  "polled_at": "2026-12-26T14:06:00Z",
+  "pull_requests": [
+    { "number": 189, "title": "Add a rule", "head": "c15c54e..." },
+    { "number": 190, "title": "From a fork", "head": "7be10d2...", "skipped": "fork" }
+  ],
+  "blocked": { "since": "2026-12-25T20:52:00Z", "units": ["infrastructure/dns"] },
+  "next_drift_check": "2026-12-26T22:24:00Z"
+}
+```
+
+- `skipped` says why a PR is never planned: `fork` or `other_branch`.
+- `blocked` is there only while applies are blocked, and `next_drift_check` only with a drift schedule. The UI shows both, but
+  the server doesn't write them until those features exist.
+- The last apply and the last drift check aren't in it, because the runs themselves say more.
+
+### Reading results
+
+Runs are read while they are written and deleted, and by versions that didn't write them. So a run is shown as planned, applied,
+clean or drifted only if all of this is true:
+
+- `run.json` names this run and a known kind, says `succeeded` and has an end.
+- `summary.json` names the same run and kind and has a known schema.
+- Every unit has a known status that means success, with counts that fit it.
+- The result is the one that these units lead to.
+
+Otherwise the run is failed, interrupted, blocked or running if `run.json` says so, and unknown if not. The page says what is wrong
+with an unknown run. A run that says `running` although a newer one has started is shown as not finished. A plan is compared with
+the newest commit of its PR, so the plan of an older commit never stands for the PR.
 
 ## 7. GitHub output
 
@@ -517,10 +556,24 @@ Applies post a check on the `main` commit. Failed units never include the error 
 | A same-repo PR runs malicious code | Only collaborators and bots can push branches; Renovate's 3-day release age | A bad provider version runs with real credentials during a plan |
 | Terragrunt reads the GitHub App key | The child process gets only the Terragrunt secrets | Same user and container, so malicious code could still read the file |
 | UI is compromised | No credentials, read-only results, no write endpoints | Stored plans can be read |
+| Private data reaches the UI's log | It logs only its address and fixed texts about its configuration and the results directory. Never requests, run IDs, unit names, plans or error texts | Names of environment variables that look like credentials |
+| A website points its own name at a UI on localhost, and reads it through the reader's browser | The UI answers only to `localhost`, IP addresses and the host in `GRUNTLED_PUBLIC_URL` | None known |
 | Someone reaches the UI directly | Published only on localhost, or restricted to the proxy by a NetworkPolicy | The UI has no login of its own, so exposing its port exposes every plan |
 | Plan text contains HTML | All output is escaped and a strict content security policy is set | None known |
+| Plan text hides or reorders something with invisible or right-to-left characters | They are shown as codes, such as `<U+202E>` | Letters that look alike |
+| A URL or a unit name leads to another file | Run IDs must match a strict pattern, and files are opened only inside the run's own directory | None known |
 | State bucket is exposed | OpenTofu state encryption | Anyone with the passphrase can read the state |
 | The volume is read | Saved plans and plan JSON stay in memory-backed storage | Readable plans are on the volume. So is any `errored.tfstate`, in plain text until phase 3 turns encryption on |
+
+### Access the UI doesn't need
+
+`gruntled ui` never writes, starts no other program and connects to nothing. It still checks what it was given when it starts:
+
+| It finds | Response |
+|---|---|
+| Anything in `GRUNTLED_SECRETS_DIR` | It refuses to start and says why, because only a wrong mount can cause this |
+| Environment variables that look like credentials | A warning in the log with their names. On a laptop this is normal |
+| A results directory that it could write to | A warning in the log. On a laptop, the reader usually owns the directory |
 
 ### Secrets
 
@@ -588,7 +641,8 @@ All variables use the `GRUNTLED_` prefix.
 | `WORKING_DIR` | `infrastructure` | Where Terragrunt runs |
 | `INFRA_PATHS` | `root.hcl,infrastructure/**` | Paths that trigger runs |
 | `POLL_INTERVAL` | `1m` | GitHub polling |
-| `PUBLIC_URL` | required | Base URL for links |
+| `PUBLIC_URL` | required by `serve` | Base URL for links. `ui` answers to this host too, see section 8, and doesn't work under a path |
+| `UI_ADDRESS` | `127.0.0.1:8080`, or `:8080` in the image | Where `gruntled ui` listens |
 | `APPLY_ON_PUSH` | `false` | Apply when `main` changes |
 | `APPLY_SCHEDULE` | empty | Cron schedule for full applies |
 | `DRIFT_SCHEDULE` | empty | Cron schedule for drift checks |
@@ -626,6 +680,7 @@ The latest run for each open PR is always kept.
 | `gruntled plan` | 0 when every unit planned, 1 otherwise |
 | `gruntled apply` | 0 when every unit applied, 1 otherwise |
 | `gruntled drift` | 0 clean, 2 drifted, 1 incomplete |
+| `gruntled ui` | 0 when stopped by a signal, 1 if it can't start |
 | `gruntled version` | 0 when gruntled, Terragrunt and OpenTofu all gave a version, 1 otherwise |
 
 Wrong arguments, an interrupt and any other error also exit 1. Only a run whose status is `succeeded` can exit 0 or 2. `drift` prints its result above the risk level.
@@ -649,7 +704,22 @@ The approved mocks are in [ui/](ui/README.md). Follow their layout, wording and 
 2. **Run:** summary table, then each unit's plan or error, with destroys and replaces first.
 3. **Runs:** all runs, filtered by kind and result.
 
-Pages are rendered on the server from the result files. There are no actions.
+Pages are rendered on the server from the result files. There are no actions: anything but GET and HEAD is refused.
+`/healthz` answers 200 if the results can be read, and 503 if not.
+
+What the pages do where the mocks leave it open, or show something that isn't saved:
+
+- The top of the overview shows, in this order: blocked applies, a last apply that didn't succeed, the last drift check, or the
+  last apply if no drift check has run since. If it knows none of these, it says so.
+- Units are grouped by directory. A directory that lies next to units, such as `services/dhcp`, belongs to its parent's group.
+- Failed and unknown units come first, then blocked ones, then destroys and forgets, replacements, updates, and creates.
+- The other change kinds, such as forget and import, are shown when there are any.
+- A PR with a plan that isn't complete needs attention too, because its risk is high.
+- A run that isn't complete also shows the end of its private log.
+- A provisional unit doesn't name the unit it depends on, and a PR's run doesn't name the commit of `main` it was merged into.
+- One plan or error is shown up to 1 MiB, and a page up to 16 MiB of them. The page says when something is left out.
+- The newest 1,000 runs are listed. Older ones still open from their links.
+- Times are in the time zone that `TZ` names, or UTC.
 
 ### Stack
 
@@ -659,7 +729,13 @@ Pages are rendered on the server from the result files. There are no actions.
 - The stylesheet, script, icons and Geist fonts are embedded in the binary. Pages load nothing from other hosts.
 - Light and dark themes follow the system until the reader picks one. Every page works at phone width.
 
-The mocks were built with the Node version of Tailwind. The standalone program still has to be tried with the copied Basecoat CSS.
+`internal/ui/build-css.sh` downloads a fixed version of the standalone program, checks its checksum before every use and builds
+the stylesheet. It has checksums for Linux and macOS on both architectures. The stylesheet is committed, so `go build` alone gives
+a complete binary, and neither the image nor a release build downloads Tailwind. CI builds it again and fails if it differs. From
+the mocks, the standalone program builds exactly the same stylesheet as the Node version.
+
+`internal/ui/css/basecoat` holds unchanged copies from Basecoat 1.5.2, and `internal/ui/icons` from Lucide 1.96.0. The licences of
+everything included are embedded as well and served at `/assets/licenses.txt`.
 
 A JavaScript framework such as React or Svelte would add a Node build and a JSON API to pages that mostly show finished results. Reconsider one if the UI needs live logs or much more interaction.
 
