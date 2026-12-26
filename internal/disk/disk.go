@@ -1,7 +1,12 @@
-// Package disk says how much space is left.
+// Package disk says how much space is left, and frees it.
 package disk
 
-import "syscall"
+import (
+	"io/fs"
+	"os"
+	"path/filepath"
+	"syscall"
+)
 
 // Low is the free space in bytes below which a volume counts as full.
 const Low = 1 << 20
@@ -18,4 +23,19 @@ var Free = func(dir string) (uint64, error) {
 		return 0, nil
 	}
 	return stat.Bavail * uint64(stat.Bsize), nil
+}
+
+// RemoveAll deletes a directory and everything in it, like os.RemoveAll, but also when directories in it are read-only.
+// Those can be part of a module that was downloaded, and only root can delete what is in them.
+func RemoveAll(path string) error {
+	if os.RemoveAll(path) == nil {
+		return nil
+	}
+	_ = filepath.WalkDir(path, func(path string, entry fs.DirEntry, _ error) error {
+		if entry != nil && entry.IsDir() {
+			_ = os.Chmod(path, 0o700)
+		}
+		return nil
+	})
+	return os.RemoveAll(path)
 }

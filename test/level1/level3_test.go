@@ -142,6 +142,10 @@ func TestServe(t *testing.T) {
 			t.Errorf("GitHub received %q", private)
 		}
 	}
+	// The downloads are on the volume too, so they must not build up.
+	if left, err := filepath.Glob("/data/work/plan/infrastructure/.terragrunt-cache/gruntled-*"); err != nil || len(left) > 0 {
+		t.Errorf("downloads were left behind: %v %v", left, err)
+	}
 	// The cache is on the volume, or every plan would download the providers again.
 	if cached, err := os.ReadDir("/data/cache/providers"); err != nil || len(cached) == 0 {
 		t.Errorf("no providers were cached: %v", err)

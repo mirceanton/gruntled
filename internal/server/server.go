@@ -18,8 +18,10 @@ import (
 	"github.com/mirceanton/gruntled/internal/git"
 	"github.com/mirceanton/gruntled/internal/process"
 	"github.com/mirceanton/gruntled/internal/reason"
+	"github.com/mirceanton/gruntled/internal/result"
 	"github.com/mirceanton/gruntled/internal/run"
 	"github.com/mirceanton/gruntled/internal/store"
+	"github.com/mirceanton/gruntled/internal/terragrunt"
 )
 
 const (
@@ -204,7 +206,7 @@ func (s *server) plan(ctx context.Context, pr store.PullRequest) error {
 	case ctx.Err() != nil:
 		return err
 	case errors.As(err, &unusable):
-		return errors.Join(reason.Wrap(unusable.Reason, err), run.Fail(ctx, config, unusable.Details))
+		return errors.Join(reason.Wrap(unusable.Reason, err), run.Fail(ctx, config, result.KindPlan, unusable.Details))
 	case errors.Is(err, git.ErrBranch):
 		s.postpone(pr, false)
 		return reason.Wrap("GRUNTLED_BRANCH can't be checked out", err)
@@ -219,7 +221,7 @@ func (s *server) plan(ctx context.Context, pr store.PullRequest) error {
 			return excused
 		}
 	}
-	if _, err = run.Plan(ctx, config); err != nil && ctx.Err() == nil {
+	if _, err = run.Execute(ctx, config, result.KindPlan); err != nil && ctx.Err() == nil {
 		s.postpone(pr, excused != nil)
 	}
 	return err
@@ -227,8 +229,14 @@ func (s *server) plan(ctx context.Context, pr store.PullRequest) error {
 
 // excuse returns why a plan may have failed for a reason that has nothing to do with the pull request, or nil.
 func (s *server) excuse(ctx context.Context, env []string, space *spaceWatch, failure error) error {
-	if process.Killed(failure) {
-		return reason.New("Terragrunt was killed")
+	switch {
+	case process.Killed(failure):
+		return reason.New("Terragrunt or git was killed")
+	// Neither has run anything from the pull request yet.
+	case errors.Is(failure, git.ErrSubmodules):
+		return reason.New("git can't read the checkout")
+	case errors.Is(failure, terragrunt.ErrStandIn):
+		return reason.New("GRUNTLED_SCRATCH_DIR can't be used")
 	}
 	if err := space.problem(); err != nil {
 		return err
@@ -246,7 +254,7 @@ func (s *server) failAttempt(ctx context.Context, pr store.PullRequest, config r
 	last := s.lastAttempt(pr)
 	s.postpone(pr, true)
 	if last {
-		return errors.Join(err, run.Fail(ctx, config, err.Error()))
+		return errors.Join(err, run.Fail(ctx, config, result.KindPlan, err.Error()))
 	}
 	return err
 }

@@ -77,6 +77,9 @@ func (c config) check(ctx context.Context, env []string) error {
 			return reason.New(volume.setting + " is full")
 		}
 	}
+	if err := terragrunt.CheckSettings(env); err != nil {
+		return reason.Wrap("a Terragrunt secret keeps units from being planned in full", err)
+	}
 	if _, err := terragrunt.ToolVersions(ctx, c.run.Scratch, env, io.Discard); err != nil {
 		return reason.Wrap("Terragrunt or OpenTofu can't be run", err)
 	}

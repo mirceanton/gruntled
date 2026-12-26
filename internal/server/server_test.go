@@ -20,6 +20,7 @@ import (
 
 	"github.com/mirceanton/gruntled/internal/disk"
 	"github.com/mirceanton/gruntled/internal/server"
+	"github.com/mirceanton/gruntled/internal/terragrunt"
 	"github.com/mirceanton/gruntled/test/github"
 )
 
@@ -31,6 +32,15 @@ const (
 	create    = `{"format_version": "1.2", "resource_changes": [{"change": {"actions": ["create"]}}]}`
 	destroy   = `{"format_version": "1.2", "resource_changes": [{"change": {"actions": ["delete"]}}]}`
 )
+
+// The stand-in for Terragrunt runs this test in place of OpenTofu, like Terragrunt runs gruntled.
+func TestMain(m *testing.M) {
+	if filepath.Base(os.Args[0]) == terragrunt.StandInName {
+		fmt.Fprintln(os.Stderr, terragrunt.StandIn(os.Args))
+		os.Exit(1)
+	}
+	os.Exit(m.Run())
+}
 
 // environment is a fake GitHub, a volume and secrets for one server. Real tools are replaced by the scripts in testdata,
 // which take each unit's plan from the checkout and write what they were given to calls.
@@ -338,6 +348,9 @@ func TestTerragruntEnvironment(t *testing.T) {
 	e := setUp(t)
 	e.secret(t, "TF_ENCRYPTION", "line one\nline two\n")
 	e.secret(t, "PATH", "/not/this")
+	// These would replace or hide what is planned.
+	e.secret(t, "TG_FILTER", "!./network")
+	e.secret(t, "TF_DATA_DIR", "/old")
 	// How Kubernetes mounts a secret.
 	write(t, filepath.Join(e.secrets, "terragrunt", "..data", "HIDDEN"), "not a variable")
 	if err := os.Symlink(filepath.Join("..data", "HIDDEN"), filepath.Join(e.secrets, "terragrunt", "LINKED")); err != nil {
@@ -357,10 +370,12 @@ func TestTerragruntEnvironment(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Two versions before the plan and again during it, the plan, finding the units and showing one plan.
-	if len(files) != 7 {
-		t.Errorf("got %d calls, want 7: %v", len(files), files)
+	// Two versions before the plan and again during it, the plan, the one that OpenTofu makes, finding the units and
+	// showing the plan.
+	if len(files) != 8 {
+		t.Errorf("got %d calls, want 8: %v", len(files), files)
 	}
+	standIns := 0
 	for _, file := range files {
 		data, err := os.ReadFile(file)
 		if err != nil {
@@ -373,6 +388,10 @@ func TestTerragruntEnvironment(t *testing.T) {
 			if name, _, ok := strings.Cut(line, "="); ok && !slices.Contains([]string{"PWD", "SHLVL", "_", "OLDPWD"}, name) {
 				names = append(names, name)
 			}
+		}
+		if marked := strings.Contains(got, "GRUNTLED_STAND_IN=1\n"); marked {
+			standIns++
+			names = slices.DeleteFunc(names, func(name string) bool { return name == "GRUNTLED_STAND_IN" })
 		}
 		slices.Sort(names)
 		want := []string{
@@ -391,6 +410,10 @@ func TestTerragruntEnvironment(t *testing.T) {
 			strings.Contains(got, "fake-installation-token") {
 			t.Errorf("%s got the App's credentials", filepath.Base(file))
 		}
+	}
+	// Terragrunt starts OpenTofu only through gruntled.
+	if standIns != 1 {
+		t.Errorf("%d calls came through gruntled, want 1", standIns)
 	}
 }
 
@@ -532,6 +555,106 @@ func TestLeftoversOfKilledGit(t *testing.T) {
 	}
 }
 
+// A plan that was killed can't delete what it downloaded, and part of that can be read-only.
+func TestDownloadsDoNotBuildUp(t *testing.T) {
+	e := setUp(t)
+	stop := e.start(t)
+	e.check(t, e.open(t, 1))
+	cache := filepath.Join(e.work, "plan", "infrastructure", ".terragrunt-cache")
+	for number := range 2 {
+		stop()
+		// What an earlier plan left.
+		module := filepath.Join(cache, "gruntled-1", "module")
+		write(t, filepath.Join(module, "file"), "")
+		if err := os.Chmod(module, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		commit := e.open(t, number+2)
+		stop = e.start(t)
+		if check := e.check(t, commit); check.Conclusion != "success" {
+			t.Errorf("got check %+v", check)
+		}
+		if exists(cache) {
+			t.Error("downloads were left behind")
+		}
+	}
+}
+
+// The server never fetches submodules, so nobody knows which units are in one.
+func TestSubmoduleIsUnknown(t *testing.T) {
+	e := setUp(t)
+	e.github.Checkout(t, "submodule")
+	for _, args := range [][]string{
+		{"config", "--file", ".gitmodules", "submodule.sub.path", "infrastructure/sub"},
+		{"config", "--file", ".gitmodules", "submodule.sub.url", "https://example.invalid/sub.git"},
+		{"update-index", "--add", "--cacheinfo", "160000," + strings.Repeat("a", 40) + ",infrastructure/sub"},
+	} {
+		if output, err := exec.Command("git", append([]string{"-C", e.github.Work}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("%v: %v\n%s", args, err, output)
+		}
+	}
+	// Without it, git add would remove the submodule from the index.
+	if err := os.Mkdir(filepath.Join(e.github.Work, "infrastructure", "sub"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	commit := e.github.Push(t)
+	e.github.SetPullRequest(1, commit)
+	e.start(t)
+	check := e.check(t, commit)
+	if check.Conclusion != "failure" || !strings.Contains(check.Output.Summary, "| `sub` | unknown | - |") ||
+		!strings.Contains(check.Output.Summary, "1 unit has no changes") {
+		t.Errorf("got check %+v", check)
+	}
+}
+
+// These come from the pull request, so it fails right away. What is wrong stays private.
+func TestProjectThatCannotBePlanned(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		// change breaks the project in the directory it is given.
+		change func(t *testing.T, project string)
+		want   string
+	}{
+		{"excludes file", func(t *testing.T, project string) {
+			write(t, filepath.Join(project, ".terragrunt-excludes"), "network")
+		}, ".terragrunt-excludes"},
+		{"unit and stack in one directory", func(t *testing.T, project string) {
+			write(t, filepath.Join(project, "network", "terragrunt.hcl"), "")
+			write(t, filepath.Join(project, "network", "terragrunt.stack.hcl"), "")
+		}, "contains both"},
+		{"no place for downloads", func(t *testing.T, project string) {
+			write(t, filepath.Join(project, ".terragrunt-cache"), "")
+		}, "directory for downloads"},
+		{"link to itself", func(t *testing.T, project string) {
+			if err := errors.Join(os.RemoveAll(project), os.Symlink(filepath.Base(project), project)); err != nil {
+				t.Fatal(err)
+			}
+		}, "working directory can't be read"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			e := setUp(t)
+			e.github.Checkout(t, "broken")
+			test.change(t, filepath.Join(e.github.Work, "infrastructure"))
+			commit := e.github.Push(t)
+			e.github.SetPullRequest(1, commit)
+			e.start(t)
+			if check := e.check(t, commit); check.Conclusion != "failure" || strings.Contains(check.Output.Summary, test.want) {
+				t.Errorf("got check %+v", check)
+			}
+			if log := e.log.String(); strings.Contains(log, "could not update") || strings.Contains(log, test.want) {
+				t.Errorf("it was tried again, or the log says why:\n%s", log)
+			}
+			logs, err := filepath.Glob(filepath.Join(e.results, "runs", "*", "private", "log.txt"))
+			if err != nil || len(logs) != 1 {
+				t.Fatalf("got logs %v and error %v", logs, err)
+			}
+			if log, err := os.ReadFile(logs[0]); err != nil || !strings.Contains(string(log), test.want) {
+				t.Errorf("the private log doesn't say why: %q %v", log, err)
+			}
+		})
+	}
+}
+
 // Docker kills a container after 10 seconds.
 func TestStopsWhileGitIsStalled(t *testing.T) {
 	e := setUp(t)
@@ -661,6 +784,16 @@ func TestLocalProblemsAreRetried(t *testing.T) {
 			return repair
 		}
 	}
+	secret := func(name, value string) func(*testing.T, *environment) func() {
+		return func(t *testing.T, e *environment) func() {
+			e.secret(t, name, value)
+			return func() {
+				if err := os.Remove(filepath.Join(e.secrets, "terragrunt", name)); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+	}
 	missing := func(tool string) func(*testing.T, *environment) func() {
 		return func(t *testing.T, e *environment) func() {
 			path := filepath.Join(filepath.Dir(e.work), "bin", tool)
@@ -689,6 +822,8 @@ func TestLocalProblemsAreRetried(t *testing.T) {
 		{"cache", unusable(func(e *environment) string { return filepath.Join(filepath.Dir(e.work), "cache") })},
 		{"terragrunt", missing("terragrunt")},
 		{"tofu", missing("tofu")},
+		{"setting for unit files", secret("TG_CONFIG", "other.hcl")},
+		{"setting for part of a plan", secret("TF_CLI_ARGS_plan", "-target=a.b")},
 		{"full volume", func(t *testing.T, e *environment) func() {
 			fill(t, func(string) bool { return true })
 			return func() { fill(t, func(string) bool { return false }) }
@@ -758,7 +893,15 @@ func TestProblemsDuringAPlan(t *testing.T) {
 	}{
 		{"git was killed", shim("worktree add", "kill -9 $$"), ""},
 		{"a child of git was killed", shim("worktree add", "exit 137"), ""},
+		{"git can't list submodules", shim("ls-files --stage", "echo fatal: "+marker+" >&2; exit 128"), ""},
+		{"git was killed while listing submodules", shim("ls-files --stage", "kill -9 $$"), ""},
 		{"Terragrunt was killed", nothing, "kill -9 $$"},
+		{"no stand-in for OpenTofu", func(t *testing.T, e *environment) {
+			// Only a run has a directory there, and this takes the place of the one for the stand-in.
+			write(t, filepath.Join(e.calls, "version"), fmt.Sprintf(
+				"if [ -e %q ]; then for run in %q/*-pr1; do [ ! -d \"$run\" ] || mkdir \"$run/bin\"; done; fi",
+				filepath.Join(e.calls, "broken"), filepath.Join(filepath.Dir(e.work), "scratch")))
+		}, ""},
 		{"the volume filled up", func(t *testing.T, e *environment) {
 			fill(t, func(string) bool { return exists(filepath.Join(e.calls, "full")) })
 		}, `touch "$calls/full"; sleep 0.2; rm "$calls/full"; exit 1`},

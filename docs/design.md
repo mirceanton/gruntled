@@ -2,7 +2,7 @@
 
 A private GitOps runner for Terragrunt and OpenTofu.
 
-Status: agreed design, being built in the order of section 12. First versions of `gruntled plan` and
+Status: agreed design, being built in the order of section 12. First versions of `gruntled plan`, `gruntled drift` and
 `gruntled serve` exist. Date: 2026-12-26.
 
 ## 1. Summary
@@ -80,6 +80,10 @@ Tested locally with Terragrunt 1.2.0 and OpenTofu 1.13.2, using throwaway units 
 | With plan encryption on, saved plans are encrypted but `--json-out-dir` files are **plain text** | Write JSON to memory-backed storage and delete it after counting |
 | When a state save fails, `errored.tfstate` is written inside `.terragrunt-cache` | Look for it after every apply, before any cleanup |
 | With state encryption on, `errored.tfstate` is encrypted too | It can safely stay on the volume until recovery |
+| Filter files, exclude files and many variables hide units from both `run --all` and `find` | Remove those settings, and look for units on disk too |
+| A plan made with `-target`, `-exclude` or `-refresh=false` has the same JSON as a full one | Check the arguments OpenTofu is given |
+| Terragrunt and OpenTofu keep using their copy of a remote module after it changes, unless it is pinned to another version | Download sources again in every run |
+| `--source-update` deletes everything in a unit's cache, including `errored.tfstate` and the state of a unit without a backend | Never use it. Use a new download directory |
 | A dependent unit was planned with a mock value, and the report didn't say so | Mark dependents of changed units as provisional |
 
 **Not tested yet:** locking and encryption on R2, and signal behaviour with real providers.
@@ -126,11 +130,15 @@ Both containers use the same image.
 /scratch/<run-id>/                 saved plans and plan JSON
 ```
 
+A run also creates `.terragrunt-cache/gruntled-*` in the working directory for downloads, and deletes it like its scratch files.
+It isn't in scratch, because modules and providers can be too large for memory. If the server is killed, it stays in the plan
+checkout until the next plan replaces that.
+
 The image sets `GRUNTLED_RESULTS_DIR=/data/results` and `GRUNTLED_SCRATCH_DIR=/scratch`. Without them, the CLI saves results
 in `$XDG_STATE_HOME/gruntled`, or `~/.local/state/gruntled`, and uses the system's temporary directory for scratch. Only the
 owner can read run directories (0700) and their files (0600).
 
-Scratch files are deleted after success, failure and an interrupt (SIGINT, SIGTERM or SIGHUP). Nothing can delete them after
+Scratch files are deleted after success, failure and an interrupt (SIGINT, SIGTERM, SIGHUP or SIGQUIT). Nothing can delete them after
 SIGKILL or a power cut. Memory-backed scratch limits that to the life of the container, but on a laptop the plan JSON stays
 on disk until someone deletes it.
 
@@ -173,7 +181,7 @@ published, without another build. Pull requests run every step except publishing
 |---|---|
 | `terragrunt` | Runs commands, reads the report, plan JSON and dependency graph |
 | `process` | Runs commands so that nothing they start outlives them |
-| `disk` | Says how much space is left |
+| `disk` | Says how much space is left, and deletes directories even if they are read-only |
 | `reason` | Keeps the public reason of an error apart from its private details |
 | `git` | Reads the commit that is checked out, fetches commits and checks out merges |
 | `result` | Classifies units, counts changes, sets the risk level, builds the public summary |
@@ -231,7 +239,8 @@ Comparing `main` with the *last successful apply*, not the previous commit, mean
 3. Run:
 
    ```
-   terragrunt run --all \
+   terragrunt run --all --no-filters-file --tf-path /scratch/<id>/bin/tofu \
+     --download-dir <working directory>/.terragrunt-cache/gruntled-<random> \
      --out-dir /scratch/<id>/plans --json-out-dir /scratch/<id>/json \
      --report-file /scratch/<id>/report.json --report-format json \
      -- plan -lock=false
@@ -243,7 +252,8 @@ Comparing `main` with the *last successful apply*, not the previous commit, mean
 6. Save `tofu show -no-color` output for each unit in the private bundle. Run `tofu` itself, because `terragrunt show`
    refuses a plan made with mock outputs. It doesn't read the unit's code, so plan encryption must be set through
    `TF_ENCRYPTION`. If the plan of a unit that succeeded can't be shown, the unit is `unknown`.
-7. Delete `/scratch/<id>`, including after a failure.
+   A unit whose plan isn't full is `unknown` too, see below.
+7. Delete `/scratch/<id>` and the download directory, including after a failure.
 8. Write `summary.json`, then update the check and comment.
 
 A commit is planned once. The run records on disk say which commits are done, so a restart repeats nothing except an
@@ -253,14 +263,17 @@ A plan can also fail because of the server. The two are told apart without looki
 some of them:
 
 - **Before each plan**, the server checks itself with nothing from the PR: it writes to its directories, looks for at least
-  1 MiB of free space on each volume and runs the tools. If that fails, no run is recorded and the next poll tries again,
-  for as long as it takes. The same goes for secrets that can't be read.
+  1 MiB of free space on each volume and runs the tools. It also looks for Terragrunt secrets that keep every plan from
+  being full, such as `TF_CLI_ARGS_plan` with `-target`, or `TG_CONFIG` with another file name. If any of this fails, no
+  run is recorded and the next poll tries again, for as long as it takes. The same goes for secrets that can't be read.
 - **When a checkout fails**, git's exit code says whether it, or a process it started, was killed. Otherwise the server
   looks for damage in its clone, checks out `main` alone and compares the size of the PR's files with the free space. If
   all of that is fine, the PR is to blame, for example because of a file name that is too long.
   If `main` alone fails, no PR is to blame, so the commit is tried again for as long as it takes.
 - **When a plan doesn't cover every unit**, the server may be to blame if Terragrunt was killed, a volume ran out of space
-  during the plan, or the server's check of itself fails now. If not, the PR is to blame.
+  during the plan, or the server's check of itself fails now. The same goes if git can't list the checkout's submodules or
+  `gruntled` can't be put in place of OpenTofu, because nothing from the PR has run by then. If not, the PR is to blame,
+  for example because of a `.terragrunt-excludes` file.
 - If the PR is to blame, the run fails and is posted, and isn't repeated.
 - If the server may be to blame, no run is recorded and the commit is tried again. A PR can cause these problems too, for
   example with a huge file, so a commit gets 5 attempts. The waits between them start at the poll interval and double, up
@@ -270,6 +283,62 @@ If OpenTofu is killed but Terragrunt isn't, Terragrunt reports a failed unit, an
 
 A fetch stops when nothing arrives for 30 seconds, and in any case after 5 minutes. Before each fetch, the server removes
 what a git that was killed left in its clone, such as lock files. After a failure it replaces a clone that is damaged.
+
+#### Full coverage
+
+Every run covers every unit, from its current sources, and every unit's plan covers all of it. This holds for plans and drift
+checks alike, because Terragrunt and OpenTofu say nothing about what they left out.
+
+**Units.** Terragrunt can leave units out of both its report and `terragrunt find`, so nothing looks missing.
+
+| Setting | What happens |
+|---|---|
+| `TG_*` and `TERRAGRUNT_*` variables that select units, such as `TG_FILTER`, `TG_QUEUE_EXCLUDE_DIR` or `TG_WORKING_DIR`, including deprecated and hidden ones | Not passed to Terragrunt |
+| `TG_NO_STACK_GENERATE`, which hides the units of a stack | Not passed to Terragrunt |
+| A `.terragrunt-filters` file | Ignored, through `--no-filters-file` |
+| A `.terragrunt-excludes` file in the working directory | The run stops with an error, because `find` can't ignore it |
+| An `exclude` block that applies to plans | The report says `excluded`, so the unit is `unknown` |
+| `TG_CONFIG` with another name for unit files | The run stops with an error, because `gruntled` doesn't look for such units |
+| A unit or stack file that Terragrunt skips: `terragrunt.hcl.json`, `terragrunt.stack.hcl.json`, or a name with upper case letters | The directory is `unknown` |
+| A link to a directory with unit or stack files, at any depth and through any further links | `unknown`, even with Terragrunt's `symlinks` experiment |
+| A link that can't be followed, or that leads to more than 100,000 files | `unknown` |
+| A submodule that isn't checked out, in the working directory or behind a link, including nested ones | `unknown` |
+| A working directory in such a submodule | The run stops with an error |
+| A stack that generates a directory without a unit or stack file, which `no_validation` allows | The directory is `unknown` |
+| Anything else | The unit or stack is `unknown`: `gruntled` looks for their files itself and compares |
+
+The private error text of each `unknown` says why. The name of a link is published only if it leads to a unit or a stack
+itself. Otherwise the directory that contains the link is `unknown`, even if it is a unit with a valid plan, and only the
+private error text names the link. Other paths don't appear in public errors either. Links to directories without unit or
+stack files, such as shared modules, have no effect. Like Terragrunt, `gruntled` doesn't look inside `.git`, `.terraform` and
+`.terragrunt-cache`. It finds submodules in Git's index. If Git can't read a repo that has a `.gitmodules` file, the run
+stops with an error. Files that a sparse checkout leaves out aren't noticed.
+
+The server doesn't fetch submodules. So if a repo has one in the working directory, it is always `unknown` and no plan of that
+repo is complete.
+
+A unit in the working directory itself is named after that directory, as in Terragrunt's report.
+
+**Sources.** An old copy of a module hides changes to it. So each run uses a new download directory, which also holds the modules
+that OpenTofu installs, and Terragrunt copies the sources of stacks again in every run. `TG_SOURCE`, `TG_SOURCE_MAP`,
+`TG_CAS_OFFLINE`, `TG_CAS_PROBE_TTL`, their `TERRAGRUNT_*` names and `TF_DATA_DIR` aren't passed on, because they replace
+sources or keep old ones. Existing caches aren't used or changed, so state that is only in a cache isn't found.
+
+**Plans.** A plan is full when OpenTofu refreshed and compared everything in the unit. Neither plan JSON nor `tofu show` says
+whether that is so. The saved plan records targets but not `-refresh=false`, and it can be encrypted. So `--tf-path` makes
+Terragrunt run `gruntled` in place of OpenTofu. It checks the arguments of each `plan`, including `TF_CLI_ARGS`,
+`TF_CLI_ARGS_plan` and those from `extra_arguments`, records the result in scratch and then becomes the real `tofu`.
+
+| Arguments | Plan |
+|---|---|
+| `-target`, `-target-file`, `-exclude`, `-exclude-file`, `-refresh=false`, `-refresh-only`, `-destroy`, `-state` | Not full, even if a later argument undoes it |
+| Any other argument of OpenTofu's `plan`, such as `-parallelism` or `-var` | Full |
+| One that `gruntled` doesn't recognise, or no record at all, for example because of an `engine` block | Not known to be full |
+
+A unit that succeeded without a plan known to be full is `unknown`, and its private error text names the argument. The real
+`tofu` is always the one on the `PATH`, so `TG_TF_PATH` and `terraform_binary` have no effect. It must be OpenTofu itself. The
+arguments are checked before it starts, so a version manager's shim or a wrapper script could add `-target` unnoticed.
+`gruntled` can't detect that. It only refuses to run when `tofu` is `gruntled` itself, which would never end.
 
 Plans don't lock, so they can't leave a stale lock behind. After an apply changes `main`, open PRs are planned again.
 
@@ -282,6 +351,9 @@ Plans don't lock, so they can't leave a stale lock behind. After an apply change
 5. Read the report and search the apply checkout for `errored.tfstate`.
 6. On full success, update `last-applied.json`. Otherwise follow section 9.
 
+An apply needs current sources too, but its download directory must stay until the run is resolved, because `errored.tfstate` is
+written there. Don't use `--source-update`.
+
 Counts on an apply are labelled "planned", since they come from step 3. This adds one plan to each apply.
 
 ### Drift
@@ -290,11 +362,14 @@ Counts on an apply are labelled "planned", since they come from step 3. This add
 2. If the last apply failed, report "not converged" instead of checking for drift.
 3. Plan all units as above.
 
+Steps 1 and 2 belong to the server. `gruntled drift` has no `last-applied.json`, so it checks the checkout it runs in, and
+changes there that aren't applied yet count as drift.
+
 | Result | Meaning |
 |---|---|
 | `clean` | Every unit succeeded with no changes |
 | `drifted` | Every unit succeeded and at least one has changes |
-| `incomplete` | Any unit failed or was blocked, even if others show drift |
+| `incomplete` | Any unit failed, was blocked or is unknown, even if others show drift |
 
 Only `clean` can close the drift issue.
 
@@ -312,10 +387,11 @@ With no `last-applied.json`, the runner records current `main` as the starting p
 | `changes` | Report says `succeeded`, plan JSON exists, at least one count is above zero |
 | `failed` | Report says `failed` |
 | `blocked` | Report says `early exit` |
-| `unknown` | Missing from the report, missing or invalid plan JSON (including `errored: true`), a plan that can't be shown, or an unrecognised value |
+| `unknown` | Not in the report exactly once, missing or invalid plan JSON (including `errored: true`), a plan that can't be shown or isn't known to be full, or an unrecognised value |
 
-For an apply, `succeeded` becomes `applied`. The expected unit list comes from `terragrunt find`, so a unit missing from the report is noticed. Stacks in
-that list are skipped, because only the units they generate are planned.
+For an apply, `succeeded` becomes `applied`. The expected unit list comes from `terragrunt find`, plus the
+`terragrunt.hcl` files on disk, so a unit missing from the report is noticed. Stacks in that list are skipped, because
+only the units they generate are planned.
 
 ### Counting
 
@@ -372,7 +448,8 @@ A resource that is forgotten and then created again is high risk because of the 
 
 `provisional` is true when a unit this one depends on, directly or through other units, also has changes in the same plan. Its real changes may differ after the dependency is applied, so a unit with no changes can be provisional too.
 
-- `result` is `complete` when every unit was planned, otherwise `incomplete`.
+- `result` is `complete` when every unit was planned, otherwise `incomplete`. A drift check says `clean` or `drifted`
+  instead of `complete`, see section 5.
 - `counts` is left out for a unit that wasn't planned, because zeros would look like no changes.
 - The run ID is the UTC start time and the kind, plus the PR if there is one. If it is taken, it gets a suffix: `-2`, `-3`.
 - For a PR, `commit` is the PR's newest commit, not the merge that was planned.
@@ -396,7 +473,7 @@ private/log.txt              full Terragrunt log
 ### `run.json`
 
 Holds the run's kind, commit, attempt number, start and end times, status and the lock identity used. A PR run also has
-`pr`, `head` with the full hash of the PR's commit, and `posted_at` once GitHub has the result. Plans take no lock, so theirs has no lock identity. Status is `running`, `succeeded`, `failed`, `interrupted` or `blocked`. Files are written to a temporary name and then renamed, so the UI never reads half a file.
+`pr`, `head` with the full hash of the PR's commit, and `posted_at` once GitHub has the result. Plans take no lock, so theirs has no lock identity. Status is `running`, `succeeded`, `failed`, `interrupted` or `blocked`. A drift check that finds drift has `succeeded`. Files are written to a temporary name and then renamed, so the UI never reads half a file.
 
 ## 7. GitHub output
 
@@ -447,7 +524,7 @@ Applies post a check on the `main` commit. Failed units never include the error 
 
 ### Secrets
 
-- `/secrets/terragrunt/`: one file per environment variable. Only these are passed to Terragrunt, along with `HOME`, `PATH` and fixed `TG_*` settings, which a secret can't replace. One line end at the end of a file is ignored, and so are hidden files.
+- `/secrets/terragrunt/`: one file per environment variable. Only these are passed to Terragrunt, along with `HOME`, `PATH` and fixed `TG_*` settings, which a secret can't replace. Settings that section 5 removes are removed here too. OpenTofu gets the same, plus the marker `GRUNTLED_STAND_IN` when Terragrunt starts it. One line end at the end of a file is ignored, and so are hidden files.
 - `/secrets/app/private-key.pem`: the GitHub App key. It is never placed in a child environment.
 - Files are re-read before every run. `cloud-terraform` replaces the TrueNAS and MikroTik state keys every 7 days, so a value read once at startup would stop working.
 - Mount the whole directory, not single files. Kubernetes `subPath` mounts and Docker single-file mounts can keep showing the old file after a secret is replaced.
@@ -551,10 +628,12 @@ The latest run for each open PR is always kept.
 | `gruntled drift` | 0 clean, 2 drifted, 1 incomplete |
 | `gruntled version` | 0 when gruntled, Terragrunt and OpenTofu all gave a version, 1 otherwise |
 
-`plan` prints the full readable plan and any errors only when its standard output is an interactive terminal, or when
-`--output full` is given. Otherwise it prints only the public summary, so a pipe, a file, a CI log and `docker run` without
-`-t` are safe without any setting. As an extra safeguard, the summary is also the default on a terminal when `CI` has any
-value other than `false`. An empty `CI` counts as not set.
+Wrong arguments, an interrupt and any other error also exit 1. Only a run whose status is `succeeded` can exit 0 or 2. `drift` prints its result above the risk level.
+
+`plan` and `drift` print the full readable plan and any errors only when their standard output is an interactive
+terminal, or when `--output full` is given. Otherwise they print only the public summary, so a pipe, a file, a CI log
+and `docker run` without `-t` are safe without any setting. As an extra safeguard, the summary is also the default on a
+terminal when `CI` has any value other than `false`. An empty `CI` counts as not set.
 
 If a unit is `unknown` without an error of its own, such as after a syntax error in any unit, only the log says why. Full
 output then ends with the last lines of the log and its path. Otherwise a message on standard error names the run whose

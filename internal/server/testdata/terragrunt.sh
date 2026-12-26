@@ -3,7 +3,13 @@
 env >"@CALLS@/$$-terragrunt"
 echo "FAKE-SENSITIVE-MARKER-DO-NOT-PUBLISH" >&2
 case $1 in
-  --version) echo "terragrunt version v1.2.0" ;;
+  --version)
+    if [ -e "@CALLS@/version" ]; then
+      # shellcheck source=/dev/null
+      . "@CALLS@/version"
+    fi
+    echo "terragrunt version v1.2.0"
+    ;;
   find)
     separator=
     printf '['
@@ -27,10 +33,17 @@ case $1 in
     while [ $# -gt 0 ]; do
       case $1 in
         --json-out-dir) json=$2 ;;
+        --out-dir) plans=$2 ;;
+        --tf-path) tofu=$2 ;;
+        --download-dir) downloads=$2 ;;
         --report-file) report=$2 ;;
       esac
       shift
     done
+    # A module can have directories that are read-only.
+    mkdir -p "$downloads/module"
+    touch "$downloads/module/file"
+    chmod 500 "$downloads/module"
     separator=
     printf '[' >"$report"
     for file in */plan.json; do
@@ -41,6 +54,7 @@ case $1 in
         result=succeeded
         mkdir -p "$json/$unit"
         cp "$file" "$json/$unit/tfplan.json"
+        "$tofu" plan -lock=false "-out=$plans/$unit/tfplan.tfplan"
       fi
       printf '%s{"Name": "%s", "Result": "%s", "Cause": "FAKE-SENSITIVE-MARKER-DO-NOT-PUBLISH"}' \
         "$separator" "$unit" "$result" >>"$report"

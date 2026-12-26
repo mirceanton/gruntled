@@ -230,6 +230,44 @@ func redirect(t *testing.T, stream *io.Writer, buffer *bytes.Buffer, target stri
 	}
 }
 
+// In markerProject secrets has changes, but database fails, so nobody can say that the rest only drifted.
+func TestIncompleteDrift(t *testing.T) {
+	t.Parallel()
+	project := markerProject(t)
+	for _, test := range []struct {
+		name, stdout string
+		full         bool
+	}{
+		{"terminal", "terminal", true},
+		{"pipe", "pipe", false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			run := newRun(t, "drift", project)
+			read := redirect(t, &run.cmd.Stdout, &run.stdout, test.stdout)
+			if exit := run.run(t); exit != 1 {
+				t.Errorf("exit code %d, want 1", exit)
+			}
+			read()
+			run.checkScratch(t)
+			run.checkSaved(t, "drift", "incomplete", "failed")
+			if !test.full {
+				run.checkNothingPrivate(t)
+			}
+			output := run.stdout.String()
+			for _, want := range []string{`(?m)^database +failed `, `(?m)^secrets +changes `, `(?m)^Result: incomplete\r?$`} {
+				if !regexp.MustCompile(want).MatchString(output) {
+					t.Errorf("%s is missing from:\n%s", want, output)
+				}
+			}
+			for _, private := range []string{marker, "This unit fails to plan on purpose."} {
+				if strings.Contains(output, private) != test.full {
+					t.Errorf("printed %q: %t, want %t", private, !test.full, test.full)
+				}
+			}
+		})
+	}
+}
+
 func TestWrongArguments(t *testing.T) {
 	t.Parallel()
 	for _, args := range [][]string{{"--output", "everything"}, {"--unknown"}, {"extra"}} {
@@ -360,7 +398,7 @@ func TestCommit(t *testing.T) {
 		}
 		return strings.TrimSpace(string(output))
 	}
-	// Terragrunt's files aren't ignored here, so the commit has to be read before they appear.
+	// Nothing is ignored here, so the second plan would find any file that the first one left behind.
 	if err := os.Remove(filepath.Join(project, ".gitignore")); err != nil {
 		t.Fatal(err)
 	}
@@ -373,7 +411,12 @@ func TestCommit(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for _, want := range []string{head, ""} {
+	for i, want := range []string{head, head, ""} {
+		if i == 2 {
+			if err := os.WriteFile(filepath.Join(project, "uncommitted"), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
 		run := newPlan(t, project)
 		run.run(t)
 		for _, file := range []string{"run.json", "summary.json"} {
@@ -381,9 +424,8 @@ func TestCommit(t *testing.T) {
 			if err := json.Unmarshal([]byte(run.read(t, file)), &saved); err != nil {
 				t.Fatal(err)
 			}
-			// The first plan left files behind, so the second one has uncommitted changes.
 			if saved.Commit != want {
-				t.Errorf("%s has commit %q, want %q", file, saved.Commit, want)
+				t.Errorf("plan %d: %s has commit %q, want %q", i+1, file, saved.Commit, want)
 			}
 		}
 	}
@@ -398,6 +440,8 @@ func TestInterrupted(t *testing.T) {
 		{"Ctrl-C", syscall.SIGINT},
 		{"docker stop", syscall.SIGTERM},
 		{"closed terminal", syscall.SIGHUP},
+		// By default Go exits with 2 after this one, which would mean drift.
+		{"Ctrl-\\", syscall.SIGQUIT},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()

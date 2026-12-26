@@ -31,7 +31,7 @@ type Config struct {
 }
 
 // start records a new run.
-func start(ctx context.Context, config Config) (*store.Run, error) {
+func start(ctx context.Context, config Config, kind result.Kind) (*store.Run, error) {
 	commit := ""
 	if config.PullRequest != nil {
 		// The checkout is a merge that exists nowhere else, so its own commit would mean nothing to anyone.
@@ -40,12 +40,12 @@ func start(ctx context.Context, config Config) (*store.Run, error) {
 		// Terragrunt creates files in the repo, so this must come first.
 		commit = git.Commit(ctx, config.Repo)
 	}
-	return store.Start(config.Results, result.KindPlan, commit, config.PullRequest, time.Now())
+	return store.Start(config.Results, kind, commit, config.PullRequest, time.Now())
 }
 
 // Fail records a run that failed before Terragrunt could start. reason is private.
-func Fail(ctx context.Context, config Config, reason string) error {
-	saved, err := start(ctx, config)
+func Fail(ctx context.Context, config Config, kind result.Kind, reason string) error {
+	saved, err := start(ctx, config, kind)
 	if err != nil {
 		return err
 	}
@@ -74,10 +74,11 @@ func (o *Outcome) Unexplained() bool {
 	return false
 }
 
-// Plan plans every unit and saves the run. A unit that isn't planned makes the run's status failed, but isn't an error.
-// If ctx is cancelled, Plan stops Terragrunt, deletes the scratch files and records the run as interrupted.
-func Plan(ctx context.Context, config Config) (*Outcome, error) {
-	saved, err := start(ctx, config)
+// Execute plans every unit and saves the run. A unit that isn't planned makes the run's status failed, but isn't an
+// error, and neither is drift. If ctx is cancelled, Execute stops Terragrunt, deletes the scratch files and records the
+// run as interrupted.
+func Execute(ctx context.Context, config Config, kind result.Kind) (*Outcome, error) {
+	saved, err := start(ctx, config, kind)
 	if err != nil {
 		return nil, err
 	}
@@ -85,7 +86,7 @@ func Plan(ctx context.Context, config Config) (*Outcome, error) {
 	units, tools, err := planAll(ctx, config, saved)
 	outcome := &Outcome{
 		Status:  store.Failed,
-		Summary: result.Summarise(saved.ID, result.KindPlan, saved.PR(), saved.Commit(), tools, result.Classify(units)),
+		Summary: result.Summarise(saved.ID, kind, saved.PR(), saved.Commit(), tools, result.Classify(units)),
 		Units:   units,
 		Dir:     saved.Dir,
 		LogFile: saved.LogFile(),
@@ -95,7 +96,7 @@ func Plan(ctx context.Context, config Config) (*Outcome, error) {
 		outcome.Status, err = store.Interrupted, errors.New("interrupted")
 	case err == nil:
 		err = saved.SaveResults(units, outcome.Summary)
-		if err == nil && outcome.Summary.Result == result.Complete {
+		if err == nil && outcome.Summary.Result != result.Incomplete {
 			outcome.Status = store.Succeeded
 		}
 	}
@@ -127,6 +128,9 @@ func planAll(ctx context.Context, config Config, saved *store.Run) (units []terr
 		return nil, tools, err
 	}
 	defer func() {
+		if err != nil {
+			fmt.Fprintln(log, err)
+		}
 		text, readErr := os.ReadFile(log.Name())
 		if readErr == nil {
 			readErr = saved.SaveLog(text)
@@ -137,9 +141,16 @@ func planAll(ctx context.Context, config Config, saved *store.Run) (units []terr
 		err = errors.Join(err, readErr, log.Close())
 	}()
 	dir := filepath.Join(config.Repo, config.WorkingDir)
+	missing, inside, err := git.MissingSubmodules(ctx, dir, log)
+	if err != nil {
+		return nil, tools, err
+	}
+	if inside {
+		return nil, tools, fmt.Errorf("%s is in a submodule that isn't checked out: %s", config.WorkingDir, terragrunt.CheckOutSubmodules)
+	}
 	if tools, err = terragrunt.ToolVersions(ctx, dir, config.Env, log); err != nil {
 		return nil, tools, err
 	}
-	units, err = terragrunt.PlanAll(ctx, dir, config.Env, scratch, log)
+	units, err = terragrunt.PlanAll(ctx, dir, config.Env, scratch, missing, log)
 	return units, tools, err
 }

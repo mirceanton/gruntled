@@ -18,15 +18,16 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/mirceanton/gruntled/internal/disk"
 	"github.com/mirceanton/gruntled/internal/process"
 )
 
 // Unit is what Terragrunt recorded about one unit in a run.
 type Unit struct {
 	Name string
-	// Result is empty if the unit is missing from the report, or the report is missing or invalid.
+	// Result is empty if the unit isn't in the report exactly once, or the report is missing or invalid.
 	Result Result
-	// Plan is nil if the unit has no valid plan JSON, or succeeded but its plan can't be shown.
+	// Plan is nil if the unit has no valid plan JSON, or succeeded but its plan can't be shown or isn't known to be full.
 	Plan *Plan
 	// PlanText is the readable plan. It is private, because it hides only the values marked sensitive.
 	PlanText string
@@ -101,7 +102,14 @@ func ToolVersions(ctx context.Context, dir string, env []string, log io.Writer) 
 		return string(match[1]), nil
 	}
 	terragrunt, terragruntErr := find("terragrunt")
-	tofu, tofuErr := find("tofu")
+	var tofu string
+	_, tofuErr := realTofu()
+	if tofuErr == nil {
+		tofu, tofuErr = find("tofu")
+		if tofuErr != nil && getenv(env, "TF_CLI_ARGS") != "" {
+			tofuErr = fmt.Errorf("%w: TF_CLI_ARGS is added to every tofu command, not only plans. Unset it, or move arguments for plans to TF_CLI_ARGS_plan", tofuErr)
+		}
+	}
 	return Versions{Terragrunt: terragrunt, OpenTofu: tofu}, errors.Join(terragruntErr, tofuErr)
 }
 
@@ -109,14 +117,33 @@ func ToolVersions(ctx context.Context, dir string, env []string, log io.Writer) 
 //
 // It leaves saved plans and plan JSON in scratch. Plan JSON holds sensitive values in plain text, so the caller must
 // delete scratch. Nothing writes to it any more once PlanAll returns, even if ctx is cancelled. What the tools print
-// goes to log, which is private.
-func PlanAll(ctx context.Context, dir string, env []string, scratch string, log *os.File) ([]Unit, error) {
-	plansDir := filepath.Join(scratch, "plans")
+// goes to log, which is private. missingSubmodules holds the absolute paths of submodules that aren't checked out.
+func PlanAll(ctx context.Context, dir string, env []string, scratch string, missingSubmodules []string, log *os.File) (units []Unit, err error) {
+	if err := errors.Join(checkConfigName(env), checkExcludesFile(dir)); err != nil {
+		return nil, err
+	}
+	tofu, err := createStandIn(scratch)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrStandIn, err)
+	}
+	downloads, err := createDownloadDir(dir)
+	if err != nil {
+		fmt.Fprintln(log, err)
+		return nil, errors.New("can't create a directory for downloads in the working directory")
+	}
+	defer func() {
+		if removeErr := removeDownloadDir(downloads); removeErr != nil {
+			fmt.Fprintln(log, removeErr)
+			err = errors.Join(err, errors.New("can't delete the downloaded sources in the working directory"))
+		}
+	}()
+	plans := filepath.Join(scratch, plansDir)
 	jsonDir := filepath.Join(scratch, "json")
 	reportFile := filepath.Join(scratch, "report.json")
 
 	cmd := command(ctx, dir, env, "terragrunt", "run", "--all",
-		"--out-dir", plansDir, "--json-out-dir", jsonDir,
+		"--no-filters-file", "--tf-path", tofu, "--download-dir", downloads,
+		"--out-dir", plans, "--json-out-dir", jsonDir,
 		"--report-file", reportFile, "--report-format", "json",
 		"--", "plan", "-lock=false")
 	cmd.Stdout, cmd.Stderr = log, log
@@ -127,37 +154,113 @@ func PlanAll(ctx context.Context, dir string, env []string, scratch string, log 
 	}
 
 	// The run generates the units of stacks, so look for units after it.
-	dependencies, err := find(ctx, dir, env, log)
+	found, err := scanDisk(ctx, dir, missingSubmodules, log)
 	if err != nil {
 		return nil, err
 	}
-	names := slices.Collect(maps.Keys(dependencies))
+	dependencies, stacks, err := find(ctx, dir, env, log)
+	if err != nil {
+		return nil, err
+	}
+	root, err := rootName(dir)
+	if err != nil {
+		return nil, err
+	}
 	report := readReport(reportFile)
-	for name := range report {
-		if !slices.Contains(names, name) {
-			names = append(names, name)
+	// Terragrunt calls a unit in dir itself "." everywhere except in the report.
+	if _, found := dependencies["."]; found {
+		report["."] = report[root]
+		if _, found := dependencies[root]; !found {
+			delete(report, root)
 		}
 	}
-	slices.Sort(names)
-	units := make([]Unit, len(names))
+
+	names := make(map[string]bool)
+	for _, name := range slices.Concat(slices.Collect(maps.Keys(dependencies)), slices.Collect(maps.Keys(report))) {
+		names[name] = true
+	}
+	for _, name := range slices.Concat(found.units, found.stacks) {
+		if !names[name] && !stacks[name] {
+			found.problems[name] = "Terragrunt left this unit or stack out of the run."
+		}
+	}
+	for name := range found.problems {
+		names[name] = true
+	}
+	if len(names) == 0 {
+		return nil, fmt.Errorf("no units found in %s", dir)
+	}
+
+	units = make([]Unit, len(names))
 	var wait sync.WaitGroup
 	slots := make(chan struct{}, runtime.NumCPU())
-	for i, name := range names {
-		units[i] = Unit{
-			Name:         name,
-			Result:       report[name].Result,
-			Plan:         readPlan(filepath.Join(jsonDir, name, "tfplan.json")),
-			ErrorText:    report[name].errorText(),
-			Dependencies: dependencies[name],
+	for i, name := range slices.Collect(maps.Keys(names)) {
+		units[i] = Unit{Name: name, Dependencies: dependencies[name]}
+		if problem := found.problems[name]; problem != "" {
+			units[i].ErrorText = problem + "\n"
+			continue
 		}
+		units[i].Result = report[name].Result
+		units[i].Plan = readPlan(filepath.Join(jsonDir, name, "tfplan.json"))
+		units[i].ErrorText = report[name].errorText()
 		wait.Go(func() {
 			slots <- struct{}{}
 			defer func() { <-slots }()
-			show(ctx, dir, env, filepath.Join(plansDir, name, "tfplan.tfplan"), &units[i])
+			file := filepath.Join(plans, name, planFile)
+			show(ctx, dir, env, file, &units[i])
+			if err := planCheck(file); err != nil && units[i].Result == Succeeded {
+				units[i].Plan = nil
+				units[i].ErrorText += err.Error() + "\n"
+			}
 		})
 	}
 	wait.Wait()
+	for i := range units {
+		if units[i].Name == "." {
+			units[i].Name = root
+		}
+		for j, dependency := range units[i].Dependencies {
+			if dependency == "." {
+				units[i].Dependencies[j] = root
+			}
+		}
+	}
+	slices.SortFunc(units, func(a, b Unit) int { return strings.Compare(a.Name, b.Name) })
 	return units, ctx.Err()
+}
+
+// createDownloadDir returns a new directory for the sources that Terragrunt downloads and the modules that OpenTofu
+// installs. Terragrunt's own ones can hold outdated copies, which it uses without a word. --source-update would delete
+// those, but also any state in them.
+//
+// It isn't in scratch, which can be in memory. Terragrunt doesn't look for units in it.
+func createDownloadDir(dir string) (string, error) {
+	path, err := filepath.Abs(dir)
+	if err != nil {
+		return "", err
+	}
+	path = filepath.Join(path, cacheDir)
+	if err := os.MkdirAll(path, 0o700); err != nil {
+		return "", err
+	}
+	return os.MkdirTemp(path, "gruntled-")
+}
+
+func removeDownloadDir(path string) error {
+	err := disk.RemoveAll(path)
+	// This fails if the directory wasn't there only for gruntled.
+	_ = os.Remove(filepath.Dir(path))
+	return err
+}
+
+// rootName returns the name of a unit in dir itself, which is what Terragrunt's report calls it.
+func rootName(dir string) (string, error) {
+	path, err := filepath.Abs(dir)
+	if err != nil {
+		return "", err
+	}
+	path, err = filepath.EvalSymlinks(path)
+	return filepath.Base(path), err
 }
 
 // show sets the unit's readable plan. A failed unit can have a partial plan or none, but a unit that succeeded must
@@ -175,23 +278,25 @@ func show(ctx context.Context, dir string, env []string, file string, unit *Unit
 	}
 }
 
-// find returns every unit under dir, with the names of the units it depends on directly.
-func find(ctx context.Context, dir string, env []string, log io.Writer) (map[string][]string, error) {
-	text, err := output(ctx, dir, env, log, "terragrunt", "find", "--json", "--dependencies")
+// find returns every unit under dir, with the names of the units it depends on directly, and every stack.
+func find(ctx context.Context, dir string, env []string, log io.Writer) (units map[string][]string, stacks map[string]bool, err error) {
+	text, err := output(ctx, dir, env, log, "terragrunt", "find", "--json", "--dependencies", "--no-filters-file")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var found []struct {
 		Type, Path   string
 		Dependencies []string
 	}
 	if err := json.Unmarshal(text, &found); err != nil {
-		return nil, fmt.Errorf("terragrunt find: %w", err)
+		return nil, nil, fmt.Errorf("terragrunt find: %w", err)
 	}
-	units := make(map[string][]string, len(found))
+	units, stacks = make(map[string][]string, len(found)), make(map[string]bool)
 	for _, component := range found {
 		// A stack is never planned itself, only the units it generates.
-		if component.Type != "stack" {
+		if component.Type == "stack" {
+			stacks[component.Path] = true
+		} else {
 			for i, path := range component.Dependencies {
 				// A dependency on a unit's file is listed as that file. Terragrunt won't plan the dependent.
 				if info, err := os.Stat(filepath.Join(dir, path)); err == nil && !info.IsDir() {
@@ -201,10 +306,7 @@ func find(ctx context.Context, dir string, env []string, log io.Writer) (map[str
 			units[component.Path] = component.Dependencies
 		}
 	}
-	if len(units) == 0 {
-		return nil, fmt.Errorf("no units found in %s", dir)
-	}
-	return units, nil
+	return units, stacks, nil
 }
 
 // reportEntry is one unit in Terragrunt's report.
@@ -223,16 +325,19 @@ func (e reportEntry) errorText() string {
 
 // readReport returns the entry of each unit in a report, or nothing if the report is missing or invalid.
 func readReport(path string) map[string]reportEntry {
+	entries := make(map[string]reportEntry)
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return nil
+		return entries
 	}
 	var report []reportEntry
 	if err := json.Unmarshal(data, &report); err != nil {
-		return nil
+		return entries
 	}
-	entries := make(map[string]reportEntry, len(report))
 	for _, entry := range report {
+		if _, found := entries[entry.Name]; found {
+			entry = reportEntry{Name: entry.Name, Reason: "invalid report", Cause: "Terragrunt reported this unit more than once."}
+		}
 		entries[entry.Name] = entry
 	}
 	return entries

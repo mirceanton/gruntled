@@ -27,6 +27,10 @@ Observed with Terragrunt 1.2.0 and OpenTofu 1.13.2:
 - Imports and moves have the action `no-op` in plan JSON. Check `importing` and `previous_address` as well.
 - `--json-out-dir` writes sensitive values in plain text, even with plan encryption on. Keep those files in scratch
   storage and delete them after counting.
+- Many Terragrunt settings hide units from both `run --all` and `find`, and plan JSON doesn't say that `-target` or
+  `-refresh=false` narrowed it. "Full coverage" in section 5 of the design has the rules. Check them when a tool version changes.
+- Terragrunt keeps using its cached copy of a module that changed. `--source-update` fixes that, but deletes any state in the
+  cache, so `gruntled` uses a new `--download-dir` for each run.
 - A failed state save leaves `errored.tfstate` inside `.terragrunt-cache`. Search for it before any cleanup.
 
 ## Portability

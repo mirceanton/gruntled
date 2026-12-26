@@ -253,7 +253,7 @@ func checkOutMerged(ctx context.Context, dir, checkout, branch, commit string) e
 		return err
 	}
 	// git would refuse to replace a checkout that was killed halfway, so forget every earlier one.
-	if err := errors.Join(os.RemoveAll(checkout), os.RemoveAll(filepath.Join(dir, "worktrees"))); err != nil {
+	if err := errors.Join(disk.RemoveAll(checkout), os.RemoveAll(filepath.Join(dir, "worktrees"))); err != nil {
 		return err
 	}
 	_, err = run(ctx, dir, "worktree", "add", "--quiet", "--detach", checkout, merged)

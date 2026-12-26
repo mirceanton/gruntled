@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"slices"
+	"strings"
 	"syscall"
 	"time"
 
@@ -21,18 +22,33 @@ const interruptGrace = 5 * time.Second
 
 // command prepares a command in its own process group, so a signal reaches everything it starts and Ctrl-C reaches only
 // gruntled. Cancelling ctx interrupts the group. env is its whole environment, or nil for the one of
-// this process. Start it with process.Run or output.
+// this process, and settings that would narrow the run are removed from either. Start it with process.Run or output.
 func command(ctx context.Context, dir string, env []string, name string, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Dir = dir
-	if env == nil {
-		env = os.Environ()
-	}
-	cmd.Env = append(slices.Clone(env), "TG_NO_COLOR=true")
+	cmd.Env = append(withoutCoverageSettings(environment(env)), "TG_NO_COLOR=true")
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGINT) }
 	cmd.WaitDelay = interruptGrace
 	return cmd
+}
+
+// environment returns env, or the environment of this process if that is nil.
+func environment(env []string) []string {
+	if env == nil {
+		return os.Environ()
+	}
+	return env
+}
+
+// getenv returns the value of a variable in env, which is used like in command.
+func getenv(env []string, name string) string {
+	for _, variable := range slices.Backward(environment(env)) {
+		if value, found := strings.CutPrefix(variable, name+"="); found {
+			return value
+		}
+	}
+	return ""
 }
 
 // output runs a command and returns what it prints. The error doesn't include what it wrote to stderr, which is private.
