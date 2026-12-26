@@ -1,6 +1,9 @@
 package git
 
 import (
+	"bytes"
+	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -28,7 +31,7 @@ func TestMissingSubmodules(t *testing.T) {
 		for i := range want {
 			want[i] = filepath.Join(root, want[i])
 		}
-		got, inside, err := MissingSubmodules(t.Context(), filepath.Join(root, dir))
+		got, inside, err := MissingSubmodules(t.Context(), filepath.Join(root, dir), io.Discard)
 		if err != nil || !slices.Equal(got, want) {
 			t.Errorf("%s: got %q and error %v, want %q", when, got, err, want)
 		}
@@ -87,8 +90,14 @@ func TestMissingSubmodules(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, "main/.git"), []byte("gitdir: /nowhere\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := MissingSubmodules(t.Context(), filepath.Join(root, "main/infrastructure")); err == nil {
-		t.Error("no error although there may be missing submodules")
+	var log bytes.Buffer
+	_, _, err = MissingSubmodules(t.Context(), filepath.Join(root, "main/infrastructure"), &log)
+	if !errors.Is(err, ErrSubmodules) {
+		t.Errorf("got error %v although there may be missing submodules", err)
+	}
+	// The error can become public.
+	if strings.Contains(err.Error(), "fatal:") || !strings.Contains(log.String(), "fatal:") {
+		t.Errorf("got error %v and log %q", err, &log)
 	}
 	if err := os.Remove(filepath.Join(root, "main/.gitmodules")); err != nil {
 		t.Fatal(err)

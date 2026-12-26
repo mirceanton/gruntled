@@ -45,7 +45,7 @@ func TestCheckPlanArguments(t *testing.T) {
 			t.Setenv("TF_CLI_ARGS", test.all)
 			t.Setenv("TF_CLI_ARGS_plan", test.planOnly)
 			// Terragrunt puts its own arguments last.
-			file, err := checkPlanArguments(append(test.extra, "-lock=false", "-input=false", "-out=/plans/a/tfplan.tfplan"))
+			file, err := checkPlanArguments(nil, append(test.extra, "-lock=false", "-input=false", "-out=/plans/a/tfplan.tfplan"))
 			// Without the file, nobody would learn what is wrong with the plan.
 			if file != "/plans/a/tfplan.tfplan" {
 				t.Errorf("got file %q", file)

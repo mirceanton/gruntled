@@ -75,6 +75,40 @@ func TestWithoutCoverageSettings(t *testing.T) {
 	}
 }
 
+// The settings are removed wherever the environment comes from, and only a given one is used if there is one.
+func TestCommandEnvironment(t *testing.T) {
+	t.Setenv("TG_FILTER", "process")
+	t.Setenv("OF_PROCESS", "yes")
+	given := []string{"TG_FILTER=given", "TF_DATA_DIR=/old", "KEPT=1"}
+	if got := command(t.Context(), ".", given, "tofu").Env; !slices.Equal(got, []string{"KEPT=1", "TG_NO_COLOR=true"}) {
+		t.Errorf("with an environment: got %q", got)
+	}
+	got := command(t.Context(), ".", nil, "tofu").Env
+	if !slices.Contains(got, "OF_PROCESS=yes") || slices.Contains(got, "TG_FILTER=process") {
+		t.Errorf("without one: got %q", got)
+	}
+}
+
+func TestCheckSettings(t *testing.T) {
+	// Settings of this process don't matter if an environment is given.
+	t.Setenv("TF_CLI_ARGS_plan", "-target=a.b")
+	for _, test := range []struct {
+		env []string
+		ok  bool
+	}{
+		{nil, false},
+		{[]string{}, true},
+		{[]string{"TF_CLI_ARGS_plan=-parallelism=3", "TG_CONFIG=terragrunt.hcl"}, true},
+		{[]string{"TG_CONFIG=other.hcl"}, false},
+		{[]string{"TF_CLI_ARGS=-refresh=false"}, false},
+		{[]string{"TF_CLI_ARGS_plan=-target=a.b", "TF_CLI_ARGS_plan="}, true},
+	} {
+		if err := CheckSettings(test.env); (err == nil) != test.ok {
+			t.Errorf("%q: got error %v", test.env, err)
+		}
+	}
+}
+
 // OpenTofu adds TF_CLI_ARGS to every command, so an argument for plans breaks this one.
 func TestToolVersionsExplainsArguments(t *testing.T) {
 	bin := t.TempDir()
@@ -85,7 +119,7 @@ func TestToolVersionsExplainsArguments(t *testing.T) {
 	}
 	t.Setenv("PATH", bin)
 	t.Setenv("TF_CLI_ARGS", "-var=password=hunter2")
-	_, err := ToolVersions(t.Context(), ".", io.Discard)
+	_, err := ToolVersions(t.Context(), ".", nil, io.Discard)
 	if err == nil || !strings.Contains(err.Error(), "TF_CLI_ARGS_plan") || strings.Contains(err.Error(), "hunter2") {
 		t.Errorf("got error %v", err)
 	}
@@ -113,7 +147,7 @@ func TestToolVersions(t *testing.T) {
 				}
 			}
 			t.Setenv("PATH", bin)
-			got, err := ToolVersions(t.Context(), ".", io.Discard)
+			got, err := ToolVersions(t.Context(), ".", nil, io.Discard)
 			if got != test.want {
 				t.Errorf("got %+v, want %+v", got, test.want)
 			}

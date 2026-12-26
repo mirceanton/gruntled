@@ -17,6 +17,9 @@ import (
 	"slices"
 	"strings"
 	"sync"
+
+	"github.com/mirceanton/gruntled/internal/disk"
+	"github.com/mirceanton/gruntled/internal/process"
 )
 
 // Unit is what Terragrunt recorded about one unit in a run.
@@ -84,9 +87,11 @@ var versionNumber = regexp.MustCompile(`\bv?(\d+\.\d+\.\d+\S*)`)
 
 // ToolVersions returns the versions of the tools that run in dir, without a leading v. If it can't tell the version of
 // one, it leaves that empty, still looks for the other and returns an error.
-func ToolVersions(ctx context.Context, dir string, log io.Writer) (Versions, error) {
+//
+// env is the environment of the tools, here and in PlanAll, or nil for the one of this process.
+func ToolVersions(ctx context.Context, dir string, env []string, log io.Writer) (Versions, error) {
 	find := func(tool string) (string, error) {
-		text, err := output(ctx, dir, log, tool, "--version")
+		text, err := output(ctx, dir, env, log, tool, "--version")
 		if err != nil {
 			return "", err
 		}
@@ -101,7 +106,7 @@ func ToolVersions(ctx context.Context, dir string, log io.Writer) (Versions, err
 	_, tofuErr := realTofu()
 	if tofuErr == nil {
 		tofu, tofuErr = find("tofu")
-		if tofuErr != nil && os.Getenv("TF_CLI_ARGS") != "" {
+		if tofuErr != nil && getenv(env, "TF_CLI_ARGS") != "" {
 			tofuErr = fmt.Errorf("%w: TF_CLI_ARGS is added to every tofu command, not only plans. Unset it, or move arguments for plans to TF_CLI_ARGS_plan", tofuErr)
 		}
 	}
@@ -113,13 +118,13 @@ func ToolVersions(ctx context.Context, dir string, log io.Writer) (Versions, err
 // It leaves saved plans and plan JSON in scratch. Plan JSON holds sensitive values in plain text, so the caller must
 // delete scratch. Nothing writes to it any more once PlanAll returns, even if ctx is cancelled. What the tools print
 // goes to log, which is private. missingSubmodules holds the absolute paths of submodules that aren't checked out.
-func PlanAll(ctx context.Context, dir, scratch string, missingSubmodules []string, log *os.File) (units []Unit, err error) {
-	if err := errors.Join(checkConfigName(), checkExcludesFile(dir)); err != nil {
+func PlanAll(ctx context.Context, dir string, env []string, scratch string, missingSubmodules []string, log *os.File) (units []Unit, err error) {
+	if err := errors.Join(checkConfigName(env), checkExcludesFile(dir)); err != nil {
 		return nil, err
 	}
 	tofu, err := createStandIn(scratch)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", ErrStandIn, err)
 	}
 	downloads, err := createDownloadDir(dir)
 	if err != nil {
@@ -136,24 +141,24 @@ func PlanAll(ctx context.Context, dir, scratch string, missingSubmodules []strin
 	jsonDir := filepath.Join(scratch, "json")
 	reportFile := filepath.Join(scratch, "report.json")
 
-	cmd := command(ctx, dir, "terragrunt", "run", "--all",
+	cmd := command(ctx, dir, env, "terragrunt", "run", "--all",
 		"--no-filters-file", "--tf-path", tofu, "--download-dir", downloads,
 		"--out-dir", plans, "--json-out-dir", jsonDir,
 		"--report-file", reportFile, "--report-format", "json",
 		"--", "plan", "-lock=false")
 	cmd.Stdout, cmd.Stderr = log, log
-	// The exit code can't be trusted either way, so only a failure to run Terragrunt at all matters here.
+	// The exit code can't be trusted either way, so all that matters here is whether Terragrunt ran to its end.
 	var exitError *exec.ExitError
-	if err := run(cmd); err != nil && !errors.As(err, &exitError) {
+	if err := process.Run(cmd); err != nil && (!errors.As(err, &exitError) || !exitError.Exited()) {
 		return nil, fmt.Errorf("terragrunt run: %w", err)
 	}
 
 	// The run generates the units of stacks, so look for units after it.
-	disk, err := scanDisk(ctx, dir, missingSubmodules, log)
+	found, err := scanDisk(ctx, dir, missingSubmodules, log)
 	if err != nil {
 		return nil, err
 	}
-	dependencies, stacks, err := find(ctx, dir, log)
+	dependencies, stacks, err := find(ctx, dir, env, log)
 	if err != nil {
 		return nil, err
 	}
@@ -174,12 +179,12 @@ func PlanAll(ctx context.Context, dir, scratch string, missingSubmodules []strin
 	for _, name := range slices.Concat(slices.Collect(maps.Keys(dependencies)), slices.Collect(maps.Keys(report))) {
 		names[name] = true
 	}
-	for _, name := range slices.Concat(disk.units, disk.stacks) {
+	for _, name := range slices.Concat(found.units, found.stacks) {
 		if !names[name] && !stacks[name] {
-			disk.problems[name] = "Terragrunt left this unit or stack out of the run."
+			found.problems[name] = "Terragrunt left this unit or stack out of the run."
 		}
 	}
-	for name := range disk.problems {
+	for name := range found.problems {
 		names[name] = true
 	}
 	if len(names) == 0 {
@@ -191,7 +196,7 @@ func PlanAll(ctx context.Context, dir, scratch string, missingSubmodules []strin
 	slots := make(chan struct{}, runtime.NumCPU())
 	for i, name := range slices.Collect(maps.Keys(names)) {
 		units[i] = Unit{Name: name, Dependencies: dependencies[name]}
-		if problem := disk.problems[name]; problem != "" {
+		if problem := found.problems[name]; problem != "" {
 			units[i].ErrorText = problem + "\n"
 			continue
 		}
@@ -202,7 +207,7 @@ func PlanAll(ctx context.Context, dir, scratch string, missingSubmodules []strin
 			slots <- struct{}{}
 			defer func() { <-slots }()
 			file := filepath.Join(plans, name, planFile)
-			show(ctx, dir, file, &units[i])
+			show(ctx, dir, env, file, &units[i])
 			if err := planCheck(file); err != nil && units[i].Result == Succeeded {
 				units[i].Plan = nil
 				units[i].ErrorText += err.Error() + "\n"
@@ -242,7 +247,7 @@ func createDownloadDir(dir string) (string, error) {
 }
 
 func removeDownloadDir(path string) error {
-	err := os.RemoveAll(path)
+	err := disk.RemoveAll(path)
 	// This fails if the directory wasn't there only for gruntled.
 	_ = os.Remove(filepath.Dir(path))
 	return err
@@ -262,9 +267,9 @@ func rootName(dir string) (string, error) {
 // have one that can be reviewed.
 //
 // It runs tofu itself, because Terragrunt can't show a plan that was made with a dependency's mock outputs.
-func show(ctx context.Context, dir, file string, unit *Unit) {
+func show(ctx context.Context, dir string, env []string, file string, unit *Unit) {
 	var stderr bytes.Buffer
-	text, err := output(ctx, dir, &stderr, "tofu", "show", "-no-color", file)
+	text, err := output(ctx, dir, env, &stderr, "tofu", "show", "-no-color", file)
 	if err == nil {
 		unit.PlanText = strings.TrimSpace(string(text)) + "\n"
 	} else if unit.Result == Succeeded {
@@ -274,8 +279,8 @@ func show(ctx context.Context, dir, file string, unit *Unit) {
 }
 
 // find returns every unit under dir, with the names of the units it depends on directly, and every stack.
-func find(ctx context.Context, dir string, log io.Writer) (units map[string][]string, stacks map[string]bool, err error) {
-	text, err := output(ctx, dir, log, "terragrunt", "find", "--json", "--dependencies", "--no-filters-file")
+func find(ctx context.Context, dir string, env []string, log io.Writer) (units map[string][]string, stacks map[string]bool, err error) {
+	text, err := output(ctx, dir, env, log, "terragrunt", "find", "--json", "--dependencies", "--no-filters-file")
 	if err != nil {
 		return nil, nil, err
 	}

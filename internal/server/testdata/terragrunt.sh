@@ -1,0 +1,65 @@
+#!/bin/sh
+# Stands in for Terragrunt. Every directory with a plan.json is a unit, and an empty one makes the unit fail.
+env >"@CALLS@/$$-terragrunt"
+echo "FAKE-SENSITIVE-MARKER-DO-NOT-PUBLISH" >&2
+case $1 in
+  --version)
+    if [ -e "@CALLS@/version" ]; then
+      # shellcheck source=/dev/null
+      . "@CALLS@/version"
+    fi
+    echo "terragrunt version v1.2.0"
+    ;;
+  find)
+    separator=
+    printf '['
+    for file in */plan.json; do
+      [ -e "$file" ] || continue
+      printf '%s{"type": "unit", "path": "%s"}' "$separator" "${file%/plan.json}"
+      separator=,
+    done
+    printf ']'
+    ;;
+  run)
+    # Lets a test do something during a plan.
+    touch "@CALLS@/started"
+    while [ -e "@CALLS@/hold" ]; do sleep 0.05; done
+    if [ -e "@CALLS@/broken" ]; then
+      # shellcheck disable=SC2034 # For the commands in the file.
+      calls="@CALLS@"
+      # shellcheck source=/dev/null
+      . "@CALLS@/broken"
+    fi
+    while [ $# -gt 0 ]; do
+      case $1 in
+        --json-out-dir) json=$2 ;;
+        --out-dir) plans=$2 ;;
+        --tf-path) tofu=$2 ;;
+        --download-dir) downloads=$2 ;;
+        --report-file) report=$2 ;;
+      esac
+      shift
+    done
+    # A module can have directories that are read-only.
+    mkdir -p "$downloads/module"
+    touch "$downloads/module/file"
+    chmod 500 "$downloads/module"
+    separator=
+    printf '[' >"$report"
+    for file in */plan.json; do
+      [ -e "$file" ] || continue
+      unit=${file%/plan.json}
+      result=failed
+      if [ -s "$file" ]; then
+        result=succeeded
+        mkdir -p "$json/$unit"
+        cp "$file" "$json/$unit/tfplan.json"
+        "$tofu" plan -lock=false "-out=$plans/$unit/tfplan.tfplan"
+      fi
+      printf '%s{"Name": "%s", "Result": "%s", "Cause": "FAKE-SENSITIVE-MARKER-DO-NOT-PUBLISH"}' \
+        "$separator" "$unit" "$result" >>"$report"
+      separator=,
+    done
+    printf ']' >>"$report"
+    ;;
+esac

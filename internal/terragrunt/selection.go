@@ -57,13 +57,20 @@ func checkExcludesFile(dir string) error {
 
 // checkConfigName returns an error if Terragrunt is told to use another name for unit files. It would then run those units
 // as well, but gruntled doesn't pass the setting on and doesn't look for them.
-func checkConfigName() error {
+func checkConfigName(env []string) error {
 	for _, name := range []string{"TG_CONFIG", "TERRAGRUNT_CONFIG"} {
-		if value := os.Getenv(name); value != "" && filepath.Base(value) != unitFile {
+		if value := getenv(env, name); value != "" && filepath.Base(value) != unitFile {
 			return fmt.Errorf("%s names another file, but gruntled only runs units in %s files: unset it and rename the files", name, unitFile)
 		}
 	}
 	return nil
+}
+
+// CheckSettings returns an error if a variable in env, which is used like in PlanAll, keeps every unit from being planned
+// in full. The error is private.
+func CheckSettings(env []string) error {
+	_, err := checkPlanArguments(env, nil)
+	return errors.Join(checkConfigName(env), err)
 }
 
 const (
@@ -77,8 +84,8 @@ const (
 // CheckOutSubmodules says how to fix a missing submodule.
 const CheckOutSubmodules = "run git submodule update --init --recursive"
 
-// disk is what scanDisk found. All names are relative to the directory that Terragrunt runs in.
-type disk struct {
+// onDisk is what scanDisk found. All names are relative to the directory that Terragrunt runs in.
+type onDisk struct {
 	// units and stacks hold the directories that Terragrunt should find.
 	units, stacks []string
 	// problems says why units in a directory can't be run or can't be ruled out. The names are published, but the texts
@@ -86,7 +93,7 @@ type disk struct {
 	problems map[string]string
 }
 
-func (d *disk) addProblem(name, problem string) {
+func (d *onDisk) addProblem(name, problem string) {
 	if d.problems[name] != "" {
 		problem = d.problems[name] + "\n" + problem
 	}
@@ -95,8 +102,8 @@ func (d *disk) addProblem(name, problem string) {
 
 // scanDisk looks for units and stacks under dir. It skips the same directories as Terragrunt. missingSubmodules holds the
 // absolute paths of submodules that aren't checked out. The error is safe to publish. log is private and has the details.
-func scanDisk(ctx context.Context, dir string, missingSubmodules []string, log io.Writer) (disk, error) {
-	found := disk{problems: make(map[string]string)}
+func scanDisk(ctx context.Context, dir string, missingSubmodules []string, log io.Writer) (onDisk, error) {
+	found := onDisk{problems: make(map[string]string)}
 	generated := make(map[string]bool)
 	skipped := make(map[string]string)
 	links := newLinkScanner(missingSubmodules)

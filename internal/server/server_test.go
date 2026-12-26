@@ -1,0 +1,1131 @@
+package server_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/mirceanton/gruntled/internal/disk"
+	"github.com/mirceanton/gruntled/internal/server"
+	"github.com/mirceanton/gruntled/internal/terragrunt"
+	"github.com/mirceanton/gruntled/test/github"
+)
+
+// marker is what the stand-ins print as a plan and as errors. It must never be published.
+const marker = "FAKE-SENSITIVE-MARKER-DO-NOT-PUBLISH"
+
+const (
+	noChanges = `{"format_version": "1.2"}`
+	create    = `{"format_version": "1.2", "resource_changes": [{"change": {"actions": ["create"]}}]}`
+	destroy   = `{"format_version": "1.2", "resource_changes": [{"change": {"actions": ["delete"]}}]}`
+)
+
+// The stand-in for Terragrunt runs this test in place of OpenTofu, like Terragrunt runs gruntled.
+func TestMain(m *testing.M) {
+	if filepath.Base(os.Args[0]) == terragrunt.StandInName {
+		fmt.Fprintln(os.Stderr, terragrunt.StandIn(os.Args))
+		os.Exit(1)
+	}
+	os.Exit(m.Run())
+}
+
+// environment is a fake GitHub, a volume and secrets for one server. Real tools are replaced by the scripts in testdata,
+// which take each unit's plan from the checkout and write what they were given to calls.
+type environment struct {
+	github                        *github.Server
+	secrets, results, work, calls string
+	log                           *syncBuffer
+}
+
+func setUp(t *testing.T) *environment {
+	t.Helper()
+	dir := t.TempDir()
+	e := &environment{
+		github:  github.Start(t, "127.0.0.1:0"),
+		secrets: filepath.Join(dir, "secrets"), results: filepath.Join(dir, "results"),
+		work: filepath.Join(dir, "work"), calls: filepath.Join(dir, "calls"),
+		log: &syncBuffer{},
+	}
+	for _, dir := range []string{"secrets/terragrunt", "secrets/app", "calls", "bin"} {
+		if err := os.MkdirAll(filepath.Join(filepath.Dir(e.secrets), dir), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e.github.NewKey(t, e.keyFile())
+	e.secret(t, "AWS_SECRET_ACCESS_KEY", "first")
+
+	bin := filepath.Join(dir, "bin")
+	for _, tool := range []string{"terragrunt", "tofu"} {
+		script, err := os.ReadFile(filepath.Join("testdata", tool+".sh"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The scripts can't be told where to write through their environment, because that is what is being tested.
+		script = bytes.ReplaceAll(script, []byte("@CALLS@"), []byte(e.calls))
+		if err := os.WriteFile(filepath.Join(bin, tool), script, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, value := range map[string]string{
+		"PATH":                     bin + ":" + os.Getenv("PATH"),
+		"GRUNTLED_REPO":            github.Repo,
+		"GRUNTLED_GITHUB_APP_ID":   github.AppID,
+		"GRUNTLED_GITHUB_API_URL":  e.github.URL,
+		"GRUNTLED_GIT_URL":         e.github.GitURL,
+		"GRUNTLED_PUBLIC_URL":      "https://gruntled.example.invalid/",
+		"GRUNTLED_POLL_INTERVAL":   "20ms",
+		"GRUNTLED_SECRETS_DIR":     e.secrets,
+		"GRUNTLED_RESULTS_DIR":     e.results,
+		"GRUNTLED_SCRATCH_DIR":     filepath.Join(dir, "scratch"),
+		"GRUNTLED_WORK_DIR":        e.work,
+		"GRUNTLED_CACHE_DIR":       filepath.Join(dir, "cache"),
+		"UNRELATED_SERVER_SETTING": "must-not-reach-terragrunt",
+	} {
+		t.Setenv(name, value)
+	}
+
+	e.unit(t, "network", noChanges)
+	e.github.Push(t)
+	return e
+}
+
+func (e *environment) keyFile() string { return filepath.Join(e.secrets, "app", "private-key.pem") }
+
+func (e *environment) secret(t *testing.T, name, value string) {
+	t.Helper()
+	write(t, filepath.Join(e.secrets, "terragrunt", name), value)
+}
+
+// unit sets a unit's plan in the branch that is checked out. Without a plan, the unit fails.
+func (e *environment) unit(t *testing.T, name, plan string) {
+	t.Helper()
+	write(t, filepath.Join(e.github.Work, "infrastructure", name, "plan.json"), plan)
+}
+
+// start runs a server until the test ends or stop is called.
+func (e *environment) start(t *testing.T) (stop func()) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- server.Run(ctx, e.log) }()
+	stop = sync.OnceFunc(func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("the server failed: %v", err)
+		}
+	})
+	t.Cleanup(func() {
+		stop()
+		// The log can be public.
+		for _, private := range []string{filepath.Dir(e.work), e.github.URL, "infrastructure/", github.RemoteText, "fatal:", "error: "} {
+			if strings.Contains(e.log.String(), private) {
+				t.Errorf("the log contains %q", private)
+			}
+		}
+		for name, text := range map[string]string{"GitHub": e.github.Received(), "the log": e.log.String()} {
+			if strings.Contains(text, marker) {
+				t.Errorf("%s contains the marker:\n%s", name, text)
+			}
+		}
+		if t.Failed() {
+			t.Logf("server log:\n%s", e.log)
+		}
+	})
+	return stop
+}
+
+// check waits for the check on a commit.
+func (e *environment) check(t *testing.T, commit string) github.Check {
+	t.Helper()
+	eventually(t, "a check on "+commit, func() bool { return len(e.github.Checks(commit)) > 0 })
+	return e.github.Checks(commit)[0]
+}
+
+// runs returns the content of every run.json.
+func (e *environment) runs(t *testing.T) []map[string]any {
+	t.Helper()
+	files, err := filepath.Glob(filepath.Join(e.results, "runs", "*", "run.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var runs []map[string]any
+	for _, file := range files {
+		data, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var run map[string]any
+		if err := json.Unmarshal(data, &run); err != nil {
+			t.Fatal(err)
+		}
+		runs = append(runs, run)
+	}
+	return runs
+}
+
+func TestPlansNewPullRequestsAndCommits(t *testing.T) {
+	e := setUp(t)
+	stop := e.start(t)
+
+	e.github.Checkout(t, "feature")
+	e.unit(t, "network", create)
+	first := e.github.Push(t)
+	e.github.SetPullRequest(189, first)
+	check := e.check(t, first)
+	if check.Name != "gruntled plan" || check.Conclusion != "success" || check.Output.Title != "Low risk" {
+		t.Errorf("got check %+v", check)
+	}
+	run := e.runs(t)[0]
+	id, _ := run["run_id"].(string)
+	if !strings.HasSuffix(id, "Z-plan-pr189") || run["pr"] != 189.0 || run["head"] != first || run["commit"] != first[:7] {
+		t.Errorf("got run %v for commit %s", run, first)
+	}
+	// Without this the checks for the marker would prove nothing.
+	for _, file := range []string{"private/log.txt", "private/plans/network.txt"} {
+		if data, err := os.ReadFile(filepath.Join(e.results, "runs", id, file)); err != nil || !strings.Contains(string(data), marker) {
+			t.Errorf("%s doesn't contain the marker: %v\n%s", file, err, data)
+		}
+	}
+	if want := "https://gruntled.example.invalid/runs/" + id; check.DetailsURL != want {
+		t.Errorf("the check links to %q, want %q", check.DetailsURL, want)
+	}
+
+	e.unit(t, "network", destroy)
+	second := e.github.Push(t)
+	e.github.SetPullRequest(189, second)
+	if check := e.check(t, second); check.Conclusion != "neutral" {
+		t.Errorf("got check %+v", check)
+	}
+
+	// A commit is planned once, even by a new server.
+	eventually(t, "the run to be marked", func() bool { return e.runs(t)[1]["posted_at"] != nil })
+	stop()
+	e.start(t)
+	time.Sleep(200 * time.Millisecond)
+	if runs := e.runs(t); len(runs) != 2 || len(e.github.Checks(first)) != 1 || len(e.github.Checks(second)) != 1 {
+		t.Errorf("got %d runs and checks %v and %v, want one per commit", len(runs), e.github.Checks(first), e.github.Checks(second))
+	}
+}
+
+// Only main has the new unit, and only the pull request has the change.
+func TestPlansTheMergeIntoCurrentMain(t *testing.T) {
+	e := setUp(t)
+	e.github.Checkout(t, "feature")
+	e.unit(t, "network", create)
+	commit := e.github.Push(t)
+	e.github.Checkout(t, "main")
+	e.unit(t, "added-to-main", destroy)
+	e.github.Push(t)
+	e.github.SetPullRequest(1, commit)
+	e.start(t)
+
+	first := e.check(t, commit)
+	for _, want := range []string{"| `network` | changes | 1 | 0 | 0 | 0 |", "| `added-to-main` | changes | 0 | 0 | 0 | 1 |"} {
+		if !strings.Contains(first.Output.Summary, want) {
+			t.Errorf("%q is missing from:\n%s", want, first.Output.Summary)
+		}
+	}
+
+	// main moves again while the server runs.
+	e.github.Checkout(t, "main")
+	e.unit(t, "added-later", create)
+	e.github.Push(t)
+	e.github.Checkout(t, "another")
+	commit = e.github.Push(t)
+	e.github.Checkout(t, "main")
+	e.unit(t, "added-last", create)
+	e.github.Push(t)
+	e.github.SetPullRequest(2, commit)
+	if second := e.check(t, commit); !strings.Contains(second.Output.Summary, "added-last") {
+		t.Errorf("the plan doesn't cover current main:\n%s", second.Output.Summary)
+	}
+}
+
+func TestConclusion(t *testing.T) {
+	e := setUp(t)
+	e.start(t)
+	for i, test := range []struct{ name, plan, conclusion, title string }{
+		{"no changes", noChanges, "success", "No changes"},
+		{"create", create, "success", "Low risk"},
+		{"destroy", destroy, "neutral", "High risk"},
+		{"failed unit", "", "failure", "Not every unit was planned"},
+		{"unrecognised plan", "{}", "failure", "Not every unit was planned"},
+	} {
+		e.github.Checkout(t, "pr"+strings.ReplaceAll(test.name, " ", "-"))
+		e.unit(t, "app", test.plan)
+		commit := e.github.Push(t)
+		e.github.SetPullRequest(i+1, commit)
+		if check := e.check(t, commit); check.Conclusion != test.conclusion || check.Output.Title != test.title {
+			t.Errorf("%s: got %s with title %q, want %s with %q", test.name, check.Conclusion, check.Output.Title, test.conclusion, test.title)
+		}
+	}
+}
+
+// Nothing can be planned here, so there are no units to report. The reason stays private.
+func TestRunsWithoutUnitsFail(t *testing.T) {
+	e := setUp(t)
+	e.github.Checkout(t, "conflict")
+	e.unit(t, "network", create)
+	conflict := e.github.Push(t)
+	e.github.Checkout(t, "main")
+	e.unit(t, "network", destroy)
+	e.github.Push(t)
+	e.github.SetPullRequest(1, conflict)
+	e.start(t)
+	checkFailed := func(commit string) {
+		t.Helper()
+		check := e.check(t, commit)
+		if check.Conclusion != "failure" || check.Output.Title != "The run failed" || strings.Contains(check.Output.Summary, "network") {
+			t.Errorf("got check %+v", check)
+		}
+	}
+	checkFailed(conflict)
+	logs, err := filepath.Glob(filepath.Join(e.results, "runs", "*-pr1", "private", "log.txt"))
+	if err != nil || len(logs) != 1 {
+		t.Fatalf("got logs %v and error %v", logs, err)
+	}
+	if log, err := os.ReadFile(logs[0]); err != nil || !strings.Contains(string(log), "infrastructure/network/plan.json") {
+		t.Errorf("the private log doesn't name the conflict: %q %v", log, err)
+	}
+
+	e.github.Checkout(t, "main")
+	if err := os.Remove(filepath.Join(e.github.Work, "infrastructure/network/plan.json")); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(e.github.Work, "infrastructure", "OTHER"), "")
+	e.github.Push(t)
+	e.github.Checkout(t, "no-units")
+	commit := e.github.Push(t)
+	e.github.SetPullRequest(2, commit)
+	checkFailed(commit)
+}
+
+func TestForksAreNeverPlanned(t *testing.T) {
+	e := setUp(t)
+	e.github.Checkout(t, "fork")
+	fork := e.github.Push(t)
+	e.github.Checkout(t, "deleted-fork")
+	deleted := e.github.Push(t)
+	e.github.Checkout(t, "own")
+	own := e.github.Push(t)
+	e.github.SetForkPullRequest(1, fork, false)
+	e.github.SetForkPullRequest(2, deleted, true)
+	e.github.SetPullRequest(3, own)
+	e.start(t)
+	e.check(t, own)
+	if runs := e.runs(t); len(runs) != 1 || runs[0]["head"] != own {
+		t.Errorf("got runs %v, want only %s", runs, own)
+	}
+}
+
+// GitHub lists at most 100 pull requests at a time.
+func TestManyPullRequests(t *testing.T) {
+	e := setUp(t)
+	e.github.Checkout(t, "own")
+	own := e.github.Push(t)
+	for number := range 100 {
+		e.github.SetForkPullRequest(number+1, own, false)
+	}
+	e.github.SetPullRequest(101, own)
+	e.start(t)
+	e.check(t, own)
+}
+
+func TestTerragruntEnvironment(t *testing.T) {
+	e := setUp(t)
+	e.secret(t, "TF_ENCRYPTION", "line one\nline two\n")
+	e.secret(t, "PATH", "/not/this")
+	// These would replace or hide what is planned.
+	e.secret(t, "TG_FILTER", "!./network")
+	e.secret(t, "TF_DATA_DIR", "/old")
+	// How Kubernetes mounts a secret.
+	write(t, filepath.Join(e.secrets, "terragrunt", "..data", "HIDDEN"), "not a variable")
+	if err := os.Symlink(filepath.Join("..data", "HIDDEN"), filepath.Join(e.secrets, "terragrunt", "LINKED")); err != nil {
+		t.Fatal(err)
+	}
+	e.github.Checkout(t, "feature")
+	commit := e.github.Push(t)
+	e.github.SetPullRequest(1, commit)
+	e.start(t)
+	e.check(t, commit)
+
+	key, err := os.ReadFile(e.keyFile())
+	if err != nil {
+		t.Fatal(err)
+	}
+	files, err := filepath.Glob(filepath.Join(e.calls, "*-t*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Two versions before the plan and again during it, the plan, the one that OpenTofu makes, finding the units and
+	// showing the plan.
+	if len(files) != 8 {
+		t.Errorf("got %d calls, want 8: %v", len(files), files)
+	}
+	standIns := 0
+	for _, file := range files {
+		data, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := string(data)
+		var names []string
+		for line := range strings.Lines(got) {
+			// The shell that runs the stand-ins adds the first three.
+			if name, _, ok := strings.Cut(line, "="); ok && !slices.Contains([]string{"PWD", "SHLVL", "_", "OLDPWD"}, name) {
+				names = append(names, name)
+			}
+		}
+		if marked := strings.Contains(got, "GRUNTLED_STAND_IN=1\n"); marked {
+			standIns++
+			names = slices.DeleteFunc(names, func(name string) bool { return name == "GRUNTLED_STAND_IN" })
+		}
+		slices.Sort(names)
+		want := []string{
+			"AWS_SECRET_ACCESS_KEY", "HOME", "LINKED", "PATH", "TF_ENCRYPTION",
+			"TG_NON_INTERACTIVE", "TG_NO_COLOR", "TG_PROVIDER_CACHE_DIR",
+		}
+		if !slices.Equal(names, want) {
+			t.Errorf("%s got variables %v, want %v", filepath.Base(file), names, want)
+		}
+		for _, want := range []string{"AWS_SECRET_ACCESS_KEY=first\n", "TF_ENCRYPTION=line one\nline two\n", "PATH=" + os.Getenv("PATH") + "\n"} {
+			if !strings.Contains(got, want) {
+				t.Errorf("%s lacks %q:\n%s", filepath.Base(file), want, got)
+			}
+		}
+		if strings.Contains(got, "PRIVATE KEY") || strings.Contains(got, strings.Split(string(key), "\n")[1]) ||
+			strings.Contains(got, "fake-installation-token") {
+			t.Errorf("%s got the App's credentials", filepath.Base(file))
+		}
+	}
+	// Terragrunt starts OpenTofu only through gruntled.
+	if standIns != 1 {
+		t.Errorf("%d calls came through gruntled, want 1", standIns)
+	}
+}
+
+func TestReplacedSecretsAreUsed(t *testing.T) {
+	e := setUp(t)
+	e.start(t)
+	e.github.Checkout(t, "feature")
+	commit := e.github.Push(t)
+	e.github.SetPullRequest(1, commit)
+	e.check(t, commit)
+	if tokens := e.github.Tokens(); tokens != 1 {
+		t.Errorf("signed in %d times, want once", tokens)
+	}
+
+	// The old key and its token stop working.
+	e.github.NewKey(t, e.keyFile())
+	e.secret(t, "AWS_SECRET_ACCESS_KEY", "second")
+	if err := os.RemoveAll(e.calls); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(e.calls, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	commit = e.github.Push(t)
+	e.github.SetPullRequest(1, commit)
+	e.check(t, commit)
+	files, err := filepath.Glob(filepath.Join(e.calls, "*-terragrunt"))
+	if err != nil || len(files) == 0 {
+		t.Fatalf("no calls: %v", err)
+	}
+	for _, file := range files {
+		if data, err := os.ReadFile(file); err != nil || !strings.Contains(string(data), "AWS_SECRET_ACCESS_KEY=second\n") {
+			t.Errorf("Terragrunt got an old secret: %v\n%s", err, data)
+		}
+	}
+
+	// GitHub can also end a token early.
+	e.github.RevokeToken()
+	commit = e.github.Push(t)
+	e.github.SetPullRequest(1, commit)
+	e.check(t, commit)
+}
+
+// The plan must not be repeated, even if the server restarts before GitHub is back.
+func TestResultIsPostedOnceGitHubIsBack(t *testing.T) {
+	e := setUp(t)
+	hold := filepath.Join(e.calls, "hold")
+	write(t, hold, "")
+	e.github.Checkout(t, "feature")
+	e.unit(t, "network", destroy)
+	commit := e.github.Push(t)
+	e.github.SetPullRequest(1, commit)
+	stop := e.start(t)
+	eventually(t, "the plan", func() bool { return exists(filepath.Join(e.calls, "started")) })
+	e.github.SetDown(true)
+	if err := os.Remove(hold); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "a failed post", func() bool { return strings.Contains(e.log.String(), "will be posted later") })
+	run := e.runs(t)[0]
+	if run["status"] != "succeeded" || run["posted_at"] != nil {
+		t.Errorf("got run %v", run)
+	}
+	stop()
+
+	e.start(t)
+	time.Sleep(100 * time.Millisecond)
+	e.github.SetDown(false)
+	if check := e.check(t, commit); check.Conclusion != "neutral" {
+		t.Errorf("got check %+v", check)
+	}
+	eventually(t, "the run to be marked", func() bool { return e.runs(t)[0]["posted_at"] != nil })
+	if runs := e.runs(t); len(runs) != 1 {
+		t.Errorf("the commit was planned %d times", len(runs))
+	}
+}
+
+// open pushes an unchanged commit on a new branch and opens a pull request for it.
+func (e *environment) open(t *testing.T, number int) (commit string) {
+	t.Helper()
+	e.github.Checkout(t, fmt.Sprintf("open-%d", number))
+	commit = e.github.Push(t)
+	e.github.SetPullRequest(number, commit)
+	return commit
+}
+
+// What a git that was killed can leave behind must not stop later plans.
+func TestLeftoversOfKilledGit(t *testing.T) {
+	e := setUp(t)
+	stop := e.start(t)
+	e.check(t, e.open(t, 1))
+	repo := filepath.Join(e.work, "repo.git")
+	for i, test := range []struct {
+		name  string
+		leave func()
+	}{
+		{"checkout", func() {
+			write(t, filepath.Join(repo, "worktrees", "plan", "locked"), "initializing")
+			if err := os.RemoveAll(filepath.Join(e.work, "plan")); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"lock files", func() {
+			for _, file := range []string{"HEAD", "config", "packed-refs", "shallow", "refs/heads/main", "objects/info/commit-graph"} {
+				write(t, filepath.Join(repo, file+".lock"), "")
+			}
+		}},
+		{"empty config", func() { write(t, filepath.Join(repo, "config"), "") }},
+		{"broken config", func() { write(t, filepath.Join(repo, "config"), "[core") }},
+		{"empty objects", func() {
+			// Every object, so it includes those of main and of pull requests.
+			err := filepath.WalkDir(filepath.Join(repo, "objects"), func(path string, entry fs.DirEntry, err error) error {
+				if err != nil || entry.IsDir() {
+					return err
+				}
+				if err := os.Chmod(path, 0o600); err != nil {
+					return err
+				}
+				return os.Truncate(path, 0)
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"half-created repo", func() {
+			if err := os.RemoveAll(repo); err != nil {
+				t.Fatal(err)
+			}
+			write(t, filepath.Join(repo, "HEAD"), "")
+			write(t, filepath.Join(repo, "config.lock"), "")
+		}},
+	} {
+		t.Log(test.name)
+		stop()
+		test.leave()
+		commit := e.open(t, i+2)
+		stop = e.start(t)
+		e.check(t, commit)
+	}
+}
+
+// A plan that was killed can't delete what it downloaded, and part of that can be read-only.
+func TestDownloadsDoNotBuildUp(t *testing.T) {
+	e := setUp(t)
+	stop := e.start(t)
+	e.check(t, e.open(t, 1))
+	cache := filepath.Join(e.work, "plan", "infrastructure", ".terragrunt-cache")
+	for number := range 2 {
+		stop()
+		// What an earlier plan left.
+		module := filepath.Join(cache, "gruntled-1", "module")
+		write(t, filepath.Join(module, "file"), "")
+		if err := os.Chmod(module, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		commit := e.open(t, number+2)
+		stop = e.start(t)
+		if check := e.check(t, commit); check.Conclusion != "success" {
+			t.Errorf("got check %+v", check)
+		}
+		if exists(cache) {
+			t.Error("downloads were left behind")
+		}
+	}
+}
+
+// The server never fetches submodules, so nobody knows which units are in one.
+func TestSubmoduleIsUnknown(t *testing.T) {
+	e := setUp(t)
+	e.github.Checkout(t, "submodule")
+	for _, args := range [][]string{
+		{"config", "--file", ".gitmodules", "submodule.sub.path", "infrastructure/sub"},
+		{"config", "--file", ".gitmodules", "submodule.sub.url", "https://example.invalid/sub.git"},
+		{"update-index", "--add", "--cacheinfo", "160000," + strings.Repeat("a", 40) + ",infrastructure/sub"},
+	} {
+		if output, err := exec.Command("git", append([]string{"-C", e.github.Work}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("%v: %v\n%s", args, err, output)
+		}
+	}
+	// Without it, git add would remove the submodule from the index.
+	if err := os.Mkdir(filepath.Join(e.github.Work, "infrastructure", "sub"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	commit := e.github.Push(t)
+	e.github.SetPullRequest(1, commit)
+	e.start(t)
+	check := e.check(t, commit)
+	if check.Conclusion != "failure" || !strings.Contains(check.Output.Summary, "| `sub` | unknown | - |") ||
+		!strings.Contains(check.Output.Summary, "1 unit has no changes") {
+		t.Errorf("got check %+v", check)
+	}
+}
+
+// These come from the pull request, so it fails right away. What is wrong stays private.
+func TestProjectThatCannotBePlanned(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		// change breaks the project in the directory it is given.
+		change func(t *testing.T, project string)
+		want   string
+	}{
+		{"excludes file", func(t *testing.T, project string) {
+			write(t, filepath.Join(project, ".terragrunt-excludes"), "network")
+		}, ".terragrunt-excludes"},
+		{"unit and stack in one directory", func(t *testing.T, project string) {
+			write(t, filepath.Join(project, "network", "terragrunt.hcl"), "")
+			write(t, filepath.Join(project, "network", "terragrunt.stack.hcl"), "")
+		}, "contains both"},
+		{"no place for downloads", func(t *testing.T, project string) {
+			write(t, filepath.Join(project, ".terragrunt-cache"), "")
+		}, "directory for downloads"},
+		{"link to itself", func(t *testing.T, project string) {
+			if err := errors.Join(os.RemoveAll(project), os.Symlink(filepath.Base(project), project)); err != nil {
+				t.Fatal(err)
+			}
+		}, "working directory can't be read"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			e := setUp(t)
+			e.github.Checkout(t, "broken")
+			test.change(t, filepath.Join(e.github.Work, "infrastructure"))
+			commit := e.github.Push(t)
+			e.github.SetPullRequest(1, commit)
+			e.start(t)
+			if check := e.check(t, commit); check.Conclusion != "failure" || strings.Contains(check.Output.Summary, test.want) {
+				t.Errorf("got check %+v", check)
+			}
+			if log := e.log.String(); strings.Contains(log, "could not update") || strings.Contains(log, test.want) {
+				t.Errorf("it was tried again, or the log says why:\n%s", log)
+			}
+			logs, err := filepath.Glob(filepath.Join(e.results, "runs", "*", "private", "log.txt"))
+			if err != nil || len(logs) != 1 {
+				t.Fatalf("got logs %v and error %v", logs, err)
+			}
+			if log, err := os.ReadFile(logs[0]); err != nil || !strings.Contains(string(log), test.want) {
+				t.Errorf("the private log doesn't say why: %q %v", log, err)
+			}
+		})
+	}
+}
+
+// Docker kills a container after 10 seconds.
+func TestStopsWhileGitIsStalled(t *testing.T) {
+	e := setUp(t)
+	e.open(t, 1)
+	e.github.StallGit(true)
+	stop := e.start(t)
+	eventually(t, "a fetch", func() bool { return strings.Contains(e.github.Received(), "GET /git/") })
+	time.Sleep(200 * time.Millisecond)
+	start := time.Now()
+	stop()
+	if took := time.Since(start); took > 6*time.Second {
+		t.Errorf("it took %v to stop", took)
+	}
+}
+
+func TestChecksAreUpdatedInPlace(t *testing.T) {
+	e := setUp(t)
+	commit := e.open(t, 1)
+	// Another App's check must be left alone, even one that claims to be for the same run. There is more than one page.
+	for range 100 {
+		e.github.AddCheck(github.Check{Name: "gruntled plan", HeadSHA: commit})
+	}
+	own := func() (own []github.Check) {
+		for _, check := range e.github.Checks(commit) {
+			if fmt.Sprint(check.App.ID) == github.AppID {
+				own = append(own, check)
+			}
+		}
+		return own
+	}
+	posted := func() bool {
+		runs := e.runs(t)
+		return len(runs) == 1 && runs[0]["posted_at"] != nil
+	}
+
+	// GitHub creates the check, but its answer is lost.
+	e.github.LoseNextCheck()
+	stop := e.start(t)
+	eventually(t, "the check", posted)
+	if checks := own(); len(checks) != 1 {
+		t.Errorf("after a lost answer there are %d checks, want 1", len(checks))
+	}
+
+	// The server stops after posting the check, but before recording that.
+	stop()
+	files, err := filepath.Glob(filepath.Join(e.results, "runs", "*", "run.json"))
+	if err != nil || len(files) != 1 {
+		t.Fatalf("got runs %v and error %v", files, err)
+	}
+	run := e.runs(t)[0]
+	e.github.AddCheck(github.Check{Name: "gruntled plan", HeadSHA: commit, ExternalID: run["run_id"].(string)})
+	delete(run, "posted_at")
+	data, err := json.Marshal(run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, files[0], string(data))
+	e.start(t)
+	eventually(t, "the check to be posted again", posted)
+	if checks := own(); len(checks) != 1 || checks[0].ExternalID != run["run_id"] || checks[0].Conclusion != "success" {
+		t.Errorf("after a restart the checks are %+v, want 1", checks)
+	}
+}
+
+const backingOff = "GitHub is unavailable, waiting"
+
+// A pull request with a problem of its own must not make the others wait.
+func TestPollingBacksOffOnlyWithoutGitHub(t *testing.T) {
+	e := setUp(t)
+	e.github.SetPullRequest(1, strings.Repeat("d", 40))
+	e.start(t)
+	eventually(t, "two attempts", func() bool { return strings.Count(e.log.String(), "could not update") > 1 })
+	if strings.Contains(e.log.String(), backingOff) {
+		t.Error("polling slowed down because of one pull request")
+	}
+	e.check(t, e.open(t, 2))
+
+	e.github.SetDown(true)
+	eventually(t, "polling to slow down", func() bool { return strings.Contains(e.log.String(), backingOff) })
+}
+
+func TestPollingBacksOffWithoutGitRemote(t *testing.T) {
+	e := setUp(t)
+	t.Setenv("GRUNTLED_GIT_URL", "http://127.0.0.1:1/nothing-listens-here.git")
+	e.open(t, 1)
+	e.start(t)
+	eventually(t, "polling to slow down", func() bool { return strings.Contains(e.log.String(), backingOff) })
+	if runs := e.runs(t); len(runs) > 0 {
+		t.Errorf("got runs %v", runs)
+	}
+}
+
+func TestPullRequestThatCanNeverBeCheckedOut(t *testing.T) {
+	e := setUp(t)
+	e.github.Checkout(t, "long-name")
+	commit := e.github.PushFile(t, "infrastructure/"+strings.Repeat("x", 300))
+	e.github.SetPullRequest(1, commit)
+	e.start(t)
+	if check := e.check(t, commit); check.Conclusion != "failure" || check.Output.Title != "The run failed" {
+		t.Errorf("got check %+v", check)
+	}
+	logs, err := filepath.Glob(filepath.Join(e.results, "runs", "*", "private", "log.txt"))
+	if err != nil || len(logs) != 1 {
+		t.Fatalf("got logs %v and error %v", logs, err)
+	}
+	if log, err := os.ReadFile(logs[0]); err != nil || !strings.Contains(string(log), "File name too long") {
+		t.Errorf("the private log doesn't say why: %q %v", log, err)
+	}
+	if strings.Contains(e.log.String(), "xxx") {
+		t.Error("the server's log names the file")
+	}
+}
+
+// A problem on this machine says nothing about the pull request, however long it lasts.
+func TestLocalProblemsAreRetried(t *testing.T) {
+	unusable := func(dir func(*environment) string) func(*testing.T, *environment) func() {
+		return func(t *testing.T, e *environment) func() {
+			path := dir(e)
+			if err := os.MkdirAll(path, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(path, 0o500); err != nil {
+				t.Fatal(err)
+			}
+			repair := func() { _ = os.Chmod(path, 0o700) }
+			t.Cleanup(repair)
+			return repair
+		}
+	}
+	secret := func(name, value string) func(*testing.T, *environment) func() {
+		return func(t *testing.T, e *environment) func() {
+			e.secret(t, name, value)
+			return func() {
+				if err := os.Remove(filepath.Join(e.secrets, "terragrunt", name)); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+	}
+	missing := func(tool string) func(*testing.T, *environment) func() {
+		return func(t *testing.T, e *environment) func() {
+			path := filepath.Join(filepath.Dir(e.work), "bin", tool)
+			script, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			replace := func(script string) {
+				// A running script can't be overwritten.
+				if err := errors.Join(os.WriteFile(path+".new", []byte(script), 0o700), os.Rename(path+".new", path)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			replace("#!/bin/sh\nexit 127\n")
+			return func() { replace(string(script)) }
+		}
+	}
+	for _, test := range []struct {
+		name string
+		// fail breaks something until repair is called.
+		fail func(t *testing.T, e *environment) (repair func())
+	}{
+		{"work", unusable(func(e *environment) string { return e.work })},
+		{"results", unusable(func(e *environment) string { return e.results })},
+		{"scratch", unusable(func(e *environment) string { return filepath.Join(filepath.Dir(e.work), "scratch") })},
+		{"cache", unusable(func(e *environment) string { return filepath.Join(filepath.Dir(e.work), "cache") })},
+		{"terragrunt", missing("terragrunt")},
+		{"tofu", missing("tofu")},
+		{"setting for unit files", secret("TG_CONFIG", "other.hcl")},
+		{"setting for part of a plan", secret("TF_CLI_ARGS_plan", "-target=a.b")},
+		{"full volume", func(t *testing.T, e *environment) func() {
+			fill(t, func(string) bool { return true })
+			return func() { fill(t, func(string) bool { return false }) }
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			e := setUp(t)
+			commit := e.open(t, 1)
+			repair := test.fail(t, e)
+			e.start(t)
+			eventually(t, "many attempts", func() bool { return strings.Count(e.log.String(), "could not update") > 7 })
+			if len(e.github.Checks(commit)) > 0 || strings.Contains(e.log.String(), backingOff) {
+				t.Errorf("got checks %v and log\n%s", e.github.Checks(commit), e.log)
+			}
+			repair()
+			if check := e.check(t, commit); check.Conclusion != "success" {
+				t.Errorf("got check %+v", check)
+			}
+			if runs := e.runs(t); len(runs) != 1 {
+				t.Errorf("got runs %v, want one", runs)
+			}
+		})
+	}
+}
+
+var full atomic.Pointer[func(dir string) bool]
+
+func init() {
+	real := disk.Free
+	disk.Free = func(dir string) (uint64, error) {
+		if isFull := full.Load(); isFull != nil && (*isFull)(dir) {
+			return 0, nil
+		}
+		return real(dir)
+	}
+}
+
+// fill makes volumes look full until the test ends.
+func fill(t *testing.T, isFull func(dir string) bool) {
+	t.Helper()
+	full.Store(&isFull)
+	t.Cleanup(func() { full.Store(nil) })
+}
+
+// These start only once a pull request is being planned, so it could be to blame. They are tried again, but not forever.
+func TestProblemsDuringAPlan(t *testing.T) {
+	// shim replaces git with a script that runs commands for one of its subcommands.
+	shim := func(subcommand, commands string) func(*testing.T, *environment) {
+		return func(t *testing.T, e *environment) {
+			real, err := exec.LookPath("git")
+			if err != nil {
+				t.Fatal(err)
+			}
+			script := fmt.Sprintf("#!/bin/sh\nif [ -e %q ]; then case \"$*\" in *%q*) %s ;; esac; fi\nexec %q \"$@\"\n",
+				filepath.Join(e.calls, "broken"), subcommand, commands, real)
+			if err := os.WriteFile(filepath.Join(filepath.Dir(e.work), "bin", "git"), []byte(script), 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	nothing := func(*testing.T, *environment) {}
+	for _, test := range []struct {
+		name string
+		// Before the plan, prepare makes git fail, or broken makes the stand-in for Terragrunt fail, as long as broken exists.
+		prepare func(*testing.T, *environment)
+		broken  string
+	}{
+		{"git was killed", shim("worktree add", "kill -9 $$"), ""},
+		{"a child of git was killed", shim("worktree add", "exit 137"), ""},
+		{"git can't list submodules", shim("ls-files --stage", "echo fatal: "+marker+" >&2; exit 128"), ""},
+		{"git was killed while listing submodules", shim("ls-files --stage", "kill -9 $$"), ""},
+		{"Terragrunt was killed", nothing, "kill -9 $$"},
+		{"no stand-in for OpenTofu", func(t *testing.T, e *environment) {
+			// Only a run has a directory there, and this takes the place of the one for the stand-in.
+			write(t, filepath.Join(e.calls, "version"), fmt.Sprintf(
+				"if [ -e %q ]; then for run in %q/*-pr1; do [ ! -d \"$run\" ] || mkdir \"$run/bin\"; done; fi",
+				filepath.Join(e.calls, "broken"), filepath.Join(filepath.Dir(e.work), "scratch")))
+		}, ""},
+		{"the volume filled up", func(t *testing.T, e *environment) {
+			fill(t, func(string) bool { return exists(filepath.Join(e.calls, "full")) })
+		}, `touch "$calls/full"; sleep 0.2; rm "$calls/full"; exit 1`},
+	} {
+		for _, lasting := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, lasting: %t", test.name, lasting), func(t *testing.T) {
+				e := setUp(t)
+				test.prepare(t, e)
+				broken := filepath.Join(e.calls, "broken")
+				write(t, broken, test.broken)
+				commit := e.open(t, 1)
+				e.start(t)
+				eventually(t, "an attempt", func() bool { return strings.Contains(e.log.String(), "could not update") })
+				if len(e.github.Checks(commit)) > 0 {
+					t.Error("the pull request was blamed right away")
+				}
+				want := "failure"
+				if !lasting {
+					want = "success"
+					if err := os.Remove(broken); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if check := e.check(t, commit); check.Conclusion != want {
+					t.Errorf("got %s, want %s", check.Conclusion, want)
+				}
+				if runs := e.runs(t); len(runs) != 1 {
+					t.Errorf("got runs %v, want one", runs)
+				}
+			})
+		}
+	}
+}
+
+// Names in a pull request must not decide who is to blame.
+func TestMisleadingFileName(t *testing.T) {
+	e := setUp(t)
+	e.github.Checkout(t, "misleading")
+	commit := e.github.PushFile(t, "infrastructure/out of memory/unable to write/No space left on device/"+strings.Repeat("x", 300))
+	e.github.SetPullRequest(1, commit)
+	e.start(t)
+	if check := e.check(t, commit); check.Conclusion != "failure" {
+		t.Errorf("got check %+v", check)
+	}
+	if strings.Contains(e.log.String(), "could not update") {
+		t.Error("it was tried more than once")
+	}
+}
+
+// Everything but the download of commits works.
+func TestPollingBacksOffWithoutPacks(t *testing.T) {
+	for _, status := range []int{http.StatusInternalServerError, http.StatusTooManyRequests} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			e := setUp(t)
+			e.github.RefusePacks(status)
+			commit := e.open(t, 1)
+			e.start(t)
+			eventually(t, "polling to slow down", func() bool { return strings.Contains(e.log.String(), backingOff) })
+			e.github.RefusePacks(0)
+			e.check(t, commit)
+			details, err := os.ReadFile(filepath.Join(e.work, "last-problem.txt"))
+			if err != nil || !strings.Contains(string(details), fmt.Sprint(status)) {
+				t.Errorf("the details don't say why: %v\n%s", err, details)
+			}
+		})
+	}
+}
+
+// If git has a problem of its own, fetching everything again and again doesn't help.
+func TestBrokenGitFetchesNothing(t *testing.T) {
+	e := setUp(t)
+	real, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := fmt.Sprintf("#!/bin/sh\ncase \"$*\" in *is-bare-repository*) exit 128 ;; esac\nexec %q \"$@\"\n", real)
+	if err := os.WriteFile(filepath.Join(filepath.Dir(e.work), "bin", "git"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	commit := e.open(t, 1)
+	e.start(t)
+	time.Sleep(2 * time.Second)
+	if packs := strings.Count(e.github.Received(), "command=fetch"); packs > 0 {
+		t.Errorf("commits were fetched %d times", packs)
+	}
+	if attempts := strings.Count(e.log.String(), "could not update"); attempts == 0 || attempts > 8 {
+		t.Errorf("got %d attempts in 2 seconds, want fewer and fewer", attempts)
+	}
+	if len(e.github.Checks(commit)) > 0 {
+		t.Error("the pull request was blamed")
+	}
+}
+
+func TestForeignWorkDirectory(t *testing.T) {
+	for _, name := range []string{"plan", "repo.git"} {
+		t.Run(name, func(t *testing.T) {
+			e := setUp(t)
+			file := filepath.Join(e.work, name, "precious")
+			write(t, file, "")
+			e.open(t, 1)
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			if err := server.Run(ctx, e.log); err == nil || !strings.Contains(err.Error(), "GRUNTLED_WORK_DIR") {
+				t.Errorf("got error %v", err)
+			}
+			if !exists(file) {
+				t.Error("a file that gruntled didn't create was deleted")
+			}
+		})
+	}
+}
+
+func TestBranchSetting(t *testing.T) {
+	e := setUp(t)
+	t.Setenv("GRUNTLED_BRANCH", "tmp_release/1.0")
+	e.github.Checkout(t, "tmp_release/1.0")
+	e.unit(t, "only-in-release", create)
+	e.github.Push(t)
+	e.github.Checkout(t, "into-main")
+	ignored := e.github.Push(t)
+	e.github.SetPullRequest(1, ignored)
+	e.github.Checkout(t, "into-release")
+	for number := range 2 {
+		commit := e.github.Push(t)
+		e.github.SetPullRequestInto("tmp_release/1.0", number+2, commit)
+		if number == 0 {
+			e.start(t)
+		}
+		if check := e.check(t, commit); !strings.Contains(check.Output.Summary, "`only-in-release` | changes") {
+			t.Errorf("the plan doesn't cover the branch:\n%s", check.Output.Summary)
+		}
+	}
+	if len(e.github.Checks(ignored)) > 0 {
+		t.Error("a pull request into main was planned")
+	}
+}
+
+func TestOnlyPullRequestsIntoMainArePlanned(t *testing.T) {
+	e := setUp(t)
+	e.github.Checkout(t, "stacked")
+	stacked := e.github.Push(t)
+	e.github.SetPullRequestInto("develop", 1, stacked)
+	e.start(t)
+	e.check(t, e.open(t, 2))
+	if runs := e.runs(t); len(runs) != 1 || len(e.github.Checks(stacked)) > 0 {
+		t.Errorf("got runs %v and checks %v", runs, e.github.Checks(stacked))
+	}
+	e.github.SetPullRequest(1, stacked)
+	e.check(t, stacked)
+}
+
+func TestStoppedPlanIsRepeated(t *testing.T) {
+	e := setUp(t)
+	hold := filepath.Join(e.calls, "hold")
+	write(t, hold, "")
+	e.github.Checkout(t, "feature")
+	commit := e.github.Push(t)
+	e.github.SetPullRequest(1, commit)
+	stop := e.start(t)
+	eventually(t, "the plan", func() bool { return exists(filepath.Join(e.calls, "started")) })
+	stop()
+	if runs := e.runs(t); len(runs) != 1 || runs[0]["status"] != "interrupted" || len(e.github.Checks(commit)) > 0 {
+		t.Errorf("got runs %v and checks %v", runs, e.github.Checks(commit))
+	}
+	if err := os.Remove(hold); err != nil {
+		t.Fatal(err)
+	}
+	e.start(t)
+	e.check(t, commit)
+}
+
+func TestInvalidConfiguration(t *testing.T) {
+	setUp(t)
+	for name, value := range map[string]string{
+		"GRUNTLED_REPO": "", "GRUNTLED_GITHUB_APP_ID": "", "GRUNTLED_PUBLIC_URL": "gruntled.example.invalid", "GRUNTLED_POLL_INTERVAL": "0s",
+		"GRUNTLED_BRANCH": "not a branch",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv(name, value)
+			if err := server.Run(t.Context(), &syncBuffer{}); err == nil || !strings.Contains(err.Error(), name) {
+				t.Errorf("got error %v", err)
+			}
+		})
+	}
+}
+
+func exists(file string) bool {
+	_, err := os.Stat(file)
+	return err == nil
+}
+
+func eventually(t *testing.T, what string, done func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(20 * time.Second); !done(); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+	}
+}
+
+func write(t *testing.T, file, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// syncBuffer is a buffer that can be read while it is written to.
+type syncBuffer struct {
+	mu     sync.Mutex
+	buffer bytes.Buffer
+}
+
+func (b *syncBuffer) Write(data []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buffer.Write(data)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buffer.String()
+}

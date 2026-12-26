@@ -43,7 +43,7 @@ func TestSummaryFormat(t *testing.T) {
     }
   ]
 }`
-	summary := Summarise("20261226T140312Z-plan", KindPlan, "c15c54e", terragrunt.Versions{Terragrunt: "1.2.0", OpenTofu: "1.13.2"}, []Unit{
+	summary := Summarise("20261226T140312Z-plan", KindPlan, 0, "c15c54e", terragrunt.Versions{Terragrunt: "1.2.0", OpenTofu: "1.13.2"}, []Unit{
 		{
 			Name: "app/api", Status: Changes, Provisional: true,
 			Counts: Counts{Create: 1, Update: 2, Replace: 3, Destroy: 4, Import: 5, Forget: 6, Move: 7, Output: 8},
@@ -56,6 +56,14 @@ func TestSummaryFormat(t *testing.T) {
 	}
 	if string(got) != want {
 		t.Errorf("got:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+// A run without units, such as one with a merge conflict, must never look harmless.
+func TestSummaryWithoutUnits(t *testing.T) {
+	summary := Summarise("20261226T140312Z-plan-pr189", KindPlan, 189, "c15c54e", terragrunt.Versions{}, nil)
+	if summary.Result != Incomplete || summary.Risk != High || summary.PR != 189 {
+		t.Errorf("got %+v", summary)
 	}
 }
 
@@ -83,7 +91,7 @@ func TestSummaryResult(t *testing.T) {
 				units = append(units, Unit{Name: "unit", Status: status})
 			}
 			for kind, want := range map[Kind]Completion{KindPlan: test.plan, KindDrift: test.drift} {
-				if got := Summarise("", kind, "", terragrunt.Versions{}, units).Result; got != want {
+				if got := Summarise("", kind, 0, "", terragrunt.Versions{}, units).Result; got != want {
 					t.Errorf("%s: got %s, want %s", kind, got, want)
 				}
 			}

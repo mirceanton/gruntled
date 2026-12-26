@@ -2,7 +2,7 @@
 
 A private GitOps runner for [Terragrunt](https://terragrunt.gruntwork.io) and [OpenTofu](https://opentofu.org).
 
-> **Status:** early development. Only first versions of `gruntled plan` and `gruntled drift` exist.
+> **Status:** early development. Only first versions of `gruntled plan`, `gruntled drift` and `gruntled serve` exist.
 
 Running Terragrunt from a public repo's CI tends to put full plans in public logs. `gruntled` runs it on your own
 hardware instead. GitHub gets unit names, change counts, a risk level and a link. Full plans and errors stay in a
@@ -110,6 +110,7 @@ count as drift too. It plans every unit and prints the same output, plus a resul
 go test ./...    # unit tests
 test/level1.sh   # builds the image and tests it against test/project, needs only Docker
 test/level2.sh   # the same tests and a few more, with encrypted state in an S3 container
+test/level3.sh   # runs the image as a server against a fake GitHub
 test/check.sh    # checks test/project itself, without gruntled
 ```
 
