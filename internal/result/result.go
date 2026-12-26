@@ -25,7 +25,9 @@ func (s Status) Planned() bool {
 
 // Counts holds the number of resources with each kind of change.
 type Counts struct {
-	Create, Update, Destroy int
+	Create  int `json:"create"`
+	Update  int `json:"update"`
+	Destroy int `json:"destroy"`
 }
 
 // Unit is the result of one unit. Counts are only meaningful when Status is planned.

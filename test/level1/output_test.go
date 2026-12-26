@@ -1,0 +1,368 @@
+//go:build level1
+
+package level1
+
+import (
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+)
+
+// marker is the sensitive value in the secrets unit. It must never be published.
+const marker = "FAKE-SENSITIVE-MARKER-DO-NOT-PUBLISH"
+
+// markerProject returns a project whose readable plan contains the marker. OpenTofu shows the old output of a changed
+// terraform_data in plain text, because only its input is marked sensitive. database fails too, so there is error text.
+func markerProject(t *testing.T) string {
+	t.Helper()
+	project := appliedProject(t)
+	applyScenario(t, "plan-failure", project)
+	edit(t, filepath.Join(project, "infrastructure/secrets/main.tf"), `sensitive("`, `sensitive("NEW-`)
+	return project
+}
+
+func TestSavedRun(t *testing.T) {
+	t.Parallel()
+	run := newPlan(t, markerProject(t))
+	run.cmd.Env = append(run.cmd.Env, "CI=true")
+	if exit := run.run(t); exit != 1 {
+		t.Errorf("exit code %d, want 1", exit)
+	}
+	run.checkScratch(t)
+	run.checkNothingPrivate(t)
+
+	want := []string{
+		"private/errors/app/api.txt", "private/errors/app/web.txt", "private/errors/database.txt", "private/errors/dns.txt",
+		"private/log.txt",
+		"private/plans/database.txt", "private/plans/network.txt", "private/plans/secrets.txt", "private/plans/standalone.txt",
+		"run.json", "summary.json",
+	}
+	if got := run.files(t); !slices.Equal(got, want) {
+		t.Errorf("got files %q, want %q", got, want)
+	}
+	for name, want := range map[string]string{
+		"private/errors/database.txt": "This unit fails to plan on purpose.",
+		"private/log.txt":             "This unit fails to plan on purpose.",
+		"private/plans/secrets.txt":   "terraform_data.marker will be updated in-place",
+	} {
+		if got := run.read(t, name); !strings.Contains(got, want) {
+			t.Errorf("%s doesn't contain %q:\n%s", name, want, got)
+		}
+	}
+	// Without this the checks for the marker would prove nothing.
+	if !strings.Contains(run.read(t, "private/plans/secrets.txt"), marker) {
+		t.Error("the private plan doesn't contain the marker")
+	}
+	if got := run.status(t); got != "failed" {
+		t.Errorf("status %q, want failed", got)
+	}
+
+	var summary struct {
+		RunID  string `json:"run_id"`
+		Result string
+		Tools  map[string]string
+		Units  []struct{ Name, Status string }
+	}
+	if err := json.Unmarshal([]byte(run.read(t, "summary.json")), &summary); err != nil {
+		t.Fatal(err)
+	}
+	if summary.RunID != filepath.Base(run.dir(t)) || !regexp.MustCompile(`^\d{8}T\d{6}Z-plan$`).MatchString(summary.RunID) {
+		t.Errorf("run ID %q in %s", summary.RunID, run.dir(t))
+	}
+	if summary.Result != "incomplete" || summary.Tools["terragrunt"] != "1.2.0" || summary.Tools["opentofu"] != "1.13.2" {
+		t.Errorf("got %+v", summary)
+	}
+	if len(summary.Units) != 7 || summary.Units[2].Name != "database" || summary.Units[2].Status != "failed" {
+		t.Errorf("got units %+v", summary.Units)
+	}
+}
+
+// On a first plan database is planned with mock outputs, and Terragrunt refuses to show such a plan.
+func TestSavedPlansHideSensitiveValues(t *testing.T) {
+	t.Parallel()
+	run := newPlan(t, newProject(t))
+	run.run(t)
+	for _, unit := range []string{"app/api", "app/web", "database", "network", "secrets", "standalone"} {
+		if text := run.read(t, "private/plans/"+unit+".txt"); !strings.Contains(text, "Changes to Outputs:") {
+			t.Errorf("%s has no readable plan: %q", unit, text)
+		}
+	}
+	for unit, want := range map[string][]string{
+		"secrets":  {"+ result      = (sensitive value)", "+ input  = (sensitive value)", "+ database_password = (sensitive value)"},
+		"database": {"+ password     = (sensitive value)"},
+	} {
+		text := run.read(t, "private/plans/"+unit+".txt")
+		for _, want := range want {
+			if !strings.Contains(text, want) {
+				t.Errorf("%s doesn't contain %q:\n%s", unit, want, text)
+			}
+		}
+		if strings.Contains(text, marker) || strings.Contains(text, "mock-password") {
+			t.Errorf("%s shows a sensitive value:\n%s", unit, text)
+		}
+	}
+}
+
+func TestWhatIsPrinted(t *testing.T) {
+	t.Parallel()
+	project := markerProject(t)
+	for _, test := range []struct {
+		name, ci string
+		args     []string
+		full     bool
+	}{
+		{"laptop", "", nil, true},
+		{"CI=false", "false", nil, true},
+		{"CI", "true", nil, false},
+		{"CI=1", "1", nil, false},
+		{"CI with full output", "true", []string{"--output", "full"}, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			run := newPlan(t, project, test.args...)
+			run.cmd.Env = append(run.cmd.Env, "CI="+test.ci)
+			run.run(t)
+			run.checkScratch(t)
+			stdout := run.stdout.String()
+			if !strings.Contains(stdout, "UNIT        STATUS      CREATE  UPDATE  DESTROY\n") {
+				t.Errorf("no summary in:\n%s", stdout)
+			}
+			if !test.full {
+				run.checkNothingPrivate(t)
+				return
+			}
+			for _, want := range []string{marker, "This unit fails to plan on purpose.", "Saved in " + run.dir(t)} {
+				if !strings.Contains(stdout, want) {
+					t.Errorf("%q is missing from:\n%s", want, stdout)
+				}
+			}
+		})
+	}
+}
+
+func TestWrongArguments(t *testing.T) {
+	t.Parallel()
+	for _, args := range [][]string{{"--output", "everything"}, {"--unknown"}, {"extra"}} {
+		run := newPlan(t, t.TempDir(), args...)
+		if exit := run.run(t); exit != 1 || !strings.Contains(run.stderr.String(), "usage: ") {
+			t.Errorf("%v: exit code %d and %q", args, exit, &run.stderr)
+		}
+	}
+}
+
+// If Terragrunt itself fails, its message goes to the private log only.
+func TestTerragruntError(t *testing.T) {
+	t.Parallel()
+	bin := t.TempDir()
+	script := "#!/bin/sh\nif [ \"$1\" = find ]; then echo " + marker + " >&2; exit 1; fi\nexec /usr/local/bin/terragrunt \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(bin, "terragrunt"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	run := newPlan(t, appliedProject(t))
+	run.cmd.Env = append(run.cmd.Env, "CI=true", "PATH="+bin+":"+os.Getenv("PATH"))
+	if exit := run.run(t); exit != 1 {
+		t.Errorf("exit code %d, want 1", exit)
+	}
+	run.checkScratch(t)
+	run.checkNothingPrivate(t)
+	if !strings.Contains(run.stderr.String(), "gruntled: terragrunt find: exit status 1") {
+		t.Errorf("got %q", &run.stderr)
+	}
+	if got := run.files(t); !slices.Equal(got, []string{"private/log.txt", "run.json"}) || run.status(t) != "failed" {
+		t.Errorf("got files %q and status %q", got, run.status(t))
+	}
+	if !strings.Contains(run.read(t, "private/log.txt"), marker) {
+		t.Error("the private log doesn't contain the error")
+	}
+}
+
+// A plan nobody can review must not count as planned.
+func TestPlanThatCannotBeShown(t *testing.T) {
+	t.Parallel()
+	run := newPlan(t, appliedProject(t))
+	run.cmd.Env = append(append(run.cmd.Env, "CI=true"), tamper(t, `echo broken >"$json/../plans/network/tfplan.tfplan"`)...)
+	if exit := run.run(t); exit != 1 {
+		t.Errorf("exit code %d, want 1", exit)
+	}
+	if !regexp.MustCompile(`network +unknown +- `).MatchString(run.stdout.String()) {
+		t.Errorf("network isn't unknown:\n%s", &run.stdout)
+	}
+	if got := run.read(t, "private/errors/network.txt"); !strings.HasPrefix(got, "tofu show: exit status 1\n") {
+		t.Errorf("got error text %q", got)
+	}
+}
+
+func TestCommit(t *testing.T) {
+	t.Parallel()
+	project := appliedProject(t)
+	git := func(args ...string) string {
+		t.Helper()
+		git := exec.Command("git", append([]string{"-c", "user.name=test", "-c", "user.email=test@example.invalid"}, args...)...)
+		git.Dir = project
+		output, err := git.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, output)
+		}
+		return strings.TrimSpace(string(output))
+	}
+	// Terragrunt's files aren't ignored here, so the commit has to be read before they appear.
+	if err := os.Remove(filepath.Join(project, ".gitignore")); err != nil {
+		t.Fatal(err)
+	}
+	git("init")
+	git("add", ".")
+	git("commit", "--message", "test")
+	head := git("rev-parse", "HEAD")[:7]
+	// A mounted repo usually belongs to another user.
+	if err := os.Chown(project, 12345, 12345); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, want := range []string{head, ""} {
+		run := newPlan(t, project)
+		run.run(t)
+		for _, file := range []string{"run.json", "summary.json"} {
+			var saved struct{ Commit string }
+			if err := json.Unmarshal([]byte(run.read(t, file)), &saved); err != nil {
+				t.Fatal(err)
+			}
+			// The first plan left files behind, so the second one has uncommitted changes.
+			if saved.Commit != want {
+				t.Errorf("%s has commit %q, want %q", file, saved.Commit, want)
+			}
+		}
+	}
+}
+
+func TestInterrupted(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name   string
+		signal syscall.Signal
+	}{
+		{"Ctrl-C", syscall.SIGINT},
+		{"docker stop", syscall.SIGTERM},
+		{"closed terminal", syscall.SIGHUP},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			project := appliedProject(t)
+			// Keeps database planning for as long as the test needs.
+			edit(t, filepath.Join(project, "infrastructure/database/terragrunt.hcl"), "inputs = {", `terraform {
+  before_hook "slow" {
+    commands = ["plan"]
+    execute  = ["sleep", "60"]
+  }
+}
+
+inputs = {`)
+			run := newPlan(t, project)
+			interrupt(t, run, test.signal, "json/secrets/tfplan.json")
+		})
+	}
+}
+
+// Something that ignores the interrupt must be gone before the files are deleted, or it could write new ones.
+func TestInterruptedWhileIgnoringSignals(t *testing.T) {
+	t.Parallel()
+	run := newPlan(t, appliedProject(t))
+	run.cmd.Env = append(run.cmd.Env, tamper(t, `
+		trap '' INT TERM HUP
+		(while :; do mkdir -p "$json/late"; echo x >"$json/late/tfplan.json"; done) &
+		while :; do sleep 1; done
+	`)...)
+	interrupt(t, run, syscall.SIGTERM, "json/late/tfplan.json")
+	time.Sleep(200 * time.Millisecond)
+	run.checkScratch(t)
+}
+
+// interrupt starts a plan, sends it a signal twice once file is in its scratch directory, and checks what is left.
+func interrupt(t *testing.T, run *planRun, signal syscall.Signal, file string) {
+	t.Helper()
+	if err := run.cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(time.Minute); ; time.Sleep(20 * time.Millisecond) {
+		if found, _ := filepath.Glob(filepath.Join(run.scratch, "*", file)); len(found) > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			_ = run.cmd.Process.Kill()
+			t.Fatalf("%s didn't appear", file)
+		}
+	}
+	if got := run.status(t); got != "running" {
+		t.Errorf("status %q before the interrupt, want running", got)
+	}
+
+	start := time.Now()
+	for range 2 {
+		if err := run.cmd.Process.Signal(signal); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	_ = run.cmd.Wait()
+	// Docker kills a container after 10 seconds.
+	if took := time.Since(start); took > 9*time.Second {
+		t.Errorf("it took %v to stop", took)
+	}
+	if exit := run.cmd.ProcessState.ExitCode(); exit != 1 {
+		t.Errorf("exit code %d, want 1", exit)
+	}
+	run.checkScratch(t)
+	if run.stdout.Len() > 0 || run.stderr.String() != "gruntled: interrupted\n" {
+		t.Errorf("printed %q and %q", &run.stdout, &run.stderr)
+	}
+	if got := run.files(t); !slices.Equal(got, []string{"private/log.txt", "run.json"}) || run.status(t) != "interrupted" {
+		t.Errorf("got files %q and status %q", got, run.status(t))
+	}
+}
+
+func TestDefaultDirectories(t *testing.T) {
+	t.Parallel()
+	home, state := t.TempDir(), t.TempDir()
+	project := appliedProject(t)
+	for _, test := range []struct {
+		name    string
+		env     []string
+		results string
+	}{
+		{"image", nil, "/data/results"},
+		{"XDG_STATE_HOME", []string{"GRUNTLED_RESULTS_DIR=", "XDG_STATE_HOME=" + state}, state + "/gruntled"},
+		{"home", []string{"GRUNTLED_RESULTS_DIR=", "XDG_STATE_HOME=", "HOME=" + home}, home + "/.local/state/gruntled"},
+	} {
+		run := newPlan(t, project)
+		run.cmd.Env = append(os.Environ(), test.env...)
+		if exit := run.run(t); exit != 0 {
+			t.Fatalf("%s: exit code %d\n%s", test.name, exit, &run.stderr)
+		}
+		run.results, run.scratch = test.results, "/scratch"
+		run.checkScratch(t)
+		if got := run.status(t); got != "succeeded" {
+			t.Errorf("%s: status %q, want succeeded", test.name, got)
+		}
+	}
+}
+
+// edit replaces the first old in a file.
+func edit(t *testing.T, path, old, new string) {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	edited := strings.Replace(string(data), old, new, 1)
+	if edited == string(data) {
+		t.Fatalf("%s doesn't contain %q", path, old)
+	}
+	if err := os.WriteFile(path, []byte(edited), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}

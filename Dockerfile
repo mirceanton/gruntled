@@ -26,6 +26,7 @@ RUN apk add --no-cache 'git=~2.56'
 COPY --from=tofu /usr/local/bin/tofu /usr/local/bin/tofu
 COPY --from=terragrunt /usr/local/bin/terragrunt /usr/local/bin/terragrunt
 COPY --from=build /out/gruntled /usr/local/bin/gruntled
+ENV GRUNTLED_RESULTS_DIR=/data/results GRUNTLED_SCRATCH_DIR=/scratch
 WORKDIR /repo
 ENTRYPOINT ["gruntled"]
 

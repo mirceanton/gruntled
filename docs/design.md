@@ -122,6 +122,14 @@ Both containers use the same image.
 /scratch/<run-id>/                 saved plans and plan JSON
 ```
 
+The image sets `GRUNTLED_RESULTS_DIR=/data/results` and `GRUNTLED_SCRATCH_DIR=/scratch`. Without them, the CLI saves results
+in `$XDG_STATE_HOME/gruntled`, or `~/.local/state/gruntled`, and uses the system's temporary directory for scratch. Only the
+owner can read run directories (0700) and their files (0600).
+
+Scratch files are deleted after success, failure and an interrupt (SIGINT, SIGTERM or SIGHUP). Nothing can delete them after
+SIGKILL or a power cut. Memory-backed scratch limits that to the life of the container, but on a laptop the plan JSON stays
+on disk until someone deletes it.
+
 Mount only `/data/results` into the UI container.
 
 ### Deployment
@@ -204,7 +212,8 @@ Comparing `main` with the *last successful apply*, not the previous commit, mean
 4. Read the units and the dependency graph with `terragrunt find`. The run generates the units of stacks, so an earlier
    `find` would miss them.
 5. Classify each unit and count its changes.
-6. Save `tofu show -no-color` output for each unit in the private bundle.
+6. Save `tofu show -no-color` output for each unit in the private bundle. Run `tofu` itself, because `terragrunt show`
+   refuses a plan made with mock outputs. If the plan of a unit that succeeded can't be shown, the unit is `unknown`.
 7. Delete `/scratch/<id>`, including after a failure.
 8. Write `summary.json`, then update the check and comment.
 
@@ -249,7 +258,7 @@ With no `last-applied.json`, the runner records current `main` as the starting p
 | `changes` | Report says `succeeded`, plan JSON exists, at least one count is above zero |
 | `failed` | Report says `failed` |
 | `blocked` | Report says `early exit` |
-| `unknown` | Missing from the report, missing or invalid plan JSON (including `errored: true`), or an unrecognised value |
+| `unknown` | Missing from the report, missing or invalid plan JSON (including `errored: true`), a plan that can't be shown, or an unrecognised value |
 
 For an apply, `succeeded` becomes `applied`. The expected unit list comes from `terragrunt find`, so a unit missing from the report is noticed. Stacks in
 that list are skipped, because only the units they generate are planned.
@@ -306,6 +315,14 @@ that list are skipped, because only the units they generate are planned.
 
 `provisional` is true when a unit this one depends on also has changes in the same plan. Its real changes may differ after the dependency is applied.
 
+- `result` is `complete` when every unit was planned, otherwise `incomplete`.
+- `counts` is left out for a unit that wasn't planned, because zeros would look like no changes.
+- The run ID is the UTC start time and the kind, plus the PR if there is one. If it is taken, it gets a suffix: `-2`, `-3`.
+- A CLI run has no `pr`. Its `commit` is the short `HEAD`, read before Terragrunt creates files. It is left out when there
+  is no git repo or there are uncommitted changes, including untracked files.
+- An interrupted run has no `summary.json`, only a `run.json` with status `interrupted` and the private log. The same goes
+  for a run that couldn't list its units, with status `failed`.
+
 ### Private bundle
 
 ```
@@ -318,7 +335,7 @@ private/log.txt              full Terragrunt log
 
 ### `run.json`
 
-Holds the run's kind, commit, attempt number, start and end times, status and the lock identity used. Status is `running`, `succeeded`, `failed`, `interrupted` or `blocked`. Files are written to a temporary name and then renamed, so the UI never reads half a file.
+Holds the run's kind, commit, attempt number, start and end times, status and the lock identity used. Plans take no lock, so theirs has no lock identity. Status is `running`, `succeeded`, `failed`, `interrupted` or `blocked`. Files are written to a temporary name and then renamed, so the UI never reads half a file.
 
 ## 7. GitHub output
 
@@ -440,6 +457,8 @@ All variables use the `GRUNTLED_` prefix.
 | `HEARTBEAT_URL` | empty | Called after each successful poll |
 | `SHUTDOWN_TIMEOUT` | `15m` | Must match the container's stop timeout |
 | `SECRETS_DIR` | `/secrets` | Where secret files are read from |
+| `RESULTS_DIR` | `/data/results` in the image, see section 4 | Where runs are saved |
+| `SCRATCH_DIR` | `/scratch` in the image, see section 4 | Where saved plans and plan JSON are kept during a run |
 | `GITHUB_API_URL` | `https://api.github.com` | Lets tests use a fake GitHub |
 | `GIT_URL` | from `REPO` | Lets tests use a local git remote |
 
@@ -461,7 +480,7 @@ The latest run for each open PR is always kept.
 | `gruntled apply` | 0 when every unit applied, 1 otherwise |
 | `gruntled drift` | 0 clean, 2 drifted, 1 incomplete |
 
-On a laptop, `plan` prints the full readable plan. When `CI=true` it prints only the public summary, unless `--output full` is given.
+On a laptop, `plan` prints the full readable plan and any errors. When `CI=true` it prints only the public summary, unless `--output full` is given. Any value of `CI` other than `false` counts, because printing too much can't be undone. Docker doesn't pass `CI` to a container by itself, so CI jobs must use `docker run --env CI`.
 
 ## 11. UI and monitoring
 

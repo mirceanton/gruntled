@@ -2,13 +2,19 @@
 package terragrunt
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
+	"strings"
+	"sync"
 )
 
 // Unit is what Terragrunt recorded about one unit in a run.
@@ -16,8 +22,18 @@ type Unit struct {
 	Name string
 	// Result is empty if the unit is missing from the report, or the report is missing or invalid.
 	Result Result
-	// Plan is nil if the unit has no valid plan JSON.
+	// Plan is nil if the unit has no valid plan JSON, or succeeded but its plan can't be shown.
 	Plan *Plan
+	// PlanText is the readable plan. It is private, because it hides only the values marked sensitive.
+	PlanText string
+	// ErrorText is why the unit didn't succeed. It is private.
+	ErrorText string
+}
+
+// Versions holds the versions of the tools used.
+type Versions struct {
+	Terragrunt string `json:"terragrunt"`
+	OpenTofu   string `json:"opentofu"`
 }
 
 // Result is a unit's result in Terragrunt's report. The report can hold values other than these.
@@ -60,62 +76,110 @@ func ParsePlan(data []byte) (*Plan, error) {
 	return &plan, nil
 }
 
+// ToolVersions returns the versions of the tools that run in dir.
+func ToolVersions(ctx context.Context, dir string, log io.Writer) (Versions, error) {
+	var versions Versions
+	text, err := output(ctx, dir, log, "terragrunt", "--version")
+	if err != nil {
+		return versions, err
+	}
+	// For example "terragrunt version v1.2.0".
+	fields := strings.Fields(string(text))
+	if len(fields) != 3 {
+		return versions, errors.New("terragrunt --version: unrecognised output")
+	}
+	versions.Terragrunt = strings.TrimPrefix(fields[2], "v")
+
+	text, err = output(ctx, dir, log, "tofu", "version", "-json")
+	if err != nil {
+		return versions, err
+	}
+	var tofu struct {
+		Version string `json:"terraform_version"`
+	}
+	if err := json.Unmarshal(text, &tofu); err != nil {
+		return versions, fmt.Errorf("tofu version: %w", err)
+	}
+	versions.OpenTofu = tofu.Version
+	return versions, nil
+}
+
 // PlanAll plans every unit under dir and returns them sorted by name. A unit that fails to plan is not an error.
 //
-// Terragrunt's own output is dropped, because it can contain private values.
-func PlanAll(dir string) (units []Unit, err error) {
-	// Plan JSON holds sensitive values in plain text, so it must not outlive this function.
-	scratch, err := os.MkdirTemp("", "gruntled-")
-	if err != nil {
-		return nil, err
-	}
-	defer func() { err = errors.Join(err, os.RemoveAll(scratch)) }()
+// It leaves saved plans and plan JSON in scratch. Plan JSON holds sensitive values in plain text, so the caller must
+// delete scratch. Nothing writes to it any more once PlanAll returns, even if ctx is cancelled. What the tools print
+// goes to log, which is private.
+func PlanAll(ctx context.Context, dir, scratch string, log *os.File) ([]Unit, error) {
+	plansDir := filepath.Join(scratch, "plans")
 	jsonDir := filepath.Join(scratch, "json")
 	reportFile := filepath.Join(scratch, "report.json")
 
-	cmd := exec.Command("terragrunt", "run", "--all",
-		"--out-dir", filepath.Join(scratch, "plans"), "--json-out-dir", jsonDir,
+	cmd := command(ctx, dir, "terragrunt", "run", "--all",
+		"--out-dir", plansDir, "--json-out-dir", jsonDir,
 		"--report-file", reportFile, "--report-format", "json",
 		"--", "plan", "-lock=false")
-	cmd.Dir = dir
+	cmd.Stdout, cmd.Stderr = log, log
 	// The exit code can't be trusted either way, so only a failure to run Terragrunt at all matters here.
 	var exitError *exec.ExitError
-	if err := cmd.Run(); err != nil && !errors.As(err, &exitError) {
+	if err := run(cmd); err != nil && !errors.As(err, &exitError) {
 		return nil, fmt.Errorf("terragrunt run: %w", err)
 	}
 
 	// The run generates the units of stacks, so look for units after it.
-	names, err := find(dir)
+	names, err := find(ctx, dir, log)
 	if err != nil {
 		return nil, err
 	}
-	results := readReport(reportFile)
-	for name := range results {
+	report := readReport(reportFile)
+	for name := range report {
 		if !slices.Contains(names, name) {
 			names = append(names, name)
 		}
 	}
 	slices.Sort(names)
-	for _, name := range names {
-		units = append(units, Unit{
-			Name:   name,
-			Result: results[name],
-			Plan:   readPlan(filepath.Join(jsonDir, name, "tfplan.json")),
+	units := make([]Unit, len(names))
+	var wait sync.WaitGroup
+	slots := make(chan struct{}, runtime.NumCPU())
+	for i, name := range names {
+		units[i] = Unit{
+			Name:      name,
+			Result:    report[name].Result,
+			Plan:      readPlan(filepath.Join(jsonDir, name, "tfplan.json")),
+			ErrorText: report[name].errorText(),
+		}
+		wait.Go(func() {
+			slots <- struct{}{}
+			defer func() { <-slots }()
+			show(ctx, dir, filepath.Join(plansDir, name, "tfplan.tfplan"), &units[i])
 		})
 	}
-	return units, nil
+	wait.Wait()
+	return units, ctx.Err()
+}
+
+// show sets the unit's readable plan. A failed unit can have a partial plan or none, but a unit that succeeded must
+// have one that can be reviewed.
+//
+// It runs tofu itself, because Terragrunt can't show a plan that was made with a dependency's mock outputs.
+func show(ctx context.Context, dir, file string, unit *Unit) {
+	var stderr bytes.Buffer
+	text, err := output(ctx, dir, &stderr, "tofu", "show", "-no-color", file)
+	if err == nil {
+		unit.PlanText = strings.TrimSpace(string(text)) + "\n"
+	} else if unit.Result == Succeeded {
+		unit.Plan = nil
+		unit.ErrorText += fmt.Sprintf("%v\n%s", err, &stderr)
+	}
 }
 
 // find returns the name of every unit under dir.
-func find(dir string) ([]string, error) {
-	cmd := exec.Command("terragrunt", "find", "--json")
-	cmd.Dir = dir
-	output, err := cmd.Output()
+func find(ctx context.Context, dir string, log io.Writer) ([]string, error) {
+	text, err := output(ctx, dir, log, "terragrunt", "find", "--json")
 	if err != nil {
-		return nil, fmt.Errorf("terragrunt find: %w", err)
+		return nil, err
 	}
 	var found []struct{ Type, Path string }
-	if err := json.Unmarshal(output, &found); err != nil {
+	if err := json.Unmarshal(text, &found); err != nil {
 		return nil, fmt.Errorf("terragrunt find: %w", err)
 	}
 	var names []string
@@ -131,24 +195,35 @@ func find(dir string) ([]string, error) {
 	return names, nil
 }
 
-// readReport returns the result of each unit in a report, or nothing if the report is missing or invalid.
-func readReport(path string) map[string]Result {
+// reportEntry is one unit in Terragrunt's report.
+type reportEntry struct {
+	Name          string
+	Result        Result
+	Reason, Cause string
+}
+
+func (e reportEntry) errorText() string {
+	if e.Reason == "" && e.Cause == "" {
+		return ""
+	}
+	return e.Reason + ": " + strings.TrimSpace(e.Cause) + "\n"
+}
+
+// readReport returns the entry of each unit in a report, or nothing if the report is missing or invalid.
+func readReport(path string) map[string]reportEntry {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil
 	}
-	var report []struct {
-		Name   string
-		Result Result
-	}
+	var report []reportEntry
 	if err := json.Unmarshal(data, &report); err != nil {
 		return nil
 	}
-	results := make(map[string]Result, len(report))
-	for _, unit := range report {
-		results[unit.Name] = unit.Result
+	entries := make(map[string]reportEntry, len(report))
+	for _, entry := range report {
+		entries[entry.Name] = entry
 	}
-	return results
+	return entries
 }
 
 // readPlan returns nil if the plan JSON is missing or invalid.
