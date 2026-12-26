@@ -23,9 +23,9 @@ func (s Status) Planned() bool {
 	return s == NoChanges || s == Changes
 }
 
-// Counts holds the number of resources with each kind of change.
+// Counts holds the number of changes of each kind. A resource that is imported or moved can also count as another kind.
 type Counts struct {
-	Create, Update, Destroy int
+	Create, Update, Replace, Destroy, Import, Forget, Move, Output int
 }
 
 // Unit is the result of one unit. Counts are only meaningful when Status is planned.
@@ -33,6 +33,9 @@ type Unit struct {
 	Name   string
 	Status Status
 	Counts Counts
+	// Provisional means that a unit this one depends on, directly or not, has changes in the same plan. This unit's real
+	// changes may differ once those are applied, even if it has none now.
+	Provisional bool
 }
 
 // Classify returns the result of each unit, in the same order.
@@ -52,36 +55,68 @@ func Classify(planned []terragrunt.Unit) []Unit {
 		}
 		units[i] = unit
 	}
+	markProvisional(units, planned)
 	return units
 }
 
-// count counts the changes in a plan. A change it can't count makes the unit unknown.
+// markProvisional marks every unit that depends on a changed one. planned holds the same units in the same order.
+func markProvisional(units []Unit, planned []terragrunt.Unit) {
+	dependents := make(map[string][]int)
+	for i, p := range planned {
+		for _, dependency := range p.Dependencies {
+			dependents[dependency] = append(dependents[dependency], i)
+		}
+	}
+	var mark func(name string)
+	mark = func(name string) {
+		for _, i := range dependents[name] {
+			if !units[i].Provisional {
+				units[i].Provisional = true
+				mark(units[i].Name)
+			}
+		}
+	}
+	for _, unit := range units {
+		if unit.Status == Changes {
+			mark(unit.Name)
+		}
+	}
+}
+
+// count counts the changes in a plan. An unrecognised action makes the unit unknown.
 func count(plan *terragrunt.Plan) (Status, Counts) {
-	status := NoChanges
 	var counts Counts
 	for _, resource := range plan.ResourceChanges {
-		// Imports and moves have the action no-op.
-		if resource.Change.Importing != nil || resource.PreviousAddress != "" {
-			return Unknown, Counts{}
-		}
 		switch strings.Join(resource.Change.Actions, ",") {
 		case "no-op", "read":
-			continue
 		case "create":
 			counts.Create++
 		case "update":
 			counts.Update++
+		case "delete,create", "create,delete":
+			counts.Replace++
 		case "delete":
 			counts.Destroy++
+		case "forget":
+			counts.Forget++
 		default:
 			return Unknown, Counts{}
 		}
-		status = Changes
+		// These come on top of the action, which is often no-op.
+		if resource.Change.Importing != nil {
+			counts.Import++
+		}
+		if resource.PreviousAddress != "" {
+			counts.Move++
+		}
 	}
 	for _, output := range plan.OutputChanges {
 		if strings.Join(output.Actions, ",") != "no-op" {
-			status = Changes
+			counts.Output++
 		}
 	}
-	return status, counts
+	if counts == (Counts{}) {
+		return NoChanges, counts
+	}
+	return Changes, counts
 }

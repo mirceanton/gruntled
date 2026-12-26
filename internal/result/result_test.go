@@ -1,6 +1,7 @@
 package result
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/mirceanton/gruntled/internal/terragrunt"
@@ -22,7 +23,20 @@ func TestClassify(t *testing.T) {
 		{"destroy", "succeeded", resources(`["delete"]`), Unit{Status: Changes, Counts: Counts{Destroy: 1}}},
 		{"several", "succeeded", resources(`["create"]`, `["update"]`, `["create"]`, `["no-op"]`),
 			Unit{Status: Changes, Counts: Counts{Create: 2, Update: 1}}},
-		{"changed output", "succeeded", `{"format_version": "1.2", "output_changes": {"a": {"actions": ["update"]}}}`, Unit{Status: Changes}},
+		{"changed output", "succeeded", `{"format_version": "1.2", "output_changes": {"a": {"actions": ["update"]}, "b": {"actions": ["create"]}, "c": {"actions": ["no-op"]}}}`,
+			Unit{Status: Changes, Counts: Counts{Output: 2}}},
+		{"replace, delete first", "succeeded", resources(`["delete", "create"]`), Unit{Status: Changes, Counts: Counts{Replace: 1}}},
+		{"replace, create first", "succeeded", resources(`["create", "delete"]`), Unit{Status: Changes, Counts: Counts{Replace: 1}}},
+		{"forget", "succeeded", resources(`["forget"]`), Unit{Status: Changes, Counts: Counts{Forget: 1}}},
+		{"import", "succeeded", `{"format_version": "1.2", "resource_changes": [{"change": {"actions": ["no-op"], "importing": {"id": "a"}}}]}`,
+			Unit{Status: Changes, Counts: Counts{Import: 1}}},
+		{"import with an unknown ID", "succeeded", `{"format_version": "1.2", "resource_changes": [{"change": {"actions": ["no-op"], "importing": {}}}]}`,
+			Unit{Status: Changes, Counts: Counts{Import: 1}}},
+		{"move", "succeeded", `{"format_version": "1.2", "resource_changes": [{"previous_address": "a.b", "change": {"actions": ["no-op"]}}]}`,
+			Unit{Status: Changes, Counts: Counts{Move: 1}}},
+		{"import, move and update of one resource", "succeeded",
+			`{"format_version": "1.2", "resource_changes": [{"previous_address": "a.b", "change": {"actions": ["update"], "importing": {"id": "a"}}}]}`,
+			Unit{Status: Changes, Counts: Counts{Update: 1, Import: 1, Move: 1}}},
 
 		{"failed", "failed", "", Unit{Status: Failed}},
 		{"failed with a plan", "failed", unchanged, Unit{Status: Failed}},
@@ -33,13 +47,9 @@ func TestClassify(t *testing.T) {
 
 		{"unrecognised action", "succeeded", resources(`["create"]`, `["explode"]`), Unit{Status: Unknown}},
 		{"no action", "succeeded", resources(`[]`), Unit{Status: Unknown}},
-		// Not counted yet, so they must not look like a unit without changes.
-		{"replace", "succeeded", resources(`["delete", "create"]`), Unit{Status: Unknown}},
-		{"replace, create first", "succeeded", resources(`["create", "delete"]`), Unit{Status: Unknown}},
-		{"forget", "succeeded", resources(`["forget"]`), Unit{Status: Unknown}},
-		{"import", "succeeded", `{"format_version": "1.2", "resource_changes": [{"change": {"actions": ["no-op"], "importing": {"id": "a"}}}]}`,
-			Unit{Status: Unknown}},
-		{"move", "succeeded", `{"format_version": "1.2", "resource_changes": [{"previous_address": "a.b", "change": {"actions": ["no-op"]}}]}`,
+		{"unrecognised pair of actions", "succeeded", resources(`["forget", "create"]`), Unit{Status: Unknown}},
+		{"import with an unrecognised action", "succeeded",
+			`{"format_version": "1.2", "resource_changes": [{"change": {"actions": ["explode"], "importing": {"id": "a"}}}]}`,
 			Unit{Status: Unknown}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -68,4 +78,43 @@ func resources(actions ...string) string {
 		plan += `{"change": {"actions": ` + a + `}}`
 	}
 	return plan + `]}`
+}
+
+func TestProvisional(t *testing.T) {
+	unit := func(name, action string, dependencies ...string) terragrunt.Unit {
+		plan, err := terragrunt.ParsePlan([]byte(resources(`["` + action + `"]`)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return terragrunt.Unit{Name: name, Result: terragrunt.Succeeded, Plan: plan, Dependencies: dependencies}
+	}
+	for _, test := range []struct {
+		name  string
+		units []terragrunt.Unit
+		want  []string
+	}{
+		{"both change", []terragrunt.Unit{unit("a", "create"), unit("b", "create", "a")}, []string{"b"}},
+		{"only the dependency changes", []terragrunt.Unit{unit("a", "create"), unit("b", "no-op", "a")}, []string{"b"}},
+		{"only the dependent changes", []terragrunt.Unit{unit("a", "no-op"), unit("b", "create", "a")}, nil},
+		{"second dependency changes", []terragrunt.Unit{unit("a", "no-op"), unit("b", "create"), unit("c", "no-op", "a", "b")}, []string{"c"}},
+		{"listed before its dependency", []terragrunt.Unit{unit("a", "create", "b"), unit("b", "create")}, []string{"a"}},
+		{"through an unchanged unit", []terragrunt.Unit{unit("a", "create"), unit("b", "no-op", "a"), unit("c", "create", "b")}, []string{"b", "c"}},
+		{"unrelated", []terragrunt.Unit{unit("a", "create"), unit("b", "create")}, nil},
+		{"dependency outside the run", []terragrunt.Unit{unit("a", "create", "../outside")}, nil},
+		{"cycle", []terragrunt.Unit{unit("a", "no-op", "b"), unit("b", "no-op", "a")}, nil},
+		{"blocked by a changed unit", []terragrunt.Unit{unit("a", "create"),
+			{Name: "b", Result: terragrunt.EarlyExit, Dependencies: []string{"a"}}}, []string{"b"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var got []string
+			for _, unit := range Classify(test.units) {
+				if unit.Provisional {
+					got = append(got, unit.Name)
+				}
+			}
+			if !slices.Equal(got, test.want) {
+				t.Errorf("got %v, want %v", got, test.want)
+			}
+		})
+	}
 }

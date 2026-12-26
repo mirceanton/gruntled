@@ -304,7 +304,7 @@ that list are skipped, because only the units they generate are planned.
 }
 ```
 
-`provisional` is true when a unit this one depends on also has changes in the same plan. Its real changes may differ after the dependency is applied.
+`provisional` is true when a unit this one depends on, directly or through other units, also has changes in the same plan. Its real changes may differ after the dependency is applied, so a unit with no changes can be provisional too.
 
 ### Private bundle
 
