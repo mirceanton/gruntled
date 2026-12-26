@@ -82,13 +82,10 @@ func Plan(ctx context.Context, config Config) (*Outcome, error) {
 	units, tools, err := planAll(ctx, config, saved)
 	outcome := &Outcome{
 		Status:  store.Failed,
-		Summary: result.Summarise(saved.ID, result.KindPlan, saved.Commit(), tools, result.Classify(units)),
+		Summary: result.Summarise(saved.ID, result.KindPlan, saved.PR(), saved.Commit(), tools, result.Classify(units)),
 		Units:   units,
 		Dir:     saved.Dir,
 		LogFile: saved.LogFile(),
-	}
-	if config.PullRequest != nil {
-		outcome.Summary.PR = config.PullRequest.Number
 	}
 	switch {
 	case ctx.Err() != nil:

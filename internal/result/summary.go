@@ -35,9 +35,13 @@ const (
 	Incomplete Completion = "incomplete"
 )
 
-// Summarise returns the public summary of a run.
-func Summarise(runID string, kind Kind, commit string, tools terragrunt.Versions, units []Unit) PublicSummary {
-	summary := PublicSummary{Schema: 1, RunID: runID, Kind: kind, Commit: commit, Result: Complete, Risk: RunRisk(units), Tools: tools}
+// Summarise returns the public summary of a run. pr is 0 unless the run is for a pull request. A run that failed before
+// its units were known has none, so nothing is known about its risk either.
+func Summarise(runID string, kind Kind, pr int, commit string, tools terragrunt.Versions, units []Unit) PublicSummary {
+	summary := PublicSummary{Schema: 1, RunID: runID, Kind: kind, PR: pr, Commit: commit, Result: Complete, Risk: RunRisk(units), Tools: tools}
+	if len(units) == 0 {
+		summary.Result, summary.Risk = Incomplete, High
+	}
 	for _, unit := range units {
 		public := PublicUnit{Name: unit.Name, Status: unit.Status, Provisional: unit.Provisional}
 		if unit.Status.Planned() {

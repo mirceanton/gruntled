@@ -167,6 +167,7 @@ published, without another build. Pull requests run every step except publishing
 | Package | Responsibility |
 |---|---|
 | `terragrunt` | Runs commands, reads the report, plan JSON and dependency graph |
+| `process` | Runs commands so that nothing they start outlives them |
 | `git` | Reads the commit that is checked out, fetches commits and checks out merges |
 | `result` | Classifies units, counts changes, sets the risk level, builds the public summary |
 | `store` | Writes and prunes run directories, and owns their layout |
@@ -200,6 +201,7 @@ type Forge interface {
 |---|---|
 | New commit on a same-repo PR, infrastructure files changed | Queue a plan |
 | New commit on a PR, no infrastructure files changed | Post a passing check: "No infrastructure changes" |
+| PR that targets another branch | Nothing, because merging it changes nothing that is applied. It is planned once it targets `main` |
 | Fork PR | Post a neutral check: "Not planned" |
 | `main` moved, infrastructure files changed since the last successful apply | Queue an apply |
 | Apply schedule | Queue an apply of `main` |
@@ -238,8 +240,12 @@ Comparing `main` with the *last successful apply*, not the previous commit, mean
 8. Write `summary.json`, then update the check and comment.
 
 A commit is planned once. The run records on disk say which commits are done, so a restart repeats nothing except an
-interrupted plan. If the commit can't be fetched or the secrets can't be read, no run is recorded and the next poll tries
-again.
+interrupted plan. If the commit can't be fetched, the secrets can't be read or there is another problem on the server's
+side, such as a full disk, no run is recorded and the next poll tries again. If only the PR's own merge can't be checked
+out, for example because of a file name that is too long, the run fails like one with a merge conflict.
+
+A fetch stops when nothing arrives for 30 seconds, and in any case after 5 minutes. Before each fetch, the server removes
+what a git that was killed left in its clone, such as lock files, and replaces a clone that isn't usable.
 
 Plans don't lock, so they can't leave a stale lock behind. After an apply changes `main`, open PRs are planned again.
 
@@ -378,7 +384,8 @@ Holds the run's kind, commit, attempt number, start and end times, status and th
 
 `neutral` marks the risk without blocking the merge.
 
-The check is called `gruntled plan`. It shows the same table as the comment and links to the run. A run that failed before
+The check is called `gruntled plan`. Its `external_id` is the run ID, so posting a result again updates the check instead
+of adding another. It shows the same table as the comment and links to the run. A run that failed before
 its units were known, such as after a merge conflict, has no `summary.json`. Its check fails without a table, and only the
 private log says why.
 
@@ -430,7 +437,7 @@ Applies post a check on the `main` commit. Failed units never include the error 
 | All apply attempts fail | Alert once. The next push or schedule tries again |
 | State can't be saved | No retry. Write `blocked.json`, keep the checkout, alert |
 | Lock held by someone else | Counts as a failed attempt, so it retries |
-| GitHub unavailable | Keep the result on disk and post it later, unless the PR has been closed or has a new commit. Polling backs off, up to 15 minutes |
+| GitHub unavailable | Keep the result on disk and post it later, unless the PR has been closed or has a new commit. Polling backs off, up to 15 minutes. A problem with one PR or on the server itself doesn't slow polling down |
 | Volume full | Start no new runs, and alert |
 
 Default retries are 3 attempts, waiting 1 minute and then 2, doubling up to 15 minutes. A newer push replaces a waiting retry.

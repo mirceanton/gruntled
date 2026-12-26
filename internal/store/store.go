@@ -129,6 +129,9 @@ func FindPlan(root string, pr PullRequest) (*Run, error) {
 // Commit returns the short hash of the run's commit, or nothing if no commit matches.
 func (r *Run) Commit() string { return r.record.Commit }
 
+// PR returns the number of the run's pull request, or 0.
+func (r *Run) PR() int { return r.record.PR }
+
 // Posted reports whether the run's result has reached GitHub.
 func (r *Run) Posted() bool { return r.record.PostedAt != nil }
 
@@ -139,21 +142,17 @@ func (r *Run) MarkPosted(now time.Time) error {
 	return r.saveJSON("run.json", r.record)
 }
 
-// Summary returns the public summary of a finished run. A run that failed before it knew its units has saved none, so
-// its summary is incomplete and has no units.
+// Summary returns the public summary of a finished run. A run that failed before its units were known has saved
+// none, so its summary has no units.
 func (r *Run) Summary() (result.PublicSummary, error) {
-	summary := result.PublicSummary{
-		Schema: 1, RunID: r.ID, Kind: r.record.Kind, PR: r.record.PR, Commit: r.record.Commit,
-		Result: result.Incomplete, Risk: result.High,
-	}
 	data, err := os.ReadFile(filepath.Join(r.Dir, "summary.json"))
 	if errors.Is(err, fs.ErrNotExist) {
-		return summary, nil
+		return result.Summarise(r.ID, r.record.Kind, r.record.PR, r.record.Commit, terragrunt.Versions{}, nil), nil
 	}
 	if err != nil {
-		return summary, err
+		return result.PublicSummary{}, err
 	}
-	summary = result.PublicSummary{}
+	var summary result.PublicSummary
 	if err := json.Unmarshal(data, &summary); err != nil {
 		return summary, fmt.Errorf("summary.json of %s: %w", r.ID, err)
 	}

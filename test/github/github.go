@@ -39,6 +39,9 @@ const (
 
 // Check is a check run that was posted.
 type Check struct {
+	ID         int    `json:"id"`
+	ExternalID string `json:"external_id"`
+	App        app    `json:"app"`
 	Name       string `json:"name"`
 	HeadSHA    string `json:"head_sha"`
 	Status     string `json:"status"`
@@ -48,6 +51,10 @@ type Check struct {
 		Title   string `json:"title"`
 		Summary string `json:"summary"`
 	} `json:"output"`
+}
+
+type app struct {
+	ID int `json:"id"`
 }
 
 // Server is a running fake.
@@ -62,6 +69,8 @@ type Server struct {
 	tokens   int
 	token    string
 	down     bool
+	stalled  bool
+	loseNext bool
 	pulls    []pull
 	checks   []Check
 	received bytes.Buffer
@@ -111,6 +120,8 @@ func Start(t testing.TB, address string) *Server {
 	mux.HandleFunc(fmt.Sprintf("POST /app/installations/%d/access_tokens", installation), s.asApp(s.createToken))
 	mux.HandleFunc("GET /repos/"+Repo+"/pulls", s.asInstallation(s.listPulls))
 	mux.HandleFunc("POST /repos/"+Repo+"/check-runs", s.asInstallation(s.createCheck))
+	mux.HandleFunc("PATCH /repos/"+Repo+"/check-runs/{id}", s.asInstallation(s.updateCheck))
+	mux.HandleFunc("GET /repos/"+Repo+"/commits/{commit}/check-runs", s.asInstallation(s.listChecks))
 	mux.Handle("/git/", s.withGitCredentials(backend))
 	server := &http.Server{Handler: s.record(mux), ReadHeaderTimeout: time.Minute}
 	go func() { _ = server.Serve(listener) }()
@@ -155,6 +166,39 @@ func (s *Server) SetDown(down bool) {
 	s.down = down
 }
 
+// StallGit makes the git remote accept requests without ever answering them, or answer again.
+func (s *Server) StallGit(stalled bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.stalled = stalled
+}
+
+// LoseNextCheck makes the connection break after the next check has been created, but before the answer.
+func (s *Server) LoseNextCheck() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.loseNext = true
+}
+
+// AddCheck adds a check that another App posted.
+func (s *Server) AddCheck(check Check) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	check.ID = len(s.checks) + 1
+	s.checks = append(s.checks, check)
+}
+
+// PushFile commits an empty file and pushes it, even if no file system can hold a file with that name.
+func (s *Server) PushFile(t testing.TB, name string) string {
+	t.Helper()
+	s.git(t, "add", ".")
+	empty := strings.TrimSpace(s.git(t, "hash-object", "-w", os.DevNull))
+	s.git(t, "update-index", "--add", "--cacheinfo", "100644,"+empty+","+name)
+	s.git(t, "commit", "--quiet", "--message", "test")
+	s.git(t, "push", "--quiet", "--force", "origin", "HEAD")
+	return strings.TrimSpace(s.git(t, "rev-parse", "HEAD"))
+}
+
 // Checkout switches Work to a branch. A new branch starts at main.
 func (s *Server) Checkout(t testing.TB, branch string) {
 	t.Helper()
@@ -167,29 +211,35 @@ func (s *Server) Checkout(t testing.TB, branch string) {
 func (s *Server) Push(t testing.TB) string {
 	t.Helper()
 	s.git(t, "add", ".")
-	s.git(t, "commit", "--quiet", "--allow-empty", "--message", "test")
+	// The random message gives commits without changes different hashes, even within a second.
+	s.git(t, "commit", "--quiet", "--allow-empty", "--message", rand.Text())
 	s.git(t, "push", "--quiet", "--force", "origin", "HEAD")
 	return strings.TrimSpace(s.git(t, "rev-parse", "HEAD"))
 }
 
 // SetPullRequest opens a pull request, or gives an open one a new commit.
 func (s *Server) SetPullRequest(number int, sha string) {
-	s.setPull(number, sha, &repo{1, Repo})
+	s.setPull(number, sha, "main", &repo{1, Repo})
+}
+
+// SetPullRequestInto is SetPullRequest for one that targets another branch.
+func (s *Server) SetPullRequestInto(branch string, number int, sha string) {
+	s.setPull(number, sha, branch, &repo{1, Repo})
 }
 
 // SetForkPullRequest opens a pull request from a fork, or from one that has been deleted.
 func (s *Server) SetForkPullRequest(number int, sha string, deleted bool) {
 	if deleted {
-		s.setPull(number, sha, nil)
+		s.setPull(number, sha, "main", nil)
 	} else {
-		s.setPull(number, sha, &repo{2, "someone/infrastructure"})
+		s.setPull(number, sha, "main", &repo{2, "someone/infrastructure"})
 	}
 }
 
-func (s *Server) setPull(number int, sha string, from *repo) {
+func (s *Server) setPull(number int, sha, into string, from *repo) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	opened := pull{Number: number, State: "open", Head: ref{SHA: sha, Repo: from}, Base: ref{Ref: "main", Repo: &repo{1, Repo}}}
+	opened := pull{Number: number, State: "open", Head: ref{SHA: sha, Repo: from}, Base: ref{Ref: into, Repo: &repo{1, Repo}}}
 	for i, pull := range s.pulls {
 		if pull.Number == number {
 			s.pulls[i] = opened
@@ -341,11 +391,26 @@ func (s *Server) withGitCredentials(next http.Handler) http.Handler {
 			http.Error(w, "bad credentials", http.StatusUnauthorized)
 			return
 		}
+		s.mu.Lock()
+		stalled := s.stalled
+		s.mu.Unlock()
+		if stalled {
+			<-r.Context().Done()
+			return
+		}
 		next.ServeHTTP(w, r)
 	})
 }
 
 func (s *Server) listPulls(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	from, to := pageOf(r, len(s.pulls))
+	reply(w, http.StatusOK, append([]pull{}, s.pulls[from:to]...))
+}
+
+// pageOf returns which part of a list a request asks for.
+func pageOf(r *http.Request, length int) (from, to int) {
 	number := func(name string, missing int) int {
 		if n, err := strconv.Atoi(r.URL.Query().Get(name)); err == nil {
 			return n
@@ -353,25 +418,71 @@ func (s *Server) listPulls(w http.ResponseWriter, r *http.Request) {
 		return missing
 	}
 	size := min(number("per_page", 30), 100)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	from := min((number("page", 1)-1)*size, len(s.pulls))
-	reply(w, http.StatusOK, append([]pull{}, s.pulls[from:min(from+size, len(s.pulls))]...))
+	from = min((number("page", 1)-1)*size, length)
+	return from, min(from+size, length)
 }
 
 func (s *Server) createCheck(w http.ResponseWriter, r *http.Request) {
-	var check Check
-	err := json.NewDecoder(r.Body).Decode(&check)
-	valid := check.Conclusion == "success" || check.Conclusion == "neutral" || check.Conclusion == "failure"
-	if err != nil || check.Name == "" || check.HeadSHA == "" || check.Status != "completed" || !valid ||
-		check.Output.Title == "" || check.Output.Summary == "" || len(check.Output.Summary) > 65535 {
-		reply(w, http.StatusUnprocessableEntity, map[string]string{"message": "Validation Failed"})
+	check, ok := readCheck(w, r)
+	if !ok {
 		return
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	check.ID = len(s.checks) + 1
+	check.App.ID, _ = strconv.Atoi(AppID)
 	s.checks = append(s.checks, check)
-	reply(w, http.StatusCreated, map[string]int{"id": len(s.checks)})
+	if s.loseNext {
+		s.loseNext = false
+		panic(http.ErrAbortHandler)
+	}
+	reply(w, http.StatusCreated, check)
+}
+
+func (s *Server) updateCheck(w http.ResponseWriter, r *http.Request) {
+	check, ok := readCheck(w, r)
+	if !ok {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, old := range s.checks {
+		if strconv.Itoa(old.ID) != r.PathValue("id") {
+			continue
+		}
+		if strconv.Itoa(old.App.ID) != AppID {
+			reply(w, http.StatusForbidden, map[string]string{"message": "Invalid app_id"})
+			return
+		}
+		check.ID, check.App, check.HeadSHA = old.ID, old.App, old.HeadSHA
+		s.checks[i] = check
+		reply(w, http.StatusOK, check)
+		return
+	}
+	reply(w, http.StatusNotFound, map[string]string{"message": "Not Found"})
+}
+
+func (s *Server) listChecks(w http.ResponseWriter, r *http.Request) {
+	found := []Check{}
+	for _, check := range s.Checks(r.PathValue("commit")) {
+		if name := r.URL.Query().Get("check_name"); name == "" || name == check.Name {
+			found = append(found, check)
+		}
+	}
+	from, to := pageOf(r, len(found))
+	reply(w, http.StatusOK, map[string]any{"total_count": len(found), "check_runs": found[from:to]})
+}
+
+// readCheck reads a check from a request and refuses what GitHub would refuse.
+func readCheck(w http.ResponseWriter, r *http.Request) (check Check, ok bool) {
+	err := json.NewDecoder(r.Body).Decode(&check)
+	valid := check.Conclusion == "success" || check.Conclusion == "neutral" || check.Conclusion == "failure"
+	if err != nil || check.Name == "" || r.Method == http.MethodPost && check.HeadSHA == "" || check.Status != "completed" || !valid ||
+		check.Output.Title == "" || check.Output.Summary == "" || len(check.Output.Summary) > 65535 {
+		reply(w, http.StatusUnprocessableEntity, map[string]string{"message": "Validation Failed"})
+		return check, false
+	}
+	return check, true
 }
 
 func reply(w http.ResponseWriter, status int, body any) {

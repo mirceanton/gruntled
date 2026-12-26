@@ -20,7 +20,7 @@ import (
 const (
 	// mainBranch is what pull requests are merged into before they are planned.
 	mainBranch = "main"
-	// maxWait is the longest wait between polls while they fail.
+	// maxWait is the longest wait between polls while GitHub is unavailable.
 	maxWait = 15 * time.Minute
 )
 
@@ -44,6 +44,9 @@ func Run(ctx context.Context, log io.Writer) error {
 			wait = config.pollInterval
 		} else {
 			wait = min(2*wait, max(maxWait, config.pollInterval))
+			if ctx.Err() == nil {
+				s.log.Warn("GitHub is unavailable, waiting", "wait", wait)
+			}
 		}
 		select {
 		case <-ctx.Done():
@@ -54,31 +57,35 @@ func Run(ctx context.Context, log io.Writer) error {
 	}
 }
 
-// poll brings every open pull request up to date. It reports whether everything worked, and what didn't is tried again
-// by the next poll.
-func (s *server) poll(ctx context.Context) bool {
+// poll brings every open pull request up to date. What didn't work is tried again by the next poll. It reports whether
+// GitHub was available, because only then is there no reason to wait longer.
+func (s *server) poll(ctx context.Context) (available bool) {
 	open, err := s.forge.ListPullRequests(ctx)
 	if err != nil {
 		if ctx.Err() == nil {
 			s.log.Error("could not list pull requests", "error", err)
 		}
-		return false
+		return !errors.Is(err, forge.ErrUnavailable)
 	}
-	ok := true
+	available = true
 	for _, pr := range open {
 		// A fork's code must never run here, because it would run with the secrets.
 		if pr.Fork {
 			continue
 		}
+		// Merging it changes nothing that is applied. If its target changes, a later poll plans it.
+		if pr.Base != mainBranch {
+			continue
+		}
 		if err := s.update(ctx, store.PullRequest{Number: pr.Number, Head: pr.Head}); err != nil {
 			if ctx.Err() != nil {
-				return false
+				return available
 			}
 			s.log.Error("could not update the pull request", "pr", pr.Number, "commit", pr.Head, "error", err)
-			ok = false
+			available = available && !errors.Is(err, forge.ErrUnavailable)
 		}
 	}
-	return ok
+	return available
 }
 
 // update plans a pull request's commit and posts the result, unless that was done before. Results are read back from
@@ -123,9 +130,9 @@ func (s *server) plan(ctx context.Context, pr store.PullRequest) error {
 		return err
 	}
 	err := git.CheckOutMerged(ctx, repo, config.Repo, mainBranch, pr.Head)
-	var conflict *git.ConflictError
-	if errors.As(err, &conflict) {
-		return errors.Join(err, run.Fail(ctx, config, conflict.Details))
+	var unusable *git.UnusableError
+	if errors.As(err, &unusable) {
+		return errors.Join(err, run.Fail(ctx, config, unusable.Details))
 	}
 	if err != nil {
 		return err

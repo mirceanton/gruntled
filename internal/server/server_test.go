@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -453,6 +455,248 @@ func TestResultIsPostedOnceGitHubIsBack(t *testing.T) {
 	if runs := e.runs(t); len(runs) != 1 {
 		t.Errorf("the commit was planned %d times", len(runs))
 	}
+}
+
+// open pushes an unchanged commit on a new branch and opens a pull request for it.
+func (e *environment) open(t *testing.T, number int) (commit string) {
+	t.Helper()
+	e.github.Checkout(t, fmt.Sprintf("open-%d", number))
+	commit = e.github.Push(t)
+	e.github.SetPullRequest(number, commit)
+	return commit
+}
+
+// What a git that was killed can leave behind must not stop later plans.
+func TestLeftoversOfKilledGit(t *testing.T) {
+	e := setUp(t)
+	stop := e.start(t)
+	e.check(t, e.open(t, 1))
+	repo := filepath.Join(e.work, "repo.git")
+	for i, test := range []struct {
+		name  string
+		leave func()
+	}{
+		{"checkout", func() {
+			write(t, filepath.Join(repo, "worktrees", "plan", "locked"), "initializing")
+			if err := os.RemoveAll(filepath.Join(e.work, "plan")); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"lock files", func() {
+			for _, file := range []string{"HEAD", "config", "packed-refs", "shallow", "refs/heads/main", "objects/info/commit-graph"} {
+				write(t, filepath.Join(repo, file+".lock"), "")
+			}
+		}},
+		{"empty config", func() { write(t, filepath.Join(repo, "config"), "") }},
+		{"broken config", func() { write(t, filepath.Join(repo, "config"), "[core") }},
+		{"half-created repo", func() {
+			if err := os.RemoveAll(repo); err != nil {
+				t.Fatal(err)
+			}
+			write(t, filepath.Join(repo, "HEAD"), "")
+			write(t, filepath.Join(repo, "config.lock"), "")
+		}},
+	} {
+		t.Log(test.name)
+		stop()
+		test.leave()
+		commit := e.open(t, i+2)
+		stop = e.start(t)
+		e.check(t, commit)
+	}
+}
+
+// Docker kills a container after 10 seconds.
+func TestStopsWhileGitIsStalled(t *testing.T) {
+	e := setUp(t)
+	e.open(t, 1)
+	e.github.StallGit(true)
+	stop := e.start(t)
+	eventually(t, "a fetch", func() bool { return strings.Contains(e.github.Received(), "GET /git/") })
+	time.Sleep(200 * time.Millisecond)
+	start := time.Now()
+	stop()
+	if took := time.Since(start); took > 6*time.Second {
+		t.Errorf("it took %v to stop", took)
+	}
+}
+
+func TestChecksAreUpdatedInPlace(t *testing.T) {
+	e := setUp(t)
+	commit := e.open(t, 1)
+	// Another App's check must be left alone, even one that claims to be for the same run. There is more than one page.
+	for range 100 {
+		e.github.AddCheck(github.Check{Name: "gruntled plan", HeadSHA: commit})
+	}
+	own := func() (own []github.Check) {
+		for _, check := range e.github.Checks(commit) {
+			if fmt.Sprint(check.App.ID) == github.AppID {
+				own = append(own, check)
+			}
+		}
+		return own
+	}
+	posted := func() bool {
+		runs := e.runs(t)
+		return len(runs) == 1 && runs[0]["posted_at"] != nil
+	}
+
+	// GitHub creates the check, but its answer is lost.
+	e.github.LoseNextCheck()
+	stop := e.start(t)
+	eventually(t, "the check", posted)
+	if checks := own(); len(checks) != 1 {
+		t.Errorf("after a lost answer there are %d checks, want 1", len(checks))
+	}
+
+	// The server stops after posting the check, but before recording that.
+	stop()
+	files, err := filepath.Glob(filepath.Join(e.results, "runs", "*", "run.json"))
+	if err != nil || len(files) != 1 {
+		t.Fatalf("got runs %v and error %v", files, err)
+	}
+	run := e.runs(t)[0]
+	e.github.AddCheck(github.Check{Name: "gruntled plan", HeadSHA: commit, ExternalID: run["run_id"].(string)})
+	delete(run, "posted_at")
+	data, err := json.Marshal(run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, files[0], string(data))
+	e.start(t)
+	eventually(t, "the check to be posted again", posted)
+	if checks := own(); len(checks) != 1 || checks[0].ExternalID != run["run_id"] || checks[0].Conclusion != "success" {
+		t.Errorf("after a restart the checks are %+v, want 1", checks)
+	}
+}
+
+const backingOff = "GitHub is unavailable, waiting"
+
+// A pull request with a problem of its own must not make the others wait.
+func TestPollingBacksOffOnlyWithoutGitHub(t *testing.T) {
+	e := setUp(t)
+	e.github.SetPullRequest(1, strings.Repeat("d", 40))
+	e.start(t)
+	eventually(t, "two attempts", func() bool { return strings.Count(e.log.String(), "could not update") > 1 })
+	if strings.Contains(e.log.String(), backingOff) {
+		t.Error("polling slowed down because of one pull request")
+	}
+	e.check(t, e.open(t, 2))
+
+	e.github.SetDown(true)
+	eventually(t, "polling to slow down", func() bool { return strings.Contains(e.log.String(), backingOff) })
+}
+
+func TestPollingBacksOffWithoutGitRemote(t *testing.T) {
+	e := setUp(t)
+	t.Setenv("GRUNTLED_GIT_URL", "http://127.0.0.1:1/nothing-listens-here.git")
+	e.open(t, 1)
+	e.start(t)
+	eventually(t, "polling to slow down", func() bool { return strings.Contains(e.log.String(), backingOff) })
+	if runs := e.runs(t); len(runs) > 0 {
+		t.Errorf("got runs %v", runs)
+	}
+}
+
+func TestPullRequestThatCanNeverBeCheckedOut(t *testing.T) {
+	e := setUp(t)
+	e.github.Checkout(t, "long-name")
+	commit := e.github.PushFile(t, "infrastructure/"+strings.Repeat("x", 300))
+	e.github.SetPullRequest(1, commit)
+	e.start(t)
+	if check := e.check(t, commit); check.Conclusion != "failure" || check.Output.Title != "The run failed" {
+		t.Errorf("got check %+v", check)
+	}
+	logs, err := filepath.Glob(filepath.Join(e.results, "runs", "*", "private", "log.txt"))
+	if err != nil || len(logs) != 1 {
+		t.Fatalf("got logs %v and error %v", logs, err)
+	}
+	if log, err := os.ReadFile(logs[0]); err != nil || !strings.Contains(string(log), "File name too long") {
+		t.Errorf("the private log doesn't say why: %q %v", log, err)
+	}
+	if strings.Contains(e.log.String(), "xxx") {
+		t.Error("the server's log names the file")
+	}
+}
+
+// A problem on this machine says nothing about the pull request.
+func TestLocalProblemsAreRetried(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		// fail makes checkouts of a pull request's commit fail until repair is called.
+		fail func(t *testing.T, e *environment, commit string) (repair func())
+	}{
+		{"unwritable volume", func(t *testing.T, e *environment, _ string) func() {
+			if err := os.MkdirAll(filepath.Join(e.work, "plan", "file"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(filepath.Join(e.work, "repo.git"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(e.work, 0o500); err != nil {
+				t.Fatal(err)
+			}
+			repair := func() { _ = os.Chmod(e.work, 0o700) }
+			t.Cleanup(repair)
+			return repair
+		}},
+		// The pull request doesn't fit, but main alone does.
+		{"full disk", func(t *testing.T, e *environment, commit string) func() {
+			real, err := exec.LookPath("git")
+			if err != nil {
+				t.Fatal(err)
+			}
+			bin := t.TempDir()
+			full := filepath.Join(bin, "full")
+			write(t, full, "")
+			script := fmt.Sprintf(`#!/bin/sh
+case "$*" in
+  *"worktree add"*)
+    for merged; do :; done
+    if [ -e %q ] && [ "$(%q -C %q show --no-patch --format=%%s "$merged")" = "Merge %s" ]; then
+      echo "error: unable to write file infrastructure/network/plan.json" >&2
+      exit 128
+    fi
+    ;;
+esac
+exec %q "$@"
+`, full, real, filepath.Join(e.work, "repo.git"), commit, real)
+			if err := os.WriteFile(filepath.Join(bin, "git"), []byte(script), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+			return func() { _ = os.Remove(full) }
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			e := setUp(t)
+			commit := e.open(t, 1)
+			repair := test.fail(t, e, commit)
+			e.start(t)
+			eventually(t, "two attempts", func() bool { return strings.Count(e.log.String(), "could not update") > 1 })
+			if runs := e.runs(t); len(runs) > 0 || strings.Contains(e.log.String(), backingOff) {
+				t.Errorf("got runs %v and log\n%s", runs, e.log)
+			}
+			repair()
+			if check := e.check(t, commit); check.Conclusion != "success" {
+				t.Errorf("got check %+v", check)
+			}
+		})
+	}
+}
+
+func TestOnlyPullRequestsIntoMainArePlanned(t *testing.T) {
+	e := setUp(t)
+	e.github.Checkout(t, "stacked")
+	stacked := e.github.Push(t)
+	e.github.SetPullRequestInto("develop", 1, stacked)
+	e.start(t)
+	e.check(t, e.open(t, 2))
+	if runs := e.runs(t); len(runs) != 1 || len(e.github.Checks(stacked)) > 0 {
+		t.Errorf("got runs %v and checks %v", runs, e.github.Checks(stacked))
+	}
+	e.github.SetPullRequest(1, stacked)
+	e.check(t, stacked)
 }
 
 func TestStoppedPlanIsRepeated(t *testing.T) {

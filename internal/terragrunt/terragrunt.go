@@ -17,6 +17,8 @@ import (
 	"slices"
 	"strings"
 	"sync"
+
+	"github.com/mirceanton/gruntled/internal/process"
 )
 
 // Unit is what Terragrunt recorded about one unit in a run.
@@ -120,7 +122,7 @@ func PlanAll(ctx context.Context, dir string, env []string, scratch string, log 
 	cmd.Stdout, cmd.Stderr = log, log
 	// The exit code can't be trusted either way, so only a failure to run Terragrunt at all matters here.
 	var exitError *exec.ExitError
-	if err := run(cmd); err != nil && !errors.As(err, &exitError) {
+	if err := process.Run(cmd); err != nil && !errors.As(err, &exitError) {
 		return nil, fmt.Errorf("terragrunt run: %w", err)
 	}
 
