@@ -3,7 +3,9 @@
 package level1
 
 import (
+	"bytes"
 	"encoding/json"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,6 +16,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/creack/pty"
 )
 
 // marker is the sensitive value in the secrets unit. It must never be published.
@@ -32,7 +36,6 @@ func markerProject(t *testing.T) string {
 func TestSavedRun(t *testing.T) {
 	t.Parallel()
 	run := newPlan(t, markerProject(t))
-	run.cmd.Env = append(run.cmd.Env, "CI=true")
 	if exit := run.run(t); exit != 1 {
 		t.Errorf("exit code %d, want 1", exit)
 	}
@@ -127,35 +130,103 @@ func TestWhatIsPrinted(t *testing.T) {
 	t.Parallel()
 	project := markerProject(t)
 	for _, test := range []struct {
-		name, ci string
-		args     []string
-		full     bool
+		name string
+		// Where stdout and stderr go. Both are read back, except from /dev/null.
+		stdout, stderr string
+		ci             string
+		args           []string
+		full           bool
 	}{
-		{"laptop", "", nil, true},
-		{"CI=false", "false", nil, true},
-		{"CI", "true", nil, false},
-		{"CI=1", "1", nil, false},
-		{"CI with full output", "true", []string{"--output", "full"}, true},
+		{"terminal", "terminal", "pipe", "", nil, true},
+		{"terminal in CI", "terminal", "pipe", "true", nil, false},
+		{"terminal in CI, full output", "terminal", "pipe", "true", []string{"--output", "full"}, true},
+		{"pipe", "pipe", "pipe", "", nil, false},
+		{"pipe, stderr on a terminal", "pipe", "terminal", "", nil, false},
+		{"pipe in CI", "pipe", "pipe", "true", nil, false},
+		{"pipe, full output", "pipe", "pipe", "", []string{"--output", "full"}, true},
+		{"file", "file", "file", "", nil, false},
+		{"/dev/null", "/dev/null", "pipe", "", nil, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			run := newPlan(t, project, test.args...)
 			run.cmd.Env = append(run.cmd.Env, "CI="+test.ci)
-			run.run(t)
+			readStdout := redirect(t, &run.cmd.Stdout, &run.stdout, test.stdout)
+			readStderr := redirect(t, &run.cmd.Stderr, &run.stderr, test.stderr)
+			if exit := run.run(t); exit != 1 {
+				t.Errorf("exit code %d, want 1", exit)
+			}
+			readStdout()
+			readStderr()
 			run.checkScratch(t)
-			stdout := run.stdout.String()
-			if !strings.Contains(stdout, "UNIT  ") || !strings.Contains(stdout, "\nRisk: high\n") {
-				t.Errorf("no summary in:\n%s", stdout)
+			if run.stderr.Len() > 0 {
+				t.Errorf("unexpected error output:\n%s", &run.stderr)
 			}
 			if !test.full {
 				run.checkNothingPrivate(t)
+			}
+			if test.stdout == "/dev/null" {
 				return
 			}
-			for _, want := range []string{marker, "This unit fails to plan on purpose.", "Saved in " + run.dir(t)} {
-				if !strings.Contains(stdout, want) {
-					t.Errorf("%q is missing from:\n%s", want, stdout)
+			want := []string{"UNIT  ", "Risk: high"}
+			if test.full {
+				want = append(want, marker, "This unit fails to plan on purpose.", "Saved in "+run.dir(t))
+			}
+			for _, want := range want {
+				if !strings.Contains(run.stdout.String(), want) {
+					t.Errorf("%q is missing from:\n%s", want, &run.stdout)
 				}
 			}
 		})
+	}
+}
+
+// redirect sends a command's stream to a pipe, file, terminal or /dev/null. The function it returns waits until buffer
+// holds everything that was written, and must be called once the command is done.
+func redirect(t *testing.T, stream *io.Writer, buffer *bytes.Buffer, target string) (read func()) {
+	t.Helper()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	switch target {
+	case "pipe":
+		*stream = buffer
+		return func() {}
+	case "/dev/null":
+		null, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+		check(err)
+		*stream = null
+		return func() { check(null.Close()) }
+	case "file":
+		file, err := os.Create(filepath.Join(t.TempDir(), "output"))
+		check(err)
+		*stream = file
+		return func() {
+			data, err := os.ReadFile(file.Name())
+			check(err)
+			buffer.Write(data)
+			check(file.Close())
+		}
+	case "terminal":
+		screen, terminal, err := pty.Open()
+		check(err)
+		*stream = terminal
+		done := make(chan struct{})
+		go func() {
+			// Linux reports the end of the output as an error.
+			_, _ = io.Copy(buffer, screen)
+			close(done)
+		}()
+		return func() {
+			check(terminal.Close())
+			<-done
+			check(screen.Close())
+		}
+	default:
+		t.Fatalf("unknown target %q", target)
+		return nil
 	}
 }
 
@@ -178,7 +249,7 @@ func TestTerragruntError(t *testing.T) {
 		t.Fatal(err)
 	}
 	run := newPlan(t, appliedProject(t))
-	run.cmd.Env = append(run.cmd.Env, "CI=true", "PATH="+bin+":"+os.Getenv("PATH"))
+	run.cmd.Env = append(run.cmd.Env, "PATH="+bin+":"+os.Getenv("PATH"))
 	if exit := run.run(t); exit != 1 {
 		t.Errorf("exit code %d, want 1", exit)
 	}
@@ -199,7 +270,7 @@ func TestTerragruntError(t *testing.T) {
 func TestPlanThatCannotBeShown(t *testing.T) {
 	t.Parallel()
 	run := newPlan(t, appliedProject(t))
-	run.cmd.Env = append(append(run.cmd.Env, "CI=true"), tamper(t, `echo broken >"$json/../plans/network/tfplan.tfplan"`)...)
+	run.cmd.Env = append(run.cmd.Env, tamper(t, `echo broken >"$json/../plans/network/tfplan.tfplan"`)...)
 	if exit := run.run(t); exit != 1 {
 		t.Errorf("exit code %d, want 1", exit)
 	}

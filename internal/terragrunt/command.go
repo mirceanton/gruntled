@@ -12,7 +12,8 @@ import (
 )
 
 // interruptGrace is how long a command may take to stop after an interrupt. Docker kills a container 10 seconds after
-// asking it to stop, and plan files must be deleted before that.
+// asking it to stop, and plan files must be deleted before that. This is only right for plans and other commands that
+// change nothing: an apply needs longer, because it has to save its state.
 const interruptGrace = 5 * time.Second
 
 // command prepares a command in its own process group, so a signal reaches everything it starts and Ctrl-C reaches only

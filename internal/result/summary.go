@@ -7,7 +7,7 @@ import "github.com/mirceanton/gruntled/internal/terragrunt"
 type PublicSummary struct {
 	Schema int    `json:"schema"`
 	RunID  string `json:"run_id"`
-	Kind   string `json:"kind"`
+	Kind   Kind   `json:"kind"`
 	// Commit is empty if no commit matches what was planned.
 	Commit string              `json:"commit,omitempty"`
 	Result Completion          `json:"result"`
@@ -34,7 +34,7 @@ const (
 )
 
 // Summarise returns the public summary of a run.
-func Summarise(runID, kind, commit string, tools terragrunt.Versions, units []Unit) PublicSummary {
+func Summarise(runID string, kind Kind, commit string, tools terragrunt.Versions, units []Unit) PublicSummary {
 	summary := PublicSummary{Schema: 1, RunID: runID, Kind: kind, Commit: commit, Result: Complete, Risk: RunRisk(units), Tools: tools}
 	for _, unit := range units {
 		public := PublicUnit{Name: unit.Name, Status: unit.Status, Provisional: unit.Provisional}

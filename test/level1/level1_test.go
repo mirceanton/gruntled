@@ -348,12 +348,12 @@ func checkPlan(t *testing.T, project string, wantExit int, want string, env ...s
 	}
 }
 
-// runPlan runs gruntled plan the way CI does, with env added to its environment, and returns its output and exit code.
-// It also checks what every plan in CI must do: print no errors, delete its files and publish nothing private.
+// runPlan runs gruntled plan without a terminal, with env added to its environment, and returns its output and exit code.
+// It also checks what every such plan must do: print no errors, delete its files and publish nothing private.
 func runPlan(t *testing.T, project string, env ...string) (string, int) {
 	t.Helper()
 	run := newPlan(t, project)
-	run.cmd.Env = append(append(run.cmd.Env, "CI=true"), env...)
+	run.cmd.Env = append(run.cmd.Env, env...)
 	exit := run.run(t)
 	if run.stderr.Len() > 0 {
 		t.Errorf("unexpected error output:\n%s", &run.stderr)
@@ -375,7 +375,7 @@ func newPlan(t *testing.T, project string, args ...string) *planRun {
 	run := &planRun{results: t.TempDir(), scratch: t.TempDir()}
 	run.cmd = exec.Command("gruntled", append([]string{"plan"}, args...)...)
 	run.cmd.Dir = project
-	// Whatever CI the tests run in must not decide what is printed.
+	// CI is unset, because safe output must not depend on it.
 	run.cmd.Env = append(os.Environ(), "CI=", "GRUNTLED_RESULTS_DIR="+run.results, "GRUNTLED_SCRATCH_DIR="+run.scratch)
 	run.cmd.Stdout, run.cmd.Stderr = &run.stdout, &run.stderr
 	return run

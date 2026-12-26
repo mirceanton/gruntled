@@ -10,6 +10,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/mirceanton/gruntled/internal/result"
+	"github.com/mirceanton/gruntled/internal/terragrunt"
 )
 
 var start = time.Date(2026, 12, 26, 14, 3, 12, 0, time.UTC)
@@ -41,7 +44,7 @@ func TestRunIDTaken(t *testing.T) {
 func TestOnlyTheOwnerCanRead(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "new", "results")
 	run := newRun(t, root)
-	if err := run.Save("private/plans/app/api.txt", []byte("plan")); err != nil {
+	if err := run.SaveResults([]terragrunt.Unit{{Name: "app/api", PlanText: "plan", ErrorText: "error"}}, result.PublicSummary{}); err != nil {
 		t.Fatal(err)
 	}
 	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
@@ -70,7 +73,7 @@ func TestOnlyTheOwnerCanRead(t *testing.T) {
 func TestSaveStaysInRunDirectory(t *testing.T) {
 	root := t.TempDir()
 	run := newRun(t, root)
-	if err := run.Save("private/plans/../../../../escaped.txt", nil); err == nil {
+	if err := run.SaveResults([]terragrunt.Unit{{Name: "../../../../escaped", PlanText: "plan"}}, result.PublicSummary{}); err == nil {
 		t.Error("saved a file outside the run directory")
 	}
 	if _, err := os.Stat(filepath.Join(root, "escaped.txt")); err == nil {
@@ -102,7 +105,7 @@ func TestNewFilesAppearWhole(t *testing.T) {
 	run := newRun(t, t.TempDir())
 	data := bytes.Repeat([]byte("x"), 32<<20)
 	saved := make(chan error)
-	go func() { saved <- run.Save("private/log.txt", data) }()
+	go func() { saved <- run.SaveLog(data) }()
 	for {
 		if info, err := os.Stat(filepath.Join(run.Dir, "private/log.txt")); err == nil {
 			if info.Size() != int64(len(data)) {
@@ -121,7 +124,7 @@ func TestNewFilesAppearWhole(t *testing.T) {
 
 func newRun(t *testing.T, root string) *Run {
 	t.Helper()
-	run, err := Start(root, "plan", "c15c54e", start)
+	run, err := Start(root, result.KindPlan, "c15c54e", start)
 	if err != nil {
 		t.Fatal(err)
 	}

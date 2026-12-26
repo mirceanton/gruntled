@@ -155,8 +155,10 @@ protects the volume on any platform.
 | Package | Responsibility |
 |---|---|
 | `terragrunt` | Runs commands, reads the report, plan JSON and dependency graph |
-| `result` | Classifies units, counts changes, sets the risk level |
-| `store` | Writes and prunes run directories |
+| `git` | Reads the commit that is checked out |
+| `result` | Classifies units, counts changes, sets the risk level, builds the public summary |
+| `store` | Writes and prunes run directories, and owns their layout |
+| `run` | Carries out a run: scratch files, Terragrunt, classification, saving and the run's status |
 | `forge` | Interface plus the GitHub implementation |
 | `queue` | Ordering, replacement, retries and shutdown |
 | `server`, `ui` | Polling and schedules; read-only web pages |
@@ -373,7 +375,7 @@ Applies post a check on the `main` commit. Failed units never include the error 
 
 | Threat | Protection | Remaining risk |
 |---|---|---|
-| Plan contents reach public GitHub | `PublicSummary` type; the CLI prints only the summary in CI | Unit names and counts are public |
+| Plan contents reach public GitHub | `PublicSummary` type; the CLI prints only the summary unless it writes to a terminal or full output is requested | Unit names and counts are public |
 | A fork PR runs code with credentials | Forks are never checked out or planned | None from this path |
 | A same-repo PR runs malicious code | Only collaborators and bots can push branches; Renovate's 3-day release age | A bad provider version runs with real credentials during a plan |
 | Terragrunt reads the GitHub App key | The child process gets only the Terragrunt secrets | Same user and container, so malicious code could still read the file |
@@ -485,7 +487,10 @@ The latest run for each open PR is always kept.
 | `gruntled apply` | 0 when every unit applied, 1 otherwise |
 | `gruntled drift` | 0 clean, 2 drifted, 1 incomplete |
 
-On a laptop, `plan` prints the full readable plan and any errors. When `CI=true` it prints only the public summary, unless `--output full` is given. Any value of `CI` other than `false` counts, because printing too much can't be undone. Docker doesn't pass `CI` to a container by itself, so CI jobs must use `docker run --env CI`.
+`plan` prints the full readable plan and any errors only when its standard output is an interactive terminal, or when
+`--output full` is given. Otherwise it prints only the public summary, so a pipe, a file, a CI log and `docker run` without
+`-t` are safe without any setting. As an extra safeguard, the summary is also the default on a terminal when `CI` is set to
+anything but `false`.
 
 ## 11. UI and monitoring
 
@@ -550,7 +555,7 @@ No new code needed.
 
 - **First:** build the throwaway Terragrunt project described in section 13. Everything after this is tested against it.
 - Run Terragrunt, read the report and plan JSON, classify, count and set the risk level.
-- Print the full plan locally and only the summary in CI.
+- Print the full plan on a terminal and only the summary everywhere else.
 - Build the image, and test it end to end at levels 1 and 2 (section 13).
 - Test with small local units covering every row in section 6.
 - Use it in the existing PR workflows in place of the Python script.
