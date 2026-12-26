@@ -2,7 +2,7 @@
 
 A private GitOps runner for Terragrunt and OpenTofu.
 
-Status: agreed design, not yet built. Date: 2026-12-26.
+Status: agreed design, being built in the order of section 12. `gruntled plan` exists in a first version. Date: 2026-12-26.
 
 ## 1. Summary
 
@@ -67,6 +67,8 @@ Tested locally with Terragrunt 1.2.0 and OpenTofu 1.13.2, using throwaway units 
 | After SIGTERM or SIGINT mid-apply, Terragrunt **exited 0** while its report listed one unit as `failed` and one as `early exit` | The report decides the result. Exit code 0 is never enough |
 | In that test, the unit marked `failed` had in fact finished and saved its state | An interrupted unit is "unknown" and is fixed by applying again |
 | Failed and blocked units have no plan JSON file | A missing file is an error, never "no changes" |
+| When an `errors { ignore }` block matches a failed plan, the report says `succeeded` and the plan JSON has `errored: true` | A plan with `errored: true` is invalid, never "no changes" |
+| `terragrunt find` also lists stacks, and lists the units a stack generates only once a run has generated them | Skip stacks, and run `find` after the plan |
 | An import has the action `no-op`, plus an `importing` field | Check `importing` separately from the action |
 | A move has the action `no-op`, plus `previous_address` | Count moves separately |
 | Replacement is `["delete","create"]` or `["create","delete"]` | Handle both orders |
@@ -190,8 +192,7 @@ Comparing `main` with the *last successful apply*, not the previous commit, mean
 
 1. Check out the PR **merged into current `main`**, because that is what will be applied. A merge conflict fails the check.
 2. Read the secret files and build the child environment.
-3. Read the dependency graph with `terragrunt find`.
-4. Run:
+3. Run:
 
    ```
    terragrunt run --all \
@@ -200,6 +201,8 @@ Comparing `main` with the *last successful apply*, not the previous commit, mean
      -- plan -lock=false
    ```
 
+4. Read the units and the dependency graph with `terragrunt find`. The run generates the units of stacks, so an earlier
+   `find` would miss them.
 5. Classify each unit and count its changes.
 6. Save `tofu show -no-color` output for each unit in the private bundle.
 7. Delete `/scratch/<id>`, including after a failure.
@@ -246,9 +249,10 @@ With no `last-applied.json`, the runner records current `main` as the starting p
 | `changes` | Report says `succeeded`, plan JSON exists, at least one count is above zero |
 | `failed` | Report says `failed` |
 | `blocked` | Report says `early exit` |
-| `unknown` | Missing from the report, missing or invalid plan JSON, or an unrecognised value |
+| `unknown` | Missing from the report, missing or invalid plan JSON (including `errored: true`), or an unrecognised value |
 
-For an apply, `succeeded` becomes `applied`. The expected unit list comes from `terragrunt find`, so a unit missing from the report is noticed.
+For an apply, `succeeded` becomes `applied`. The expected unit list comes from `terragrunt find`, so a unit missing from the report is noticed. Stacks in
+that list are skipped, because only the units they generate are planned.
 
 ### Counting
 
@@ -613,8 +617,8 @@ exercises provider downloads, lock files and the provider cache.
 Tests copy the project to a temporary directory and then apply a named scenario to the copy:
 
 - **Changes:** create, update, replace in both orders, destroy, import, forget, move and output-only.
-- **Failures:** a unit that fails to plan, one that fails partway through an apply, and a slow one to interrupt.
-- **Repo changes:** edit `globals.hcl`, edit the shared module, add a unit, remove a unit.
+- **Failures:** a unit that fails to plan, one whose failure is ignored, one that fails partway through an apply, and a slow one to interrupt.
+- **Repo changes:** edit `globals.hcl`, edit the shared module, add a unit, remove a unit, add a stack.
 - **Drift:** change the stored state outside the project.
 
 Each scenario is a directory in `test/scenarios/` holding its changes and an `expected.json`. `test/scenario.sh` applies

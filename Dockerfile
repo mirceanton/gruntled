@@ -1,0 +1,41 @@
+FROM ghcr.io/opentofu/opentofu:1.13.2-minimal@sha256:622dc6bb98b105c18f53cf419ab64a4f3b88bd9f8c16cc978cf89e4202f4613f AS tofu
+
+FROM alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS terragrunt
+ARG TARGETARCH
+ARG TERRAGRUNT_VERSION=1.2.0
+WORKDIR /download
+RUN url="https://github.com/gruntwork-io/terragrunt/releases/download/v${TERRAGRUNT_VERSION}" \
+  && wget -q "$url/terragrunt_linux_${TARGETARCH}" "$url/SHA256SUMS" \
+  && grep " terragrunt_linux_${TARGETARCH}\$" SHA256SUMS | sha256sum -c - \
+  && install "terragrunt_linux_${TARGETARCH}" /usr/local/bin/terragrunt
+
+FROM golang:1.27.5-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa AS build
+ENV CGO_ENABLED=0
+WORKDIR /src
+COPY go.mod main.go ./
+COPY internal ./internal
+RUN go build -trimpath -o /out/gruntled .
+
+FROM build AS build-level1
+COPY test/level1 ./test/level1
+RUN go test -c -tags level1 -o /out/level1.test ./test/level1
+
+FROM alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS gruntled
+# Alpine removes old packages from its repository, so git is pinned to a minor version.
+RUN apk add --no-cache 'git=~2.56'
+COPY --from=tofu /usr/local/bin/tofu /usr/local/bin/tofu
+COPY --from=terragrunt /usr/local/bin/terragrunt /usr/local/bin/terragrunt
+COPY --from=build /out/gruntled /usr/local/bin/gruntled
+WORKDIR /repo
+ENTRYPOINT ["gruntled"]
+
+# The image above, plus the level 1 tests and what test/scenario.sh needs.
+FROM gruntled AS level1
+RUN apk add --no-cache bash jq
+COPY test /test
+COPY --from=build-level1 /out/level1.test /usr/local/bin/level1.test
+WORKDIR /test/level1
+ENTRYPOINT ["level1.test"]
+
+# The default target.
+FROM gruntled

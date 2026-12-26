@@ -2,7 +2,7 @@
 
 A private GitOps runner for [Terragrunt](https://terragrunt.gruntwork.io) and [OpenTofu](https://opentofu.org).
 
-> **Status:** design only. Nothing is built yet, so there is nothing to install.
+> **Status:** early development. Only a first version of `gruntled plan` exists, and there are no releases yet.
 
 Running Terragrunt from a public repo's CI tends to put full plans in public logs. `gruntled` runs it on your own
 hardware instead. GitHub gets unit names, change counts, a risk level and a link. Full plans and errors stay in a
@@ -21,6 +21,34 @@ never reported as unchanged.
 ## What it won't do
 
 It has no approval step, policy engine or multi-repo support, and it never plans pull requests from forks.
+
+## Trying it
+
+Build the image from this repo:
+
+```sh
+docker build --tag gruntled .
+```
+
+Then go to the root of the repo you want to plan, whose units must be under `infrastructure/`, and run:
+
+```sh
+docker run --rm --tmpfs /tmp --volume "$PWD:/repo" --volume gruntled-cache:/root/.cache gruntled plan
+```
+
+- `--tmpfs /tmp` keeps plan files in memory. They hold sensitive values in plain text until `gruntled` deletes them.
+- `gruntled-cache` keeps providers between runs. `.terragrunt-cache` in the repo links to them, so later runs need it.
+
+It prints each unit's status with its create, update and destroy counts, and exits 0 only if every unit was planned. A
+unit with any other kind of resource change shows as `unknown` for now.
+
+## Development
+
+```sh
+go test ./...    # unit tests
+test/level1.sh   # builds the image and tests it against test/project, needs only Docker
+test/check.sh    # checks test/project itself, without gruntled
+```
 
 ## Documentation
 

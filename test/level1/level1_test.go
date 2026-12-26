@@ -1,0 +1,330 @@
+//go:build level1
+
+// Package level1 tests the image's gruntled command against the throwaway project, using local state.
+// Run it with test/level1.sh.
+package level1
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+)
+
+// base is a copy of the project that has been applied.
+var base string
+
+func TestMain(m *testing.M) {
+	var err error
+	if base, err = applyBase(); err != nil {
+		fmt.Fprintln(os.Stderr, "apply the project:", err)
+		os.Exit(1)
+	}
+	os.Exit(m.Run())
+}
+
+// applyBase leaves its directory behind. It goes when level1.sh removes the container.
+func applyBase() (string, error) {
+	project, err := os.MkdirTemp("", "base-")
+	if err != nil {
+		return "", err
+	}
+	if err := os.CopyFS(project, os.DirFS("../project")); err != nil {
+		return "", err
+	}
+	apply := exec.Command("terragrunt", "run", "--all", "--non-interactive", "--", "apply", "-auto-approve")
+	apply.Dir = filepath.Join(project, "infrastructure")
+	if output, err := apply.CombinedOutput(); err != nil {
+		return "", fmt.Errorf("%w\n%s", err, output)
+	}
+	return project, nil
+}
+
+func TestToolVersions(t *testing.T) {
+	for _, test := range []struct{ tool, want string }{
+		{"terragrunt", "1.2.0"},
+		{"tofu", "v1.13.2"},
+		{"git", "git version 2.56."},
+	} {
+		output, err := exec.Command(test.tool, "--version").Output()
+		if err != nil {
+			t.Errorf("%s --version: %v", test.tool, err)
+		}
+		if !strings.Contains(string(output), test.want) {
+			t.Errorf("%s --version printed %q, want %q", test.tool, output, test.want)
+		}
+	}
+}
+
+// Before the first apply, units with mock outputs can be planned. dns has none, so it fails.
+func TestFirstPlan(t *testing.T) {
+	t.Parallel()
+	checkPlan(t, newProject(t), 1, `
+UNIT        STATUS   CREATE  UPDATE  DESTROY
+app/api     changes  1       0       0
+app/web     changes  1       0       0
+database    changes  2       0       0
+dns         failed   -       -       -
+network     changes  2       0       0
+secrets     changes  2       0       0
+standalone  changes  0       0       0
+`)
+}
+
+func TestSecondPlan(t *testing.T) {
+	t.Parallel()
+	checkPlan(t, appliedProject(t), 0, `
+UNIT        STATUS      CREATE  UPDATE  DESTROY
+app/api     no_changes  0       0       0
+app/web     no_changes  0       0       0
+database    no_changes  0       0       0
+dns         no_changes  0       0       0
+network     no_changes  0       0       0
+secrets     no_changes  0       0       0
+standalone  no_changes  0       0       0
+`)
+}
+
+// Every scenario that plans must give the result in its expected.json.
+func TestScenarios(t *testing.T) {
+	t.Parallel()
+	files, err := filepath.Glob("../scenarios/*/expected.json")
+	if err != nil || len(files) == 0 {
+		t.Fatalf("no scenarios found: %v", err)
+	}
+	for _, file := range files {
+		var expected struct {
+			Run   string
+			Units map[string]expectedUnit
+		}
+		data, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(data, &expected); err != nil {
+			t.Fatalf("%s: %v", file, err)
+		}
+		if expected.Run != "plan" {
+			continue
+		}
+		scenario := filepath.Base(filepath.Dir(file))
+		t.Run(scenario, func(t *testing.T) {
+			t.Parallel()
+			project := appliedProject(t)
+			applyScenario(t, scenario, project)
+			stdout, exit := runPlan(t, project)
+
+			wantExit := 0
+			want := []string{"UNIT STATUS CREATE UPDATE DESTROY"}
+			for _, name := range slices.Sorted(maps.Keys(expected.Units)) {
+				unit := expected.Units[name]
+				want = append(want, name+" "+unit.row())
+				if !unit.planned() {
+					wantExit = 1
+				}
+			}
+			var got []string
+			for line := range strings.Lines(stdout) {
+				got = append(got, strings.Join(strings.Fields(line), " "))
+			}
+			if !slices.Equal(got, want) {
+				t.Errorf("got:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+			}
+			if exit != wantExit {
+				t.Errorf("exit code %d, want %d", exit, wantExit)
+			}
+		})
+	}
+}
+
+// expectedUnit is a unit in a scenario's expected.json.
+type expectedUnit struct {
+	Status                        string
+	Create, Update, Destroy       int
+	Replace, Import, Forget, Move int
+}
+
+// planned reports whether gruntled should show the unit as planned. It can't count some changes yet (issue #3), so a
+// unit with one of them is unknown.
+func (u expectedUnit) planned() bool {
+	return (u.Status == "no_changes" || u.Status == "changes") && u.Replace+u.Import+u.Forget+u.Move == 0
+}
+
+func (u expectedUnit) row() string {
+	switch {
+	case u.planned():
+		return fmt.Sprintf("%s %d %d %d", u.Status, u.Create, u.Update, u.Destroy)
+	case u.Status == "changes":
+		return "unknown - - -"
+	default:
+		return u.Status + " - - -"
+	}
+}
+
+// Terragrunt exits 0 after an interrupted run even if units failed, so the report must decide.
+func TestExitCodeIsNotTrusted(t *testing.T) {
+	t.Parallel()
+	project := appliedProject(t)
+	applyScenario(t, "plan-failure", project)
+	checkPlan(t, project, 1, `
+UNIT        STATUS      CREATE  UPDATE  DESTROY
+app/api     blocked     -       -       -
+app/web     blocked     -       -       -
+database    failed      -       -       -
+dns         blocked     -       -       -
+network     no_changes  0       0       0
+secrets     no_changes  0       0       0
+standalone  no_changes  0       0       0
+`, tamper(t, `exit_code=0`)...)
+}
+
+// A stack's units don't exist until Terragrunt generates them during the run.
+func TestGeneratedUnitMissingFromReport(t *testing.T) {
+	t.Parallel()
+	project := appliedProject(t)
+	applyScenario(t, "stack", project)
+	checkPlan(t, project, 1, `
+UNIT                               STATUS      CREATE  UPDATE  DESTROY
+app/api                            no_changes  0       0       0
+app/web                            no_changes  0       0       0
+database                           no_changes  0       0       0
+dns                                no_changes  0       0       0
+network                            no_changes  0       0       0
+secrets                            no_changes  0       0       0
+stack/.terragrunt-stack/generated  unknown     -       -       -
+standalone                         no_changes  0       0       0
+`, tamper(t, `
+		edited=$(jq 'map(select(.Name | startswith("stack/") | not))' "$report")
+		echo "$edited" >"$report"
+	`)...)
+}
+
+func TestMissingResultsAreUnknown(t *testing.T) {
+	t.Parallel()
+	checkPlan(t, appliedProject(t), 1, `
+UNIT         STATUS      CREATE  UPDATE  DESTROY
+app/api      no_changes  0       0       0
+app/web      no_changes  0       0       0
+database     unknown     -       -       -
+dns          unknown     -       -       -
+network      unknown     -       -       -
+not-in-find  failed      -       -       -
+secrets      unknown     -       -       -
+standalone   no_changes  0       0       0
+`, tamper(t, `
+		edited=$(jq 'map(select(.Name != "network")) + [{Name: "not-in-find", Result: "failed"}]' "$report")
+		echo "$edited" >"$report"
+		rm "$json/database/tfplan.json"
+		truncate -s 100 "$json/dns/tfplan.json"
+		echo '{}' >"$json/secrets/tfplan.json"
+	`)...)
+}
+
+func TestUnusableReport(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct{ name, commands string }{
+		{"missing", `rm "$report"`},
+		{"cut short", `truncate -s 100 "$report"`},
+		{"one invalid entry", `edited=$(jq '.[0].Name = 1' "$report"); echo "$edited" >"$report"`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			checkPlan(t, appliedProject(t), 1, `
+UNIT        STATUS   CREATE  UPDATE  DESTROY
+app/api     unknown  -       -       -
+app/web     unknown  -       -       -
+database    unknown  -       -       -
+dns         unknown  -       -       -
+network     unknown  -       -       -
+secrets     unknown  -       -       -
+standalone  unknown  -       -       -
+`, tamper(t, test.commands)...)
+		})
+	}
+}
+
+// newProject returns a copy of the project that has never been applied.
+func newProject(t *testing.T) string {
+	t.Helper()
+	project := t.TempDir()
+	if err := os.CopyFS(project, os.DirFS("../project")); err != nil {
+		t.Fatal(err)
+	}
+	return project
+}
+
+// appliedProject returns a copy of the project with the state of base.
+func appliedProject(t *testing.T) string {
+	t.Helper()
+	project := newProject(t)
+	if err := os.CopyFS(filepath.Join(project, ".state"), os.DirFS(filepath.Join(base, ".state"))); err != nil {
+		t.Fatal(err)
+	}
+	return project
+}
+
+func applyScenario(t *testing.T, name, project string) {
+	t.Helper()
+	if output, err := exec.Command("../scenario.sh", name, project).CombinedOutput(); err != nil {
+		t.Fatalf("apply scenario %s: %v\n%s", name, err, output)
+	}
+}
+
+// tamper returns the environment that makes terragrunt.sh stand in for Terragrunt and run commands after each plan.
+func tamper(t *testing.T, commands string) []string {
+	t.Helper()
+	script, err := filepath.Abs("terragrunt.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	if err := os.Symlink(script, filepath.Join(bin, "terragrunt")); err != nil {
+		t.Fatal(err)
+	}
+	return []string{"PATH=" + bin + ":" + os.Getenv("PATH"), "TAMPER=" + commands}
+}
+
+// checkPlan runs gruntled plan and compares its exit code and everything it prints.
+func checkPlan(t *testing.T, project string, wantExit int, want string, env ...string) {
+	t.Helper()
+	stdout, exit := runPlan(t, project, env...)
+	if exit != wantExit {
+		t.Errorf("exit code %d, want %d", exit, wantExit)
+	}
+	if want := strings.TrimPrefix(want, "\n"); stdout != want {
+		t.Errorf("got:\n%s\nwant:\n%s", stdout, want)
+	}
+}
+
+// runPlan runs gruntled plan with env added to its environment, and returns its output and exit code. It also checks
+// what every plan must do: print no errors and delete its files.
+func runPlan(t *testing.T, project string, env ...string) (string, int) {
+	t.Helper()
+	scratch := t.TempDir()
+	var stdout, stderr bytes.Buffer
+	plan := exec.Command("gruntled", "plan")
+	plan.Dir = project
+	plan.Env = append(os.Environ(), "TMPDIR="+scratch)
+	plan.Env = append(plan.Env, env...)
+	plan.Stdout, plan.Stderr = &stdout, &stderr
+
+	var exitError *exec.ExitError
+	if err := plan.Run(); err != nil && !errors.As(err, &exitError) {
+		t.Fatal(err)
+	}
+	if stderr.Len() > 0 {
+		t.Errorf("unexpected error output:\n%s", &stderr)
+	}
+	// Plan JSON holds sensitive values in plain text.
+	if left, _ := filepath.Glob(filepath.Join(scratch, "gruntled-*")); len(left) > 0 {
+		t.Errorf("plan files were not deleted: %v", left)
+	}
+	return stdout.String(), plan.ProcessState.ExitCode()
+}
