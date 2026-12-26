@@ -151,6 +151,17 @@ The app needs environment variables, a secrets directory, a persistent volume an
 The runner also takes an exclusive file lock on `/data/state` at startup and exits if another runner holds it. This
 protects the volume on any platform.
 
+### Releases
+
+Pushing a tag such as `v0.1.0` publishes the items below. Only tags of the form `vX.Y.Z` publish anything.
+
+- `ghcr.io/mirceanton/gruntled:v0.1.0`, for `linux/amd64` and `linux/arm64`. There is no `latest` tag, and a published
+  tag is never replaced.
+- A GitHub release with binaries for macOS and Linux on both architectures. They need Terragrunt and OpenTofu on `PATH`.
+
+The image for each architecture passes the level 1 tests on a machine of that architecture. Those same images are then
+published, without another build. Pull requests run every step except publishing.
+
 ### Main packages
 
 | Package | Responsibility |
@@ -506,6 +517,7 @@ The latest run for each open PR is always kept.
 | `gruntled plan` | 0 when every unit planned, 1 otherwise |
 | `gruntled apply` | 0 when every unit applied, 1 otherwise |
 | `gruntled drift` | 0 clean, 2 drifted, 1 incomplete |
+| `gruntled version` | 0 when gruntled, Terragrunt and OpenTofu all gave a version, 1 otherwise |
 
 `plan` prints the full readable plan and any errors only when its standard output is an interactive terminal, or when
 `--output full` is given. Otherwise it prints only the public summary, so a pipe, a file, a CI log and `docker run` without

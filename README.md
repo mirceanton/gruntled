@@ -2,8 +2,7 @@
 
 A private GitOps runner for [Terragrunt](https://terragrunt.gruntwork.io) and [OpenTofu](https://opentofu.org).
 
-> **Status:** early development. Only first versions of `gruntled plan` and `gruntled serve` exist, and there are no
-> releases yet.
+> **Status:** early development. Only first versions of `gruntled plan` and `gruntled serve` exist.
 
 Running Terragrunt from a public repo's CI tends to put full plans in public logs. `gruntled` runs it on your own
 hardware instead. GitHub gets unit names, change counts, a risk level and a link. Full plans and errors stay in a
@@ -23,21 +22,42 @@ never reported as unchanged.
 
 It has no approval step, policy engine or multi-repo support, and it never plans pull requests from forks.
 
-## Trying it
+## Installing
 
-Build the image from this repo:
+Pick a version from the [releases](https://github.com/mirceanton/gruntled/releases).
+
+**Image**, for amd64 and arm64. It includes Terragrunt, OpenTofu and git:
 
 ```sh
-docker build --tag gruntled .
+docker pull ghcr.io/mirceanton/gruntled:<version>
 ```
 
-Then go to the root of the repo you want to plan, whose units must be under `infrastructure/`, and run:
+**Binary**, for macOS (`darwin`) and Linux on `amd64` and `arm64`. It needs Terragrunt and OpenTofu on your `PATH`, ideally
+the versions that the image has:
+
+```sh
+curl -fLo gruntled https://github.com/mirceanton/gruntled/releases/download/<version>/gruntled_darwin_arm64
+chmod +x gruntled
+sudo mkdir -p /usr/local/bin
+sudo mv gruntled /usr/local/bin/
+```
+
+`gruntled version` shows the versions of gruntled, Terragrunt and OpenTofu.
+
+To try it without a release, build the image with `docker build --tag ghcr.io/mirceanton/gruntled:dev .` and use `dev` as
+the version.
+
+## Running
+
+Go to the root of the repo you want to plan, whose units must be under `infrastructure/`, and run:
 
 ```sh
 mkdir -p "$HOME/.local/state/gruntled"
 docker run --rm -it --tmpfs /scratch --volume "$PWD:/repo" --volume gruntled-cache:/root/.cache \
-  --volume "$HOME/.local/state/gruntled:/data/results" gruntled plan
+  --volume "$HOME/.local/state/gruntled:/data/results" ghcr.io/mirceanton/gruntled:<version> plan
 ```
+
+With the binary, run `gruntled plan` there instead.
 
 - `-it` gives `gruntled` a terminal. Full plans are printed only on a terminal, so leave it out in CI.
 - `--tmpfs /scratch` keeps plan files in memory. They hold sensitive values in plain text until `gruntled` deletes them.

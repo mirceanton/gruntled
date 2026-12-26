@@ -24,21 +24,29 @@ import (
 )
 
 func main() {
-	// Never restore the default handling: a second signal must not stop the cleanup after the first.
-	ctx, _ := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	if slices.Equal(os.Args[1:], []string{"serve"}) {
+		ctx, _ := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 		if err := server.Run(ctx, os.Stderr); err != nil {
 			fmt.Fprintln(os.Stderr, "gruntled:", err)
 			os.Exit(1)
 		}
 		return
 	}
-	full, err := parseArgs(os.Args[1:])
+	command, full, err := parseArgs(os.Args[1:])
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "gruntled:", err)
-		fmt.Fprintln(os.Stderr, "usage: gruntled plan [--output full] | gruntled serve")
+		fmt.Fprintln(os.Stderr, "usage: gruntled plan [--output full] | gruntled serve | gruntled version")
 		os.Exit(1)
 	}
+	if command == "version" {
+		if err := printVersions(os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, "gruntled:", err)
+			os.Exit(1)
+		}
+		return
+	}
+	// Never restore the default handling: a second signal must not stop the cleanup after the first.
+	ctx, _ := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	ok, err := plan(ctx, os.Stdout, full || printsFullByDefault(os.Stdout))
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "gruntled:", err)
@@ -48,24 +56,28 @@ func main() {
 	}
 }
 
-// parseArgs reports whether private output was requested.
-func parseArgs(args []string) (full bool, err error) {
-	if len(args) == 0 || args[0] != "plan" {
-		return false, errors.New("the command must be plan or serve")
+// parseArgs returns the command, and reports whether private output was requested.
+func parseArgs(args []string) (command string, full bool, err error) {
+	if len(args) == 0 || args[0] != "plan" && args[0] != "version" {
+		return "", false, errors.New("the command must be plan, serve or version")
 	}
-	flags := flag.NewFlagSet("plan", flag.ContinueOnError)
+	command = args[0]
+	flags := flag.NewFlagSet(command, flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
-	output := flags.String("output", "", "")
+	var output string
+	if command == "plan" {
+		flags.StringVar(&output, "output", "", "")
+	}
 	if err := flags.Parse(args[1:]); err != nil {
-		return false, err
+		return "", false, err
 	}
 	if flags.NArg() > 0 {
-		return false, fmt.Errorf("unexpected argument %q", flags.Arg(0))
+		return "", false, fmt.Errorf("unexpected argument %q", flags.Arg(0))
 	}
-	if *output != "" && *output != "full" {
-		return false, fmt.Errorf("--output must be full, not %q", *output)
+	if output != "" && output != "full" {
+		return "", false, fmt.Errorf("--output must be full, not %q", output)
 	}
-	return *output == "full", nil
+	return command, output == "full", nil
 }
 
 // printsFullByDefault reports whether private output is safe to print without being requested: only on a terminal,

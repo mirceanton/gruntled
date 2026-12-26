@@ -1,0 +1,166 @@
+name: Release
+
+# Pull requests build and test everything, but only a version tag publishes.
+on:
+  pull_request:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  GRUNTLED_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || 'dev' }}
+
+jobs:
+  image:
+    name: Image (${{ matrix.arch }})
+    strategy:
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-24.04 }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: docker build --build-arg GRUNTLED_VERSION --tag gruntled .
+      - run: test/level1.sh
+        env:
+          GRUNTLED_TEST_IMAGE: gruntled
+      # Later jobs use this archive, so what they publish is what was tested. It is kept for a week, so that a release
+      # that failed can be continued with "Re-run failed jobs".
+      - run: docker save --output "image-$ARCH.tar" gruntled
+        env:
+          ARCH: ${{ matrix.arch }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-${{ matrix.arch }}
+          path: image-${{ matrix.arch }}.tar
+          if-no-files-found: error
+          retention-days: 7
+
+  binary:
+    name: Binary (${{ matrix.os }}, ${{ matrix.arch }})
+    strategy:
+      matrix:
+        include:
+          - { os: linux, arch: amd64, runner: ubuntu-24.04 }
+          - { os: linux, arch: arm64, runner: ubuntu-24.04-arm }
+          - { os: darwin, arch: amd64, runner: macos-15-intel }
+          - { os: darwin, arch: arm64, runner: macos-15 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    env:
+      BINARY: gruntled_${{ matrix.os }}_${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - run: go build -trimpath -ldflags "-X main.version=$GRUNTLED_VERSION" -o "$BINARY" .
+        env:
+          CGO_ENABLED: 0
+          GOOS: ${{ matrix.os }}
+          GOARCH: ${{ matrix.arch }}
+      # The runner has no Terragrunt or OpenTofu, so only gruntled's own version is known here.
+      - run: |
+          version=$("./$BINARY" version | awk '$1 == "gruntled" { print $2 }')
+          [[ $version == "$GRUNTLED_VERSION" ]]
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ env.BINARY }}
+          path: ${{ env.BINARY }}
+          if-no-files-found: error
+          retention-days: 7
+
+  rehearsal:
+    name: Publish to a local registry
+    needs: image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    services:
+      registry:
+        image: registry:3.0.0@sha256:6c5666b861f3505b116bb9aa9b25175e71210414bd010d92035ff64018f9457e
+        ports: ["127.0.0.1:5000:5000"]
+    env:
+      IMAGE: localhost:5000/gruntled:${{ github.ref_type == 'tag' && github.ref_name || 'dev' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: image-*
+          merge-multiple: true
+      - run: .github/publish-image.sh "$IMAGE" image-amd64.tar image-arm64.tar
+      - run: |
+          platforms=$(docker buildx imagetools inspect --raw "$IMAGE" |
+            jq -r '[.manifests[].platform | "\(.os)/\(.architecture)"] | sort | join(" ")')
+          echo "$platforms"
+          [[ $platforms == "linux/amd64 linux/arm64" ]]
+      - run: docker run --rm "$IMAGE" version
+      - name: Check that a published tag is never replaced
+        run: |
+          # refuse <image> <reason>: publishing to the image must fail for that reason, before it pushes anything.
+          refuse() {
+            if output=$(.github/publish-image.sh "$1" image-amd64.tar 2>&1); then
+              echo "publishing $1 should have failed: $output"
+              exit 1
+            fi
+            echo "$output"
+            [[ $output == *"$2"* && $output != *Copying* ]]
+          }
+          before=$(docker buildx imagetools inspect --raw "$IMAGE")
+          refuse "$IMAGE" "already exists"
+          [[ $(docker buildx imagetools inspect --raw "$IMAGE") == "$before" ]]
+          # Nothing listens on this port.
+          refuse localhost:5001/gruntled:new "can't tell whether"
+
+  publish-image:
+    name: Publish the image
+    if: github.event_name == 'push'
+    needs: [rehearsal, binary]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: image-*
+          merge-multiple: true
+      - run: docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<<"$GITHUB_TOKEN"
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      - run: .github/publish-image.sh "ghcr.io/$GITHUB_REPOSITORY:$GRUNTLED_VERSION" image-amd64.tar image-arm64.tar
+
+  release:
+    name: Create the release
+    if: github.event_name == 'push'
+    needs: publish-image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: gruntled_*
+          merge-multiple: true
+      - run: gh release create "$GRUNTLED_VERSION" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes gruntled_*
+        env:
+          GH_TOKEN: ${{ github.token }}
