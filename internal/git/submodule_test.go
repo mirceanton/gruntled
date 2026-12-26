@@ -96,7 +96,7 @@ func TestMissingSubmodules(t *testing.T) {
 		t.Errorf("got error %v although there may be missing submodules", err)
 	}
 	// The error can become public.
-	if strings.Contains(err.Error(), "/nowhere") || !strings.Contains(log.String(), "/nowhere") {
+	if strings.Contains(err.Error(), "fatal:") || !strings.Contains(log.String(), "fatal:") {
 		t.Errorf("got error %v and log %q", err, &log)
 	}
 	if err := os.Remove(filepath.Join(root, "main/.gitmodules")); err != nil {
