@@ -28,8 +28,10 @@ Build the image, then plan a repo whose units are under `infrastructure/`:
 
 ```sh
 docker build --tag gruntled .
-docker run --rm --volume "$PWD:/repo" gruntled plan
+docker run --rm --volume "$PWD:/repo" --volume gruntled-cache:/root/.cache gruntled plan
 ```
+
+Keep the cache volume between runs: Terragrunt stores providers there, and `.terragrunt-cache` in the repo links to them.
 
 It prints each unit's status with its create, update and destroy counts, and exits 0 only if every unit was planned. A
 unit with any other kind of resource change shows as `unknown` for now.
