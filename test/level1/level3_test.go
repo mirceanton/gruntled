@@ -5,7 +5,6 @@ package level1
 import (
 	"crypto/rand"
 	"encoding/json"
-	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -136,15 +135,15 @@ func TestServe(t *testing.T) {
 
 	t.Log("a new commit while the last one is planned, and a pull request that is closed")
 	hub.Checkout(t, "outdated")
-	hang(t, hub.Work)
+	applyScenario(t, "slow-plan", hub.Work)
 	outdated := push(5)
 	hanging := func() bool {
-		found, err := filepath.Glob("/data/work/plan/infrastructure/standalone/hanging")
+		found, err := filepath.Glob("/data/work/plan/infrastructure/dns/slow-started")
 		return err == nil && len(found) == 1
 	}
 	waitFor(t, "the plan to hang", hanging)
 	hub.Checkout(t, "outdated-again")
-	hang(t, hub.Work)
+	applyScenario(t, "slow-plan", hub.Work)
 	closed := push(5)
 	waitFor(t, "the next plan to hang", func() bool { return len(runs(t, "pr5")) == 2 && hanging() })
 	hub.ClosePullRequest(5)
@@ -225,7 +224,7 @@ func TestTimeLimit(t *testing.T) {
 	}
 	hub.Push(t)
 	hub.Checkout(t, "hang")
-	hang(t, hub.Work)
+	applyScenario(t, "slow-plan", hub.Work)
 	commit := hub.Push(t)
 	hub.SetPullRequest(1, commit)
 	scratch := t.TempDir()
@@ -242,26 +241,6 @@ func TestTimeLimit(t *testing.T) {
 	}
 	if left, err := exec.Command("pgrep", "-f", "sleep 600|terragrunt|tofu").Output(); err == nil {
 		t.Errorf("processes were left behind: %s", left)
-	}
-}
-
-// hang makes a unit's plan wait for 10 minutes after creating a file called hanging.
-func hang(t *testing.T, project string) {
-	t.Helper()
-	file, err := os.OpenFile(filepath.Join(project, "infrastructure/standalone/terragrunt.hcl"), os.O_APPEND|os.O_WRONLY, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = file.WriteString(`
-terraform {
-  before_hook "hang" {
-    commands = ["plan"]
-    execute  = ["sh", "-c", "touch '${get_terragrunt_dir()}/hanging' && sleep 600"]
-  }
-}
-`)
-	if err := errors.Join(err, file.Close()); err != nil {
-		t.Fatal(err)
 	}
 }
 

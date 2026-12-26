@@ -16,11 +16,18 @@ const (
 	maxAttempts = 5
 )
 
+// longer returns the wait that follows another one: twice as long, up to maxWait. shortest is the first wait. If that is
+// longer than maxWait, every wait is.
+func longer(wait, shortest time.Duration) time.Duration {
+	return min(max(2*wait, shortest), max(maxWait, shortest))
+}
+
 // retries holds the commits that couldn't be planned yet. It is safe for concurrent use.
 type retries struct {
 	// shortest is the first wait.
 	shortest time.Duration
 
+	// mu protects commits.
 	mu      sync.Mutex
 	commits map[store.PullRequest]retry
 }
@@ -57,7 +64,7 @@ func (r *retries) postpone(pr store.PullRequest, counts bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	next := r.commits[pr]
-	next.wait = min(max(2*next.wait, r.shortest), max(maxWait, r.shortest))
+	next.wait = longer(next.wait, r.shortest)
 	next.after = time.Now().Add(next.wait)
 	if counts {
 		next.attempts++
@@ -65,7 +72,7 @@ func (r *retries) postpone(pr store.PullRequest, counts bool) {
 	r.commits[pr] = next
 }
 
-// keep forgets every commit for which wanted returns false.
+// keep forgets every commit for which wanted returns false. wanted must not use r.
 func (r *retries) keep(wanted func(store.PullRequest) bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()

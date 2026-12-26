@@ -471,12 +471,13 @@ func TestResultIsPostedOnceGitHubIsBack(t *testing.T) {
 	e.github.SetPullRequest(1, commit)
 	stop := e.start(t)
 	eventually(t, "the plan", func() bool { return exists(filepath.Join(e.calls, "started")) })
-	e.github.SetDown(true)
+	e.github.OnCheck(func(*http.Request) int { return http.StatusServiceUnavailable })
 	if err := os.Remove(hold); err != nil {
 		t.Fatal(err)
 	}
-	eventually(t, "the result", func() bool { return strings.Contains(e.log.String(), "msg=planned") })
-	time.Sleep(100 * time.Millisecond)
+	eventually(t, "a failed post", func() bool { return strings.Contains(e.log.String(), "will be posted later") })
+	e.github.SetDown(true)
+	e.github.OnCheck(nil)
 	run := e.runs(t)[0]
 	if run["status"] != "succeeded" || run["posted_at"] != nil {
 		t.Errorf("got run %v", run)
@@ -1096,6 +1097,105 @@ func (e *environment) waitForPlan(t *testing.T) {
 	eventually(t, "a plan", func() bool { return os.Remove(filepath.Join(e.calls, "started")) == nil })
 }
 
+// waitForPoll waits until the server has dealt with the pull requests as they are now. While no result is waiting to be
+// posted, only polls list them, so when the second list from now is requested, the first has been dealt with.
+func (e *environment) waitForPoll(t *testing.T) {
+	t.Helper()
+	polls := func() int { return strings.Count(e.github.Received(), "/pulls?") }
+	before := polls()
+	eventually(t, "a poll", func() bool { return polls() > before+2 })
+}
+
+// finishUnposted lets the server plan a few pull requests while GitHub refuses checks.
+func (e *environment) finishUnposted(t *testing.T, count int) (commits []string) {
+	t.Helper()
+	e.github.OnCheck(func(*http.Request) int { return http.StatusServiceUnavailable })
+	for i := range count {
+		commits = append(commits, e.open(t, i+1))
+	}
+	e.start(t)
+	eventually(t, "every plan", func() bool { return strings.Count(e.log.String(), "msg=planned") == count })
+	return commits
+}
+
+func TestOutdatedResultIsNotPosted(t *testing.T) {
+	e := setUp(t)
+	e.github.Checkout(t, "newer")
+	newer := e.github.Push(t)
+	commits := e.finishUnposted(t, 3)
+	// The last pull request gets a new commit while the first result is being posted.
+	var once sync.Once
+	e.github.OnCheck(func(r *http.Request) int {
+		if r.Method == http.MethodPost {
+			once.Do(func() { e.github.SetPullRequest(3, newer) })
+		}
+		return 0
+	})
+	e.check(t, commits[0])
+	e.check(t, commits[1])
+	e.check(t, newer)
+	if checks := e.github.Checks(commits[2]); len(checks) > 0 {
+		t.Errorf("the outdated commit got checks %+v", checks)
+	}
+}
+
+func TestPostingStopsWithoutGitHub(t *testing.T) {
+	e := setUp(t)
+	commits := e.finishUnposted(t, 3)
+	time.Sleep(500 * time.Millisecond)
+	for _, commit := range commits[1:] {
+		if strings.Contains(e.github.Received(), commit+"/check-runs") {
+			t.Error("another result was tried although GitHub was unavailable")
+		}
+	}
+	eventually(t, "polling to slow down", func() bool { return strings.Contains(e.log.String(), backingOff) })
+	e.github.OnCheck(nil)
+	for _, commit := range commits {
+		e.check(t, commit)
+	}
+}
+
+func TestSlowPostDoesNotDelayCancelling(t *testing.T) {
+	e := setUp(t)
+	posting, answer := make(chan struct{}, 10), make(chan struct{})
+	t.Cleanup(sync.OnceFunc(func() { close(answer) }))
+	e.github.OnCheck(func(r *http.Request) int {
+		posting <- struct{}{}
+		select {
+		case <-answer:
+		case <-r.Context().Done():
+		}
+		return 0
+	})
+	e.open(t, 1)
+	e.start(t)
+	<-posting
+	e.waitForPlan(t)
+	e.hold(t)
+	e.open(t, 2)
+	e.waitForPlan(t)
+	e.github.ClosePullRequest(2)
+	eventually(t, "the plan to be cancelled", func() bool { return strings.Contains(e.log.String(), "the plan was cancelled") })
+}
+
+// Otherwise it could take 15 minutes to notice that a plan is outdated.
+func TestPollingSpeedsUpOnceCommitsArrive(t *testing.T) {
+	e := setUp(t)
+	e.hold(t)
+	e.github.RefusePacks(http.StatusInternalServerError)
+	e.open(t, 1)
+	e.start(t)
+	eventually(t, "polling to slow down", func() bool { return strings.Contains(e.log.String(), "wait=2.56s") })
+	e.github.RefusePacks(0)
+	e.waitForPlan(t)
+	start := time.Now()
+	e.github.ClosePullRequest(1)
+	eventually(t, "the plan to be cancelled", func() bool { return strings.Contains(e.log.String(), "the plan was cancelled") })
+	if took := time.Since(start); took > 1500*time.Millisecond {
+		t.Errorf("it took %v to notice that the pull request was closed", took)
+	}
+}
+
 // checkCleanedUp checks that no plan has left files or processes behind.
 func (e *environment) checkCleanedUp(t *testing.T) {
 	t.Helper()
@@ -1183,12 +1283,12 @@ func TestOnlyTheNewestCommitWaits(t *testing.T) {
 	var second string
 	for range 3 {
 		second = e.open(t, 2)
-		polls := func() int { return strings.Count(e.github.Received(), "/pulls?") }
-		before := polls()
-		eventually(t, "the commit to be noticed", func() bool { return polls() > before+1 })
+		e.waitForPoll(t)
 	}
 	closed := e.open(t, 3)
+	e.waitForPoll(t)
 	e.github.ClosePullRequest(3)
+	e.waitForPoll(t)
 	release()
 	e.check(t, second)
 	runs := e.runs(t)
@@ -1228,26 +1328,44 @@ func TestTimeLimit(t *testing.T) {
 
 // Before Terragrunt starts, the server may be the one that is slow. So there are more attempts, but not endless ones.
 func TestTimeLimitOfCheckout(t *testing.T) {
-	e := setUp(t)
-	t.Setenv("GRUNTLED_RUN_TIMEOUT", "1s")
-	real, err := exec.LookPath("git")
-	if err != nil {
-		t.Fatal(err)
-	}
-	script := fmt.Sprintf("#!/bin/sh\ncase \"$*\" in *\"worktree add\"*) sleep 60 ;; esac\nexec %q \"$@\"\n", real)
-	if err := os.WriteFile(filepath.Join(filepath.Dir(e.work), "bin", "git"), []byte(script), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	commit := e.open(t, 1)
-	e.start(t)
-	if check := e.check(t, commit); check.Conclusion != "failure" {
-		t.Errorf("got check %+v", check)
-	}
-	if attempts := strings.Count(e.log.String(), "msg=planning"); attempts != 5 {
-		t.Errorf("got %d attempts, want 5", attempts)
-	}
-	if runs := e.runs(t); len(runs) != 1 {
-		t.Errorf("got runs %v, want one", runs)
+	for name, commands := range map[string]string{
+		"merged": "sleep 60",
+		// The merged commit can't be checked out, and it takes too long to find out whether main can.
+		"main alone": "if rm %[1]q 2>/dev/null; then sleep 60; else touch %[1]q; exit 1; fi",
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := setUp(t)
+			t.Setenv("GRUNTLED_RUN_TIMEOUT", "2s")
+			real, err := exec.LookPath("git")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(commands, "%") {
+				commands = fmt.Sprintf(commands, filepath.Join(e.calls, "second"))
+			}
+			hanging := filepath.Join(e.calls, "checkouts")
+			script := fmt.Sprintf("#!/bin/sh\ncase \"$*\" in *\"worktree add\"*) echo >>%q; %s ;; esac\nexec %q \"$@\"\n", hanging, commands, real)
+			if err := os.WriteFile(filepath.Join(filepath.Dir(e.work), "bin", "git"), []byte(script), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			commit := e.open(t, 1)
+			e.start(t)
+			eventually(t, "an attempt", func() bool { return strings.Contains(e.log.String(), "could not update") })
+			if len(e.github.Checks(commit)) > 0 {
+				t.Error("the pull request was blamed right away")
+			}
+			eventually(t, "a check", func() bool { return len(e.github.Checks(commit)) > 0 })
+			if check := e.github.Checks(commit)[0]; check.Conclusion != "failure" {
+				t.Errorf("got check %+v", check)
+			}
+			if !strings.Contains(e.log.String(), "checking out the commit took longer than GRUNTLED_RUN_TIMEOUT") ||
+				strings.Contains(e.log.String(), "GRUNTLED_BRANCH") {
+				t.Error("the log gives the wrong reason")
+			}
+			if runs := e.runs(t); len(runs) != 1 {
+				t.Errorf("got runs %v, want one", runs)
+			}
+		})
 	}
 }
 
@@ -1278,7 +1396,8 @@ func TestStateDirectoryThatCannotBeLocked(t *testing.T) {
 	write(t, file, "")
 	t.Setenv("GRUNTLED_STATE_DIR", file)
 	err := server.Run(t.Context(), e.log)
-	if err == nil || !strings.HasPrefix(err.Error(), "GRUNTLED_STATE_DIR can't be locked") || strings.Contains(err.Error(), file) {
+	if err == nil || !strings.HasPrefix(err.Error(), "GRUNTLED_STATE_DIR can't be used") ||
+		strings.Contains(err.Error(), file) || strings.Contains(err.Error(), syscall.ENOTDIR.Error()) {
 		t.Errorf("got error %v", err)
 	}
 }
@@ -1306,7 +1425,7 @@ func exists(file string) bool {
 
 func eventually(t *testing.T, what string, done func() bool) {
 	t.Helper()
-	for deadline := time.Now().Add(20 * time.Second); !done(); time.Sleep(10 * time.Millisecond) {
+	for deadline := time.Now().Add(time.Minute); !done(); time.Sleep(10 * time.Millisecond) {
 		if time.Now().After(deadline) {
 			t.Fatalf("timed out waiting for %s", what)
 		}

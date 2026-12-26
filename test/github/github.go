@@ -72,6 +72,7 @@ type Server struct {
 	down     bool
 	stalled  bool
 	loseNext bool
+	onCheck  func(*http.Request) int
 	packs    int
 	pulls    []pull
 	checks   []Check
@@ -111,6 +112,10 @@ func Start(t testing.TB, address string) *Server {
 	command(t, dir, "git", "init", "--quiet", "--bare", "--initial-branch=main", bare)
 	command(t, dir, "git", "init", "--quiet", "--initial-branch=main", s.Work)
 	s.git(t, "remote", "add", "origin", bare)
+	// Maintenance would go on in the background after a commit or a push, and change files that tests copy or delete.
+	for _, repo := range []string{bare, s.Work} {
+		command(t, repo, "git", "config", "maintenance.auto", "false")
+	}
 
 	backend := &cgi.Handler{
 		Path: filepath.Join(strings.TrimSpace(command(t, dir, "git", "--exec-path")), "git-http-backend"),
@@ -121,9 +126,9 @@ func Start(t testing.TB, address string) *Server {
 	mux.HandleFunc("GET /repos/"+Repo+"/installation", s.asApp(s.getInstallation))
 	mux.HandleFunc(fmt.Sprintf("POST /app/installations/%d/access_tokens", installation), s.asApp(s.createToken))
 	mux.HandleFunc("GET /repos/"+Repo+"/pulls", s.asInstallation(s.listPulls))
-	mux.HandleFunc("POST /repos/"+Repo+"/check-runs", s.asInstallation(s.createCheck))
-	mux.HandleFunc("PATCH /repos/"+Repo+"/check-runs/{id}", s.asInstallation(s.updateCheck))
-	mux.HandleFunc("GET /repos/"+Repo+"/commits/{commit}/check-runs", s.asInstallation(s.listChecks))
+	mux.HandleFunc("POST /repos/"+Repo+"/check-runs", s.asInstallation(s.hooked(s.createCheck)))
+	mux.HandleFunc("PATCH /repos/"+Repo+"/check-runs/{id}", s.asInstallation(s.hooked(s.updateCheck)))
+	mux.HandleFunc("GET /repos/"+Repo+"/commits/{commit}/check-runs", s.asInstallation(s.hooked(s.listChecks)))
 	mux.Handle("/git/", s.withGitCredentials(backend))
 	server := &http.Server{Handler: s.record(mux), ReadHeaderTimeout: time.Minute}
 	go func() { _ = server.Serve(listener) }()
@@ -190,6 +195,29 @@ func (s *Server) LoseNextCheck() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.loseNext = true
+}
+
+// OnCheck sets a function that runs before each request about checks. If it returns anything but 0, the request fails with
+// that HTTP status. nil removes it.
+func (s *Server) OnCheck(hook func(*http.Request) (status int)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onCheck = hook
+}
+
+func (s *Server) hooked(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		s.mu.Lock()
+		hook := s.onCheck
+		s.mu.Unlock()
+		if hook != nil {
+			if status := hook(r); status != 0 {
+				reply(w, status, map[string]string{"message": "refused by the test"})
+				return
+			}
+		}
+		next(w, r)
+	}
 }
 
 // AddCheck adds a check that another App posted.

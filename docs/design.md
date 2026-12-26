@@ -110,7 +110,7 @@ Both containers use the same image.
 |---|---|---|
 | Credentials | Infrastructure secrets, GitHub App key | None |
 | `/data/results` | Read and write | Read-only |
-| `/data/work`, `/data/cache` | Read and write | Not mounted |
+| `/data/work`, `/data/cache`, `/data/state` | Read and write | Not mounted |
 | `/scratch` (memory-backed) | Read and write | Not mounted |
 | Port | Metrics and health | HTTP UI and health |
 
@@ -155,7 +155,7 @@ The app needs environment variables, a secrets directory, a persistent volume an
 | Need | Docker Compose | Kubernetes |
 |---|---|---|
 | Two containers | Two services | One pod, two containers |
-| Persistent volume | Named volume or bind mount | `openebs-zfs` PVC |
+| Persistent volume | Named volume. A bind mount works on Linux, but not for `/data/state` in Docker Desktop | `openebs-zfs` PVC |
 | Scratch | `tmpfs` | Memory `emptyDir` |
 | Secrets | Read-only directory mount | ExternalSecret mounted as a directory |
 | Single instance | Fixed container name | One replica, `Recreate` |
@@ -164,11 +164,23 @@ The app needs environment variables, a secrets directory, a persistent volume an
 
 The runner also takes an exclusive lock on the file `runner.lock` in `/data/state` at startup, before it touches anything
 else, and exits with an error if another runner holds it or the file can't be locked. The kernel holds the lock (`flock`) and
-releases it when the runner ends, even after SIGKILL. So it works between containers on one host, which can't see each other's
-processes, and a runner that was killed never blocks the next one. The file itself stays and means nothing.
+releases it when the runner ends, even after SIGKILL. So containers that can't see each other's processes still notice each
+other, and a runner that was killed never blocks the next one. The file itself stays and means nothing.
 
-This protects a volume on any platform where its containers share a kernel, or a file system that passes `flock` on to other
-hosts, as NFS usually does. Runners with separate volumes don't notice each other.
+The lock is only as good as the file system:
+
+- It works on a named volume, and on a bind mount on Linux.
+- It doesn't work on a bind mount in Docker Desktop. Its file system there, `fakeowner`, says that the lock was granted, but
+  grants it to other containers as well. The runner recognises that file system, and also any other on which it can lock the
+  same file twice itself. It then exits and asks for a named volume. Only `/data/state` needs one, so results can stay in a
+  directory of the host.
+- Between hosts, it depends on whether the file system passes `flock` on, as NFS usually does. The runner can't check that.
+
+Only `/data/state` is locked, but two runners must not share a results, work or cache directory either, because they would
+overwrite each other's files or take each other's results for their own. So give each runner its own volume.
+
+In a container of its own, a runner that is killed takes the tools it started with it. If it shares a PID namespace with
+other containers, or runs outside one, Terragrunt and OpenTofu can go on after SIGKILL while the next runner already starts.
 
 ### Releases
 
@@ -237,7 +249,8 @@ Comparing `main` with the *last successful apply*, not the previous commit, mean
 - At most one apply is queued, always for the newest `main`.
 - A running apply is never cancelled by new work, and neither is a drift check. A running plan is cancelled if its PR gets a
   new commit, is closed or targets another branch.
-- A PR that gets a new commit keeps its place in the queue.
+- A PR that gets a new commit keeps its place in the queue while its plan waits. If its plan was already running, the PR had
+  its turn, so the new plan goes behind the other PRs. Otherwise many commits in a row would keep them waiting.
 
 Polling goes on while something runs, because that is how the server notices that a plan is outdated. While GitHub is
 unavailable, nothing is cancelled.
@@ -246,8 +259,10 @@ A cancelled plan posts nothing and doesn't count as a failed attempt. It stops l
 downloads and processes are gone before the next run starts. Its run stays on disk as `interrupted`, so the commit is planned
 again if it becomes the PR's newest one again.
 
-Only polling posts results. When a plan ends, the server polls right away instead of waiting for the interval, so a result is
-posted only if the commit is still the PR's newest.
+When a plan ends, the server polls right away instead of waiting for the interval. Results are posted one after another
+next to polling, so a slow GitHub doesn't delay cancelling. The PRs are listed again before each post, and a result whose
+commit is no longer the PR's newest isn't posted. A commit that is pushed during the post itself can't be noticed any more.
+Posting stops at the first result for which GitHub is unavailable, and the next poll tries again.
 
 **Time limit.** An attempt that takes longer than `RUN_TIMEOUT` is stopped, so nothing blocks the queue forever. For a plan:
 
@@ -565,7 +580,7 @@ Applies post a check on the `main` commit. Failed units never include the error 
 | All apply attempts fail | Alert once. The next push or schedule tries again |
 | State can't be saved | No retry. Write `blocked.json`, keep the checkout, alert |
 | Lock held by someone else | Counts as a failed attempt, so it retries |
-| GitHub unavailable | Keep the result on disk and post it later, unless the PR has been closed or has a new commit. Polling backs off, up to 15 minutes. A commit that can't be downloaded counts as GitHub being unavailable, unless GitHub says that it doesn't exist or the download is only too slow. A problem with one PR or on the server itself doesn't slow polling down |
+| GitHub unavailable | Keep the result on disk and post it later, unless the PR has been closed or has a new commit. Polling backs off, up to 15 minutes, and goes back to the normal interval as soon as a list, download or post works again. A commit that can't be downloaded counts as GitHub being unavailable, unless GitHub says that it doesn't exist or the download is only too slow. A problem with one PR or on the server itself doesn't slow polling down |
 | Volume full | Start no new runs, and alert. Section 5 says what happens to a plan that was running |
 
 Default retries are 3 attempts, waiting 1 minute and then 2, doubling up to 15 minutes. A newer push replaces a waiting retry.

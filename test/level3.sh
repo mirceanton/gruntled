@@ -8,7 +8,7 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 # shellcheck source=test/common.sh
 source "$root/test/common.sh"
-remove_on_exit runner second level3 rustfs network secrets data image
+remove_on_exit runner second bound-first bound-second level3 rustfs network secrets data image
 
 start_rustfs &
 docker build --quiet --tag "${prefix}image" "$root" >/dev/null
@@ -35,10 +35,12 @@ start_runner() {
     --env GRUNTLED_PUBLIC_URL=https://gruntled.example.invalid --env GRUNTLED_POLL_INTERVAL=1s \
     "${prefix}image" serve >/dev/null
 }
-# wait_for_log <name> <text>: waits until a server has printed something.
+# wait_for_log <name> <text> [<times>]: waits until a server has printed something, once or more often.
 wait_for_log() {
+  local log
   for _ in {1..60}; do
-    if [[ $(docker logs "$prefix$1" 2>&1) == *"$2"* ]]; then
+    log=$(docker logs "$prefix$1" 2>&1)
+    if [[ $(grep --count --fixed-strings "$2" <<<"$log") -ge ${3:-1} ]]; then
       return
     fi
     sleep 0.5
@@ -89,7 +91,7 @@ fi
 
 # A server that is killed must not keep the next one from starting.
 docker start "${prefix}runner" >/dev/null
-sleep 2
+wait_for_log runner "watching pull requests" 2
 docker kill "${prefix}runner" >/dev/null
 docker start "${prefix}second" >/dev/null
 wait_for_log second "watching pull requests"
@@ -98,3 +100,24 @@ if [[ $(docker inspect --format '{{.State.ExitCode}}' "${prefix}second") != 0 ]]
   echo "FAIL: the server didn't start and stop normally after another was killed" >&2
   exit 1
 fi
+
+# A directory of the host. Docker Desktop lets both containers lock the same file there, so both must refuse to start.
+# Anywhere else, only the second one may.
+host=$(mktemp -d)
+bound_runner() {
+  docker run --detach --name "$prefix$1" --user "$(id -u):$(id -g)" --volume "$host:/state" \
+    --env GRUNTLED_STATE_DIR=/state --env GRUNTLED_WORK_DIR=/tmp/work \
+    --env GRUNTLED_REPO=example/infrastructure --env GRUNTLED_GITHUB_APP_ID=12345 \
+    --env GRUNTLED_GITHUB_API_URL=http://127.0.0.1:1 --env GRUNTLED_PUBLIC_URL=https://gruntled.example.invalid \
+    "${prefix}image" serve >/dev/null
+}
+bound_runner bound-first
+if [[ $(docker info --format '{{.OperatingSystem}}') == "Docker Desktop" ]]; then
+  wait_for_log bound-first "Use a named volume"
+else
+  wait_for_log bound-first "watching pull requests"
+  bound_runner bound-second
+  wait_for_log bound-second "another gruntled server is using GRUNTLED_STATE_DIR"
+fi
+rm -f "$host/runner.lock"
+rmdir "$host"

@@ -116,6 +116,15 @@ func TestPlanIsCancelled(t *testing.T) {
 		w.finish()
 		w.expect(t, "started", w.started, plan(1, "old"), plan(1, "new"))
 	})
+	// It had its turn, and many commits in a row must not keep the others waiting.
+	test(t, "and the new commit waits behind the others", func(t *testing.T) {
+		w := start(t)
+		w.add(plan(1, "old"), plan(2, "a"), plan(1, "new"), plan(3, "a"), plan(1, "newest"))
+		for range 4 {
+			w.finish()
+		}
+		w.expect(t, "started", w.started, plan(1, "old"), plan(2, "a"), plan(1, "newest"), plan(3, "a"))
+	})
 	test(t, "when it isn't kept", func(t *testing.T) {
 		w := start(t)
 		w.add(plan(1, "a"), plan(2, "a"), plan(3, "a"), drift, apply("a"))

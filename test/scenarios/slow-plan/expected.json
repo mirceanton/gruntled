@@ -1,0 +1,13 @@
+{
+  "run": "interrupt-plan",
+  "exit_code": 0,
+  "units": {
+    "app/api": { "status": "no_changes" },
+    "app/web": { "status": "no_changes" },
+    "database": { "status": "no_changes" },
+    "dns": { "status": "failed" },
+    "network": { "status": "no_changes" },
+    "secrets": { "status": "no_changes" },
+    "standalone": { "status": "no_changes" }
+  }
+}

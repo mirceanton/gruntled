@@ -30,6 +30,7 @@ var errForeign = errors.New("GRUNTLED_WORK_DIR already has a repo.git, plan or l
 	"Use an empty directory, because gruntled deletes these")
 
 // claiming keeps a claim from taking the files of another one, which goes on at the same time, for someone else's.
+// Nothing else is locked while it is held. server.report claims while it holds server.reporting, never the other way round.
 var claiming sync.Mutex
 
 // claim makes the work directory gruntled's own, unless what is in it belongs to someone else.

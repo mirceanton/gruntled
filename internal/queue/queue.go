@@ -29,7 +29,7 @@ type Item struct {
 	Commit string
 }
 
-// replaces reports whether an item leaves no reason to do another one that hasn't started.
+// replaces reports whether an item is for the same thing as another one, which is therefore outdated if it isn't equal.
 func (i Item) replaces(other Item) bool { return i.Kind == other.Kind && i.PR == other.PR }
 
 // Queue holds the work that waits. It is safe for concurrent use.
@@ -38,6 +38,7 @@ type Queue struct {
 	// added wakes Run up.
 	added chan struct{}
 
+	// mu protects waiting, running and what running points to.
 	mu      sync.Mutex
 	waiting []Item
 	running *running
@@ -50,6 +51,7 @@ type running struct {
 	stopping bool
 }
 
+// cancel needs Queue.mu to be held.
 func (r *running) cancel() {
 	r.stopping = true
 	r.stop()
@@ -63,7 +65,7 @@ func New(do func(context.Context, Item)) *Queue {
 
 // Add queues an item, unless the same work is already waiting or running. It takes the place of older work for the same
 // pull request, or of an older apply, that is still waiting. A running plan of an older commit of the same pull request
-// is cancelled. Nothing else that runs ever is, because an apply that is cut short can leave infrastructure half changed.
+// is cancelled. It had its turn, so the new plan goes behind the work that waits. Nothing else that runs ever is, because an apply that is cut short can leave infrastructure half changed.
 func (q *Queue) Add(item Item) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -88,7 +90,8 @@ func (q *Queue) Add(item Item) {
 	}
 }
 
-// KeepPlans drops every plan for which keep returns false. If it is running, it is cancelled.
+// KeepPlans drops every plan for which keep returns false. If it is running, it is cancelled. keep must not use the queue,
+// which is locked while it runs.
 func (q *Queue) KeepPlans(keep func(Item) bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -100,6 +103,9 @@ func (q *Queue) KeepPlans(keep func(Item) bool) {
 }
 
 // Run does the queued work until ctx is cancelled. That also cancels what is running, and Run returns once it is gone.
+//
+// This is true for an apply too, although it should be allowed to finish. So queue no applies before issue #16 changes that.
+//
 // Call Run only once, because each call does one item at a time.
 func (q *Queue) Run(ctx context.Context) {
 	for ctx.Err() == nil {
