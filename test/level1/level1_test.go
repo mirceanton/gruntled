@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"os"
 	"os/exec"
@@ -409,28 +410,121 @@ func checkPlan(t *testing.T, project string, wantExit int, want string, env ...s
 	}
 }
 
-// runPlan runs gruntled plan with env added to its environment, and returns its output and exit code. It also checks
-// what every plan must do: print no errors and delete its files.
+// runPlan runs gruntled plan without a terminal, with env added to its environment, and returns its output and exit code.
+// It also checks what every such plan must do: print no errors, delete its files and publish nothing private.
 func runPlan(t *testing.T, project string, env ...string) (string, int) {
 	t.Helper()
-	scratch := t.TempDir()
-	var stdout, stderr bytes.Buffer
-	plan := exec.Command("gruntled", "plan")
-	plan.Dir = project
-	plan.Env = append(os.Environ(), "TMPDIR="+scratch)
-	plan.Env = append(plan.Env, env...)
-	plan.Stdout, plan.Stderr = &stdout, &stderr
+	run := newPlan(t, project)
+	run.cmd.Env = append(run.cmd.Env, env...)
+	exit := run.run(t)
+	// The summary can't explain why a unit is unknown, so it says where to look.
+	if got := run.stderr.String(); got != "" && got != run.logPointer(t) {
+		t.Errorf("unexpected error output:\n%s", got)
+	}
+	run.checkScratch(t)
+	run.checkNothingPrivate(t)
+	return run.stdout.String(), exit
+}
 
+// planRun is one gruntled plan with its own results and scratch directories.
+type planRun struct {
+	cmd              *exec.Cmd
+	stdout, stderr   bytes.Buffer
+	results, scratch string
+}
+
+func newPlan(t *testing.T, project string, args ...string) *planRun {
+	t.Helper()
+	run := &planRun{results: t.TempDir(), scratch: t.TempDir()}
+	run.cmd = exec.Command("gruntled", append([]string{"plan"}, args...)...)
+	run.cmd.Dir = project
+	// CI is unset, because safe output must not depend on it.
+	run.cmd.Env = append(os.Environ(), "CI=", "GRUNTLED_RESULTS_DIR="+run.results, "GRUNTLED_SCRATCH_DIR="+run.scratch)
+	run.cmd.Stdout, run.cmd.Stderr = &run.stdout, &run.stderr
+	return run
+}
+
+func (r *planRun) run(t *testing.T) (exit int) {
+	t.Helper()
 	var exitError *exec.ExitError
-	if err := plan.Run(); err != nil && !errors.As(err, &exitError) {
+	if err := r.cmd.Run(); err != nil && !errors.As(err, &exitError) {
 		t.Fatal(err)
 	}
-	if stderr.Len() > 0 {
-		t.Errorf("unexpected error output:\n%s", &stderr)
+	return r.cmd.ProcessState.ExitCode()
+}
+
+// logPointer returns what gruntled says about units that are unknown for a reason that only the log gives.
+func (r *planRun) logPointer(t *testing.T) string {
+	t.Helper()
+	return "gruntled: some units are unknown, details are in the private log of run " + filepath.Base(r.dir(t)) + "\n"
+}
+
+// checkScratch checks that the plan's files are gone. Plan JSON holds sensitive values in plain text.
+func (r *planRun) checkScratch(t *testing.T) {
+	t.Helper()
+	if left, err := os.ReadDir(r.scratch); err != nil || len(left) > 0 {
+		t.Errorf("plan files were not deleted: %v %v", left, err)
 	}
-	// Plan JSON holds sensitive values in plain text.
-	if left, _ := filepath.Glob(filepath.Join(scratch, "gruntled-*")); len(left) > 0 {
-		t.Errorf("plan files were not deleted: %v", left)
+}
+
+// checkNothingPrivate checks everything a plan may publish.
+func (r *planRun) checkNothingPrivate(t *testing.T) {
+	t.Helper()
+	for name, text := range map[string]string{
+		"stdout": r.stdout.String(), "stderr": r.stderr.String(), "summary.json": r.read(t, "summary.json"),
+	} {
+		for _, private := range []string{
+			marker, "fails to plan on purpose", "terraform_data", "random_", "database_password", "mock-", r.scratch,
+		} {
+			if strings.Contains(text, private) {
+				t.Errorf("%s contains %q:\n%s", name, private, text)
+			}
+		}
 	}
-	return stdout.String(), plan.ProcessState.ExitCode()
+}
+
+// dir returns the directory of the only run.
+func (r *planRun) dir(t *testing.T) string {
+	t.Helper()
+	runs, err := filepath.Glob(filepath.Join(r.results, "runs", "*"))
+	if err != nil || len(runs) != 1 {
+		t.Fatalf("got runs %v, want one", runs)
+	}
+	return runs[0]
+}
+
+// read returns a file of the only run, or nothing if it doesn't exist.
+func (r *planRun) read(t *testing.T, name string) string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(r.dir(t), name))
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+// files lists the files of the only run.
+func (r *planRun) files(t *testing.T) []string {
+	t.Helper()
+	var files []string
+	dir := r.dir(t)
+	err := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
+		if err == nil && !entry.IsDir() {
+			files = append(files, strings.TrimPrefix(path, dir+"/"))
+		}
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return files
+}
+
+func (r *planRun) status(t *testing.T) string {
+	t.Helper()
+	var record struct{ Status string }
+	if err := json.Unmarshal([]byte(r.read(t, "run.json")), &record); err != nil {
+		t.Fatalf("run.json: %v", err)
+	}
+	return record.Status
 }

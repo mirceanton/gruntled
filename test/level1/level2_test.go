@@ -155,9 +155,6 @@ plan {
 `, passphrase)
 }
 
-// marker is the sensitive value in the secrets unit.
-const marker = "FAKE-SENSITIVE-MARKER-DO-NOT-PUBLISH"
-
 // bucket returns the name of a project's bucket.
 func bucket(project string) string {
 	return fmt.Sprintf("gruntled-test-%.8x", sha256.Sum256([]byte(project)))

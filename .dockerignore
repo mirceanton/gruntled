@@ -1,6 +1,8 @@
 *
 !go.mod
-!*.go
+!go.sum
+!main.go
+!version.go
 !internal
 !test
 **/.state

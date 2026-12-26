@@ -51,18 +51,34 @@ the version.
 Go to the root of the repo you want to plan, whose units must be under `infrastructure/`, and run:
 
 ```sh
-docker run --rm --tmpfs /tmp --volume "$PWD:/repo" --volume gruntled-cache:/root/.cache \
-  ghcr.io/mirceanton/gruntled:<version> plan
+mkdir -p "$HOME/.local/state/gruntled"
+docker run --rm -it --tmpfs /scratch --volume "$PWD:/repo" --volume gruntled-cache:/root/.cache \
+  --volume "$HOME/.local/state/gruntled:/data/results" ghcr.io/mirceanton/gruntled:<version> plan
 ```
 
 With the binary, run `gruntled plan` there instead.
 
-- `--tmpfs /tmp` keeps plan files in memory. They hold sensitive values in plain text until `gruntled` deletes them.
+- `-it` gives `gruntled` a terminal. Full plans are printed only on a terminal, so leave it out in CI.
+- `--tmpfs /scratch` keeps plan files in memory. They hold sensitive values in plain text until `gruntled` deletes them.
+- `/data/results` is where runs are saved. Without that mount they are lost with the container.
 - `gruntled-cache` keeps providers between runs. `.terragrunt-cache` in the repo links to them, so later runs need it.
 
-It prints each unit's status with a count for every kind of change, then the risk level of the whole run. It exits 0
-only if every unit was planned. A unit is provisional when one it depends on also has changes, because applying those
-can change its own plan.
+On a terminal it prints every unit's full plan or error, then a summary. Anywhere else, such as a pipe, a file or a CI
+log, it prints only the summary. It does the same on a terminal when `CI` is set to anything but `false`. Add
+`--output full` to print everything anyway. Each run is saved in its own directory under `runs/`:
+
+- `summary.json` is safe to publish.
+- `private/` has the full plans, errors and log. Plans hide only the values marked sensitive, so keep it private.
+- `run.json` says when the run started and ended, and how.
+
+Outside a container, runs are saved in `$XDG_STATE_HOME/gruntled`, or `~/.local/state/gruntled`, and plan files go to the
+system's temporary directory. Set `GRUNTLED_RESULTS_DIR` and `GRUNTLED_SCRATCH_DIR` to change that. Plan files are deleted
+even after a failure or Ctrl-C, but not if `gruntled` is killed with SIGKILL or the power goes out. If that happens, delete
+the directory named after the run, such as `20261226T140312Z-plan`, yourself. Old runs aren't deleted automatically yet.
+
+The summary shows each unit's status with a count for every kind of change, then the risk level of the whole run. A unit
+is provisional when one it depends on also has changes, because applying those can change its own plan. The command
+exits 0 only if every unit was planned.
 
 ## Development
 

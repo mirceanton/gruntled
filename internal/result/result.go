@@ -25,7 +25,14 @@ func (s Status) Planned() bool {
 
 // Counts holds the number of changes of each kind. A resource that is imported or moved can also count as another kind.
 type Counts struct {
-	Create, Update, Replace, Destroy, Import, Forget, Move, Output int
+	Create  int `json:"create"`
+	Update  int `json:"update"`
+	Replace int `json:"replace"`
+	Destroy int `json:"destroy"`
+	Import  int `json:"import"`
+	Forget  int `json:"forget"`
+	Move    int `json:"move"`
+	Output  int `json:"output"`
 }
 
 // Unit is the result of one unit. Counts are only meaningful when Status is planned.

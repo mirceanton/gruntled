@@ -12,7 +12,7 @@ RUN url="https://github.com/gruntwork-io/terragrunt/releases/download/v${TERRAGR
 FROM golang:1.27.5-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa AS build
 ENV CGO_ENABLED=0
 WORKDIR /src
-COPY go.mod *.go ./
+COPY go.mod go.sum main.go version.go ./
 COPY internal ./internal
 ARG GRUNTLED_VERSION=dev
 RUN go build -trimpath -ldflags "-X main.version=${GRUNTLED_VERSION}" -o /out/gruntled .
@@ -31,6 +31,7 @@ RUN apk add --no-cache 'git=~2.56'
 COPY --from=tofu /usr/local/bin/tofu /usr/local/bin/tofu
 COPY --from=terragrunt /usr/local/bin/terragrunt /usr/local/bin/terragrunt
 COPY --from=build /out/gruntled /usr/local/bin/gruntled
+ENV GRUNTLED_RESULTS_DIR=/data/results GRUNTLED_SCRATCH_DIR=/scratch
 WORKDIR /repo
 ENTRYPOINT ["gruntled"]
 
