@@ -30,6 +30,11 @@ type Forge interface {
 	// UpsertComment makes the only comment on the summary's pull request show it. If nothing had to be planned, it doesn't
 	// create a comment, but still replaces the result of an earlier commit. posted is false if there is no comment.
 	UpsertComment(ctx context.Context, summary result.PublicSummary) (posted bool, err error)
+	// UpsertDriftIssue makes the only issue about drift show a drift check that wasn't clean. If the issue is closed, it is opened
+	// again.
+	UpsertDriftIssue(ctx context.Context, summary result.PublicSummary) error
+	// CloseDriftIssue closes that issue, if there is one. Only a clean drift check may do that.
+	CloseDriftIssue(ctx context.Context) error
 }
 
 // PullRequest is an open pull request.

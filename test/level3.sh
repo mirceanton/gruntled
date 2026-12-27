@@ -8,7 +8,7 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 # shellcheck source=test/common.sh
 source "$root/test/common.sh"
-remove_on_exit runner second bound-first bound-second ui level3 crashing crashes rustfs network network2 secrets secrets2 data data2 downloads killed network3 secrets3 data3 filled small network4 secrets4 data4 tight tiny network5 secrets5 data5 applies applying applying-ui network6 secrets6 data6 image
+remove_on_exit runner second bound-first bound-second ui level3 crashing crashes rustfs network network2 secrets secrets2 data data2 downloads killed network3 secrets3 data3 filled small network4 secrets4 data4 tight tiny network5 secrets5 data5 applies applying applying-ui network6 secrets6 data6 schedules scheduled scheduled-ui network7 secrets7 data7 image
 
 start_rustfs &
 docker build --quiet --tag "${prefix}image" "$root" >/dev/null
@@ -284,6 +284,27 @@ log=$(docker logs "${prefix}applying" 2>&1)
 for private in FAKE-SENSITIVE-MARKER terraform_data random_ gruntled-test-fake-secret errored.tfstate; do
   if [[ $log == *"$private"* ]]; then
     echo "FAIL: the log of a server that applies contains '$private'" >&2
+    exit 1
+  fi
+done
+
+# Schedules: an apply without a push, and drift checks with an issue about their result.
+docker network create "${prefix}network7" >/dev/null
+docker network connect --alias rustfs "${prefix}network7" "${prefix}rustfs"
+start_tests schedules 7 Schedules
+# There has to be a check for drift between the first start and the apply. The server's clock is in UTC.
+at=$(($(date +%s) + 210))
+start_runner scheduled 7 --memory 2g --memory-swap 2g --env "GRUNTLED_APPLY_SCHEDULE=$((at / 60 % 60)) $((at / 3600 % 24)) * * *" \
+  --env 'GRUNTLED_DRIFT_SCHEDULE=* * * * *' --env GRUNTLED_DRIFT_ISSUE=true \
+  --env GRUNTLED_HEARTBEAT_URL=http://github:9200/ping/fake-heartbeat-token
+docker run --detach --name "${prefix}scheduled-ui" --memory 512m --network "${prefix}network7" --network-alias ui --read-only --cap-drop ALL \
+  --mount "type=volume,source=${prefix}data7,target=/data/results,volume-subpath=results,readonly" \
+  --env GRUNTLED_PUBLIC_URL=https://gruntled.example.invalid "${prefix}image" ui >/dev/null
+expect_tests schedules scheduled
+log=$(docker logs "${prefix}scheduled" 2>&1)
+for private in FAKE-SENSITIVE-MARKER terraform_data gruntled-test-fake-secret fake-heartbeat-token; do
+  if [[ $log == *"$private"* ]]; then
+    echo "FAIL: the log of a server with schedules contains '$private'" >&2
     exit 1
   fi
 done

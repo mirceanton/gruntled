@@ -159,9 +159,7 @@ func (v *view) headline(run *store.SavedRun) statusCard {
 			card.Title = "The only unit matches the code"
 		}
 		card.Text = "Last checked " + at.sentence() + "."
-		if v.server != nil && v.server.NextDriftCheck != nil && v.server.NextDriftCheck.After(v.now) {
-			card.Text += " The next drift check is " + v.moment(*v.server.NextDriftCheck).at() + "."
-		}
+		card.Text += v.nextDriftCheck()
 		card.Map = runMap(run, nil)
 	case store.Drifted:
 		card.Tone, card.Icon = "warn", "triangle-alert"
@@ -214,6 +212,18 @@ func (v *view) headline(run *store.SavedRun) statusCard {
 		}
 	}
 	return card
+}
+
+// nextDriftCheck says when the next scheduled one is, or nothing if that isn't known.
+func (v *view) nextDriftCheck() string {
+	if v.server == nil || v.server.NextDriftCheck == nil {
+		return ""
+	}
+	next := v.moment(*v.server.NextDriftCheck)
+	if v.server.NextDriftCheck.After(v.now) {
+		return " The next drift check is " + next.at() + "."
+	}
+	return " Another drift check has been due since " + strings.TrimPrefix(next.at(), "at ") + "."
 }
 
 // removes says that a pull request deletes units, because their resources then stay and no plan shows them.

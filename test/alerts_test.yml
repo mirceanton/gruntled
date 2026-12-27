@@ -1,0 +1,184 @@
+# Tests examples/prometheus-alerts.yml with promtool, see alerts.sh. The time starts at 0, so a value of 0 is just now.
+rule_files: [prometheus-alerts.yml]
+evaluation_interval: 1m
+
+tests:
+  - name: a server that is fine raises nothing, also while it knows nothing about drift after an apply
+    interval: 1m
+    input_series:
+      - {series: 'up{job="gruntled",instance="a"}', values: "1x4400"}
+      - {series: 'gruntled_last_successful_poll_timestamp_seconds{job="gruntled",instance="a"}', values: "0+60x4400"}
+      - {series: 'gruntled_apply_blocked{job="gruntled",instance="a"}', values: "0x4400"}
+      - {series: 'gruntled_apply_gave_up{job="gruntled",instance="a"}', values: "0x4400"}
+      - {series: 'gruntled_volume_full{job="gruntled",instance="a",volume="work"}', values: "0x4400"}
+      - {series: 'gruntled_drift_state{job="gruntled",instance="a",state="clean"}', values: "1x100 0x4299"}
+      - {series: 'gruntled_drift_state{job="gruntled",instance="a",state="drifted"}', values: "0x4400"}
+      - {series: 'gruntled_drift_state{job="gruntled",instance="a",state="incomplete"}', values: "0x4400"}
+      - {series: 'gruntled_drift_state{job="gruntled",instance="a",state="not_converged"}', values: "0x4400"}
+      - {series: 'gruntled_drift_state{job="gruntled",instance="a",state="unknown"}', values: "0x100 1x4299"}
+      # A check that found drift counts as one that worked, 30 hours after the one that was clean.
+      - {series: 'gruntled_last_run_timestamp_seconds{job="gruntled",instance="a",kind="drift",result="clean"}', values: "0x4400"}
+      - {series: 'gruntled_last_run_timestamp_seconds{job="gruntled",instance="a",kind="drift",result="drifted"}', values: "0x1800 108000x2599"}
+      - {series: 'gruntled_last_run_timestamp_seconds{job="gruntled",instance="a",kind="drift",result="failed"}', values: "0x4400"}
+      - {series: 'gruntled_last_run_timestamp_seconds{job="gruntled",instance="a",kind="plan",result="planned"}', values: "0x4400"}
+    alert_rule_test:
+      - {eval_time: 10m, alertname: GruntledDown}
+      - {eval_time: 73h, alertname: GruntledDown}
+      - {eval_time: 73h, alertname: GruntledNoPoll}
+      - {eval_time: 73h, alertname: GruntledAppliesBlocked}
+      - {eval_time: 73h, alertname: GruntledApplyGaveUp}
+      - {eval_time: 73h, alertname: GruntledDrift}
+      - {eval_time: 73h, alertname: GruntledDriftCheckIncomplete}
+      - {eval_time: 73h, alertname: GruntledDriftNotChecked}
+      - {eval_time: 73h, alertname: GruntledVolumeFull}
+
+  - name: a server without a drift schedule has no checks to miss
+    interval: 1m
+    input_series:
+      - {series: 'gruntled_last_run_timestamp_seconds{job="gruntled",instance="a",kind="drift",result="clean"}', values: "0x6000"}
+      - {series: 'gruntled_last_run_timestamp_seconds{job="gruntled",instance="a",kind="drift",result="drifted"}', values: "0x6000"}
+    alert_rule_test:
+      - {eval_time: 90h, alertname: GruntledDriftNotChecked}
+
+  - name: the metrics are gone, first because scrapes fail and then because nothing is scraped any more
+    interval: 1m
+    input_series:
+      - {series: 'up{job="gruntled",instance="a"}', values: "1x10 0x20 _x60"}
+      - {series: 'up{job="other",instance="b"}', values: "1x100"}
+      - {series: 'gruntled_apply_blocked{job="gruntled",instance="a"}', values: "0x10 stale"}
+    alert_rule_test:
+      - {eval_time: 13m, alertname: GruntledDown}
+      - eval_time: 20m
+        alertname: GruntledDown
+        exp_alerts:
+          - exp_labels: {severity: critical, job: gruntled, instance: a}
+            exp_annotations: &down
+              summary: The metrics of gruntled are missing
+              description: Nothing is planned, applied or checked for drift. Look at the container and its log.
+      - eval_time: 60m
+        alertname: GruntledDown
+        exp_alerts:
+          - exp_labels: {severity: critical, job: gruntled}
+            exp_annotations: *down
+
+  - name: nothing was ever scraped
+    interval: 1m
+    input_series: []
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: GruntledDown
+        exp_alerts:
+          - exp_labels: {severity: critical, job: gruntled}
+            exp_annotations: *down
+
+  - name: polls stop working
+    interval: 1m
+    input_series:
+      - {series: 'gruntled_last_successful_poll_timestamp_seconds{job="gruntled",instance="a"}', values: "0+60x10 600x60"}
+      # This one has never reached GitHub.
+      - {series: 'gruntled_last_successful_poll_timestamp_seconds{job="gruntled",instance="b"}', values: "_x29 0x60"}
+    alert_rule_test:
+      - {eval_time: 24m, alertname: GruntledNoPoll}
+      - eval_time: 32m
+        alertname: GruntledNoPoll
+        exp_alerts:
+          - exp_labels: {severity: critical, job: gruntled, instance: a}
+            exp_annotations: &poll
+              summary: gruntled hasn't reached GitHub for 15 minutes
+              description: New commits aren't noticed. The log of the server says why.
+          - exp_labels: {severity: critical, job: gruntled, instance: b}
+            exp_annotations: *poll
+
+  - name: applies are blocked
+    interval: 1m
+    input_series:
+      - {series: 'gruntled_apply_blocked{job="gruntled",instance="a"}', values: "0x5 1x5 0x5"}
+    alert_rule_test:
+      - {eval_time: 5m, alertname: GruntledAppliesBlocked}
+      - eval_time: 7m
+        alertname: GruntledAppliesBlocked
+        exp_alerts:
+          - exp_labels: {severity: critical, job: gruntled, instance: a}
+            exp_annotations:
+              summary: Applies are blocked, because a state may not be saved
+              description: Nothing is applied until somebody has recovered the state and run gruntled unblock. The private UI says how.
+      - {eval_time: 13m, alertname: GruntledAppliesBlocked}
+
+  - name: every attempt failed
+    interval: 1m
+    input_series:
+      # The first value is from a server that hasn't read its state yet.
+      - {series: 'gruntled_apply_gave_up{job="gruntled",instance="a"}', values: "1 0x5 1x5 0x5"}
+    alert_rule_test:
+      - {eval_time: 0m, alertname: GruntledApplyGaveUp}
+      - {eval_time: 5m, alertname: GruntledApplyGaveUp}
+      - eval_time: 9m
+        alertname: GruntledApplyGaveUp
+        exp_alerts:
+          - exp_labels: {severity: critical, job: gruntled, instance: a}
+            exp_annotations:
+              summary: Every attempt to apply a commit failed
+              description: It isn't tried again until the branch changes or a schedule asks for it. This lasts until an apply succeeds.
+      - {eval_time: 14m, alertname: GruntledApplyGaveUp}
+
+  - name: drift, then a check that isn't complete, then a failed apply
+    interval: 1m
+    input_series:
+      - {series: 'gruntled_drift_state{job="gruntled",instance="a",state="drifted"}', values: "0x5 1x5 0x20"}
+      - {series: 'gruntled_drift_state{job="gruntled",instance="a",state="incomplete"}', values: "0x11 1x5 0x20"}
+      - {series: 'gruntled_drift_state{job="gruntled",instance="a",state="not_converged"}', values: "0x17 1x20"}
+    alert_rule_test:
+      - {eval_time: 5m, alertname: GruntledDrift}
+      - eval_time: 8m
+        alertname: GruntledDrift
+        exp_alerts:
+          - exp_labels: {severity: warning, job: gruntled, instance: a, state: drifted}
+            exp_annotations:
+              summary: The infrastructure doesn't match what was applied last
+              description: The private UI shows the differences. The next apply will undo them.
+      - {eval_time: 8m, alertname: GruntledDriftCheckIncomplete}
+      - {eval_time: 14m, alertname: GruntledDrift}
+      - eval_time: 14m
+        alertname: GruntledDriftCheckIncomplete
+        exp_alerts:
+          - exp_labels: {severity: warning, job: gruntled, instance: a, state: incomplete}
+            exp_annotations:
+              summary: A drift check didn't cover every unit
+              description: So nobody knows whether there is drift. The private UI shows which units failed.
+      - {eval_time: 20m, alertname: GruntledDrift}
+      - {eval_time: 20m, alertname: GruntledDriftCheckIncomplete}
+
+  - name: drift checks stop working
+    interval: 1m
+    input_series:
+      - {series: 'gruntled_drift_state{job="gruntled",instance="a",state="unknown"}', values: "0x4400"}
+      - {series: 'gruntled_last_run_timestamp_seconds{job="gruntled",instance="a",kind="drift",result="clean"}', values: "36000x4400"}
+      - {series: 'gruntled_last_run_timestamp_seconds{job="gruntled",instance="a",kind="drift",result="drifted"}', values: "0x4400"}
+      # Neither a check that failed nor a plan says that drift was checked.
+      - {series: 'gruntled_last_run_timestamp_seconds{job="gruntled",instance="a",kind="drift",result="failed"}', values: "0+60x4400"}
+      - {series: 'gruntled_last_run_timestamp_seconds{job="gruntled",instance="a",kind="plan",result="planned"}', values: "0+60x4400"}
+    alert_rule_test:
+      - {eval_time: 57h, alertname: GruntledDriftNotChecked}
+      - eval_time: 61h
+        alertname: GruntledDriftNotChecked
+        exp_alerts:
+          - exp_labels: {severity: warning, job: gruntled, instance: a}
+            exp_annotations:
+              summary: No drift check has worked for 2 days
+              description: An old result says nothing about the infrastructure now.
+
+  - name: a volume is full
+    interval: 1m
+    input_series:
+      # A pull request can fill it for a moment.
+      - {series: 'gruntled_volume_full{job="gruntled",instance="a",volume="work"}', values: "1x2 0x5 1x20"}
+      - {series: 'gruntled_volume_full{job="gruntled",instance="a",volume="results"}', values: "0x30"}
+    alert_rule_test:
+      - {eval_time: 7m, alertname: GruntledVolumeFull}
+      - eval_time: 20m
+        alertname: GruntledVolumeFull
+        exp_alerts:
+          - exp_labels: {severity: critical, job: gruntled, instance: a, volume: work}
+            exp_annotations:
+              summary: The work volume of gruntled is full
+              description: No run starts until there is space again.

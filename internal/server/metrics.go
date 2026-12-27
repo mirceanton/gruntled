@@ -25,14 +25,22 @@ var monitored = []monitoredKind{
 		[]result.Status{result.NoChanges, result.Changes, result.Failed, result.Blocked, result.Unknown}},
 }
 
-// monitoredApplies holds the others, which a server does only if it applies the branch. For any other, zeros would look as if all
-// were well.
-var monitoredApplies = []monitoredKind{
-	{result.KindApply, []store.Outcome{store.Applied, store.DidFail, store.WasInterrupted, store.WasBlocked, store.NotFinished, store.Unknown},
-		[]result.Status{result.Applied, result.Failed, result.Blocked, result.Unknown}},
-	{result.KindDrift, []store.Outcome{store.Clean, store.Drifted, store.DidFail, store.WasInterrupted, store.NotFinished, store.Unknown},
-		[]result.Status{result.NoChanges, result.Changes, result.Failed, result.Blocked, result.Unknown}},
-}
+// monitoredApplies is for a server that applies the branch, and monitoredChecks for one that checks for drift. For any other, zeros
+// would look as if all were well.
+var (
+	monitoredApplies = monitoredKind{result.KindApply,
+		[]store.Outcome{store.Applied, store.DidFail, store.WasInterrupted, store.WasBlocked, store.NotFinished, store.Unknown},
+		[]result.Status{result.Applied, result.Failed, result.Blocked, result.Unknown}}
+	monitoredChecks = monitoredKind{result.KindDrift,
+		[]store.Outcome{store.Clean, store.Drifted, store.DidFail, store.WasInterrupted, store.NotFinished, store.Unknown},
+		[]result.Status{result.NoChanges, result.Changes, result.Failed, result.Blocked, result.Unknown}}
+)
+
+// driftUnknown is the state if nothing has been checked since the last apply.
+const driftUnknown = "unknown"
+
+// driftStates holds what gruntled_drift_state can say. Exactly one of them is 1.
+var driftStates = []string{string(result.Clean), string(result.Drifted), string(result.Incomplete), string(notConverged), driftUnknown}
 
 type monitoredKind struct {
 	kind     result.Kind
@@ -51,29 +59,35 @@ func (s *server) metrics() ([]byte, error) {
 	metric(&out, "gruntled_last_successful_poll_timestamp_seconds", "When GitHub last listed the pull requests, or 0 if it never did.")
 	sample(&out, "gruntled_last_successful_poll_timestamp_seconds", unix(s.monitor.lastPoll()))
 	metric(&out, "gruntled_apply_blocked", "Whether applies are blocked because a state may not be saved. Also 1 if nobody knows.")
-	blocked := 0.0
-	if s.blockedApplies() != nil {
-		blocked = 1
+	sample(&out, "gruntled_apply_blocked", one(s.blockedApplies() != nil))
+	if s.applies.applying() {
+		metric(&out, "gruntled_apply_gave_up", "Whether a commit was given up since the last successful apply. Also 1 if nobody knows.")
+		sample(&out, "gruntled_apply_gave_up", one(s.applies.gaveUp()))
 	}
-	sample(&out, "gruntled_apply_blocked", blocked)
+	if s.config.driftSchedule != nil {
+		metric(&out, "gruntled_drift_state", "What is known about drift now. Exactly one state is 1.")
+		state := s.applies.driftState()
+		for _, other := range driftStates {
+			sample(&out, "gruntled_drift_state", one(state == other), "state", other)
+		}
+	}
 	metric(&out, "gruntled_queue_length", "Commits that wait for a run to start. Missing until GitHub has listed the pull requests.")
 	if length, known := s.backlog.len(); known {
 		sample(&out, "gruntled_queue_length", float64(length))
 	}
 	metric(&out, "gruntled_volume_full", "Whether a volume is full, so that no run starts. Also 1 if nobody knows.")
 	for _, volume := range s.config.volumes() {
-		full := 0.0
-		if isFull(volume.dir) {
-			full = 1
-		}
-		sample(&out, "gruntled_volume_full", full, "volume", volume.label())
+		sample(&out, "gruntled_volume_full", one(isFull(volume.dir)), "volume", volume.label())
 	}
 
 	var last, duration, units bytes.Buffer
 	clock := s.monitor.clock
 	kinds := monitored
+	if s.applies.applying() {
+		kinds = append(slices.Clone(kinds), monitoredApplies)
+	}
 	if s.applies != nil {
-		kinds = slices.Concat(kinds, monitoredApplies)
+		kinds = append(slices.Clone(kinds), monitoredChecks)
 	}
 	for _, of := range kinds {
 		runs, err := s.history.Of(of.kind)
@@ -141,6 +155,14 @@ func sample(out *bytes.Buffer, name string, value float64, labels ...string) {
 		name += "{" + strings.Join(pairs, ",") + "}"
 	}
 	fmt.Fprintf(out, "%s %v\n", name, value)
+}
+
+// one returns 1 for true and 0 for false.
+func one(is bool) float64 {
+	if is {
+		return 1
+	}
+	return 0
 }
 
 // unix returns a time as Prometheus wants it. No time is 0, which is long enough ago to raise any alert.

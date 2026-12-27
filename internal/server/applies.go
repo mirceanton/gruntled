@@ -30,10 +30,19 @@ type applied struct {
 	Run string `json:"run,omitempty"`
 	// Partial means that an apply has started since and didn't succeed. So Commit no longer says what is there, and the next commit
 	// must be applied even if it changes nothing compared to it.
-	Partial   bool            `json:"partial,omitempty"`
-	Unchanged unchangedBranch `json:"unchanged,omitzero"`
-	Attempts  applyAttempts   `json:"attempts,omitzero"`
-	Drift     firstDriftCheck `json:"first_drift_check,omitzero"`
+	Partial bool `json:"partial,omitempty"`
+	// PartialSince is when the first of those applies started.
+	PartialSince time.Time       `json:"partial_since,omitzero"`
+	Unchanged    unchangedBranch `json:"unchanged,omitzero"`
+	Attempts     applyAttempts   `json:"attempts,omitzero"`
+	// Scheduled means that a time of GRUNTLED_APPLY_SCHEDULE has passed since the last attempt began, so the newest commit is applied
+	// even if nothing has changed.
+	Scheduled bool `json:"scheduled,omitempty"`
+	// GaveUp means that some commit was given up since the last successful apply.
+	GaveUp bool `json:"apply_gave_up,omitempty"`
+	// Drift is the drift check that has to be done, and Checked is what the last one found. An apply that starts forgets that.
+	Drift   driftCheck  `json:"drift_check,omitzero"`
+	Checked driftResult `json:"last_drift_check,omitzero"`
 }
 
 // unchangedBranch says that Head changes no infrastructure files compared to Since. That depends on Settings, see
@@ -54,33 +63,97 @@ type applyAttempts struct {
 	// Applying means that something may have been applied since the attempt began. gruntled unblock doesn't change it. So if the
 	// server is killed, the next one knows that a state may be lost, even if there is no block any more.
 	Applying bool `json:"applying,omitempty"`
-	// GaveUp means that this commit isn't applied again. Only another one is.
-	GaveUp bool `json:"gave_up,omitempty"`
+	// GaveUp means that this commit isn't applied again. Only another one is, unless a schedule may repeat it. Why says for which
+	// reason. It is empty if an older version of gruntled gave up.
+	GaveUp bool      `json:"gave_up,omitempty"`
+	Why    gaveUpFor `json:"gave_up_for,omitempty"`
+	// Scheduled means that a schedule asked for this attempt, see applied.Scheduled.
+	Scheduled bool `json:"scheduled,omitempty"`
 	// Blocked means that a run says that applies are blocked. The commit is applied once they aren't any more.
 	Blocked bool `json:"blocked,omitempty"`
 	waiting
 }
 
+// gaveUpFor is why a commit isn't applied again.
+type gaveUpFor string
+
+const (
+	// lostState means that a state of the commit may be lost.
+	lostState gaveUpFor = "lost_state"
+	// tooSlow means that the apply reached the time limit.
+	tooSlow gaveUpFor = "time_limit"
+	// allAttempts means that the last attempt failed.
+	allAttempts gaveUpFor = "attempts"
+	// afterwards means that every unit was applied, and something went wrong after that.
+	afterwards gaveUpFor = "cleanup"
+	// unusableCommit means that it can't be checked out.
+	unusableCommit gaveUpFor = "checkout"
+)
+
+// stateMayBeLost reports whether a state of this commit may be lost. Nothing else decides that, and then nothing but another commit is
+// applied. If nobody knows why it was given up, it may be lost.
+func (k applyAttempts) stateMayBeLost() bool {
+	return k.GaveUp && (k.Why == lostState || k.Why == "")
+}
+
+// repeatable reports whether a schedule may apply the commit, even if it was given up. After the time limit, another attempt would take
+// as long, and create again whatever the last one was stopped at.
+func (k applyAttempts) repeatable() bool {
+	return !k.GaveUp || !k.stateMayBeLost() && k.Why != tooSlow
+}
+
 // takeBack makes an attempt that is running one that never was.
-func (k *applyAttempts) takeBack() {
+func (k *applyAttempts) takeBack(known *applied) {
 	if k.Running {
 		k.Count, k.Running, k.Applying = k.Count-1, false, false
+		k.wantAgain(known)
 	}
 }
 
-// firstDriftCheck is the one that a server does instead of an apply when it doesn't know what was applied last.
-type firstDriftCheck struct {
+// wantAgain keeps what a schedule asked for if the attempt didn't do it.
+func (k *applyAttempts) wantAgain(known *applied) {
+	known.Scheduled = known.Scheduled || k.Scheduled
+	k.Scheduled = false
+}
+
+// driftCheck is one that has to be done: because its time has come, or because the server doesn't know what was applied last.
+type driftCheck struct {
 	Pending bool `json:"pending"`
 	Running bool `json:"running,omitempty"`
+	// Scheduled is the time of GRUNTLED_DRIFT_SCHEDULE that it is for. It is zero for the check that a server does instead of its
+	// first apply.
+	Scheduled time.Time `json:"scheduled,omitzero"`
 	// Crashes is how many attempts never ended.
 	Crashes int `json:"crashes,omitempty"`
 	waiting
 }
 
+// afterApply returns what is left to check once an apply has started. The check instead of a first apply has no use any more.
+func (d driftCheck) afterApply() driftCheck {
+	return driftCheck{Pending: d.Pending && !d.Scheduled.IsZero(), Scheduled: d.Scheduled}
+}
+
+// driftResult is what a drift check found.
+type driftResult struct {
+	// Result is empty if nothing was checked since the last apply. notConverged is the only one without a run.
+	Result result.Completion `json:"result"`
+	Commit string            `json:"commit"`
+	Run    string            `json:"run,omitempty"`
+	At     time.Time         `json:"at"`
+	// Posted means that the issue on GitHub shows it.
+	Posted bool `json:"posted,omitempty"`
+}
+
+// notConverged is the result if the last apply didn't succeed, because drift would be mixed up with what is missing of that apply.
+const notConverged result.Completion = "not_converged"
+
 // applies remembers what was applied, even after a restart. It is safe for concurrent use.
 type applies struct {
 	dir   string
 	retry run.Retry
+	// onPush means that new commits are applied, and onSchedule that a schedule can ask for an apply. If both are false, this only
+	// remembers drift checks.
+	onPush, onSchedule bool
 	// shortest is the first wait after a failure that doesn't count.
 	shortest time.Duration
 
@@ -97,8 +170,9 @@ type applies struct {
 	runs []*store.Run
 }
 
-func newApplies(stateDir string, retry run.Retry, shortest time.Duration) *applies {
-	return &applies{dir: stateDir, retry: retry, shortest: shortest, unread: errors.New("it wasn't read yet")}
+func newApplies(config config) *applies {
+	return &applies{dir: config.stateDir, retry: config.retry, shortest: config.pollInterval,
+		onPush: config.applyOnPush, onSchedule: config.applySchedule != nil, unread: errors.New("it wasn't read yet")}
 }
 
 // errDamaged means that appliedFile couldn't be used. The server goes on as if it had never applied anything.
@@ -125,7 +199,7 @@ func (a *applies) load(mayBeLost func() bool) (crashed string, err error) {
 		return "", err
 	}
 	var saved applied
-	if err = json.Unmarshal(data, &saved); err == nil && (saved.Schema != 1 || !fullHash.MatchString(saved.Commit)) {
+	if err = json.Unmarshal(data, &saved); err == nil && (saved.Schema != 1 || !saved.valid()) {
 		err = fmt.Errorf("it has schema %d and commit %q", saved.Schema, saved.Commit)
 	}
 	if err != nil {
@@ -143,15 +217,22 @@ func (a *applies) load(mayBeLost func() bool) (crashed string, err error) {
 	if attempts := &a.saved.Attempts; attempts.Running {
 		crashed = attempts.Head
 		// Nobody knows how far it came.
-		a.saved.Partial, a.saved.Drift = true, firstDriftCheck{}
+		a.saved.partial()
 		// If a state may be lost, this commit must not be applied again, not even after gruntled unblock. The operator can have
 		// run that before this server started, so a missing block proves nothing.
-		a.end(attempts, attempts.Applying || mayBeLost())
+		why := gaveUpFor("")
+		if attempts.Applying || mayBeLost() {
+			why = lostState
+		}
+		a.end(&a.saved, attempts, why)
 	}
 	if drift := &a.saved.Drift; drift.Running {
 		drift.Running, drift.Crashes = false, drift.Crashes+1
 		drift.Pending = drift.Crashes < result.MaxAttempts
 		drift.postpone(a.shortest)
+		if !drift.Pending {
+			a.saved.Checked = driftResult{Result: result.Incomplete, Commit: a.saved.Commit, At: now()}
+		}
 	}
 	return crashed, a.save()
 }
@@ -163,15 +244,37 @@ func (a *applies) loaded() bool {
 	return a.unread == nil
 }
 
-// end ends an attempt that counts.
-func (a *applies) end(attempts *applyAttempts, final bool) {
-	attempts.Running, attempts.Applying = false, false
-	attempts.GaveUp = final || attempts.Count >= a.retry.Attempts
-	attempts.waiting = waiting{}
-	if !attempts.GaveUp {
-		wait := a.retry.Wait(attempts.Count)
-		attempts.waiting = waiting{Wait: wait, After: time.Now().Add(wait).UTC().Round(0)}
+// valid reports whether the parts fit together. A server that has only checked for drift knows no commit.
+func (k *applied) valid() bool {
+	return fullHash.MatchString(k.Commit) || k.Commit == "" && k.Run == "" && !k.Partial && k.Attempts == applyAttempts{}
+}
+
+// partial records that something may have been applied. What a drift check has found or would find now says nothing any more.
+func (k *applied) partial() {
+	if !k.Partial {
+		k.Partial, k.PartialSince = true, now()
 	}
+	k.Drift, k.Checked = k.Drift.afterApply(), driftResult{}
+}
+
+// now returns a time that is the same after it was saved and read.
+func now() time.Time { return time.Now().UTC().Round(0) }
+
+// end ends an attempt that counts. why is empty if another one is worth it.
+func (a *applies) end(known *applied, attempts *applyAttempts, why gaveUpFor) {
+	attempts.Running, attempts.Applying = false, false
+	if why == "" && attempts.Count >= a.retry.Attempts {
+		why = allAttempts
+	}
+	attempts.GaveUp, attempts.Why, attempts.waiting = why != "", why, waiting{}
+	if attempts.GaveUp {
+		// The next time of the schedule is soon enough.
+		known.GaveUp, known.Scheduled, attempts.Scheduled = true, false, false
+		return
+	}
+	attempts.wantAgain(known)
+	wait := a.retry.Wait(attempts.Count)
+	attempts.waiting = waiting{Wait: wait, After: now().Add(wait)}
 }
 
 // about returns what is known now, and the newest commit of the branch.
@@ -207,17 +310,88 @@ func (a *applies) see(head string) (first bool, err error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.head = head
-	if a.saved.Commit != "" {
+	if a.saved.Commit != "" || !a.applying() {
 		return false, nil
 	}
 	before := a.saved
-	a.saved = applied{Commit: head, Drift: firstDriftCheck{Pending: true}}
+	a.saved = applied{Commit: head, Drift: driftCheck{Pending: true, Scheduled: before.Drift.Scheduled}}
 	if err := a.save(); err != nil {
 		// Without the file, the next server would start at a newer commit and never apply what is in between.
 		a.saved = before
 		return false, err
 	}
 	return true, nil
+}
+
+// applying reports whether this server applies anything.
+func (a *applies) applying() bool { return a != nil && (a.onPush || a.onSchedule) }
+
+// schedule asks for an apply of the newest commit, even if it is the one that was applied last. asked is false if nothing but
+// another commit may be applied.
+func (a *applies) schedule() (asked bool, err error) {
+	err = a.update(func(known *applied) {
+		asked = known.of(a.head).repeatable()
+		known.Scheduled = known.Scheduled || asked
+	})
+	return asked, err
+}
+
+// scheduleDrift asks for a drift check, unless one is waiting already.
+func (a *applies) scheduleDrift(at time.Time) error {
+	return a.update(func(known *applied) {
+		if !known.Drift.Pending {
+			known.Drift = driftCheck{Pending: true}
+		}
+		if known.Drift.Scheduled.IsZero() {
+			known.Drift.Scheduled = at.UTC()
+		}
+	})
+}
+
+// toCheck returns the commit that a drift check is about. If this server applies nothing, it can't know what somebody else has
+// applied, so it takes the newest commit. converged is false if the last apply didn't succeed.
+func (a *applies) toCheck() (commit string, converged bool) {
+	known, head := a.about()
+	if a.applying() {
+		return known.Commit, !known.Partial
+	}
+	return head, !known.Partial
+}
+
+// gaveUp reports whether a commit was given up since the last successful apply, or if nobody knows.
+func (a *applies) gaveUp() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.unread != nil || a.saved.GaveUp || a.saved.Attempts.GaveUp
+}
+
+// driftState returns one of driftStates.
+func (a *applies) driftState() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	switch {
+	case a.unread != nil || a.saved.Attempts.Applying:
+		return driftUnknown
+	case a.saved.Partial:
+		// Whatever a check found was before that apply.
+		return string(notConverged)
+	case a.saved.Checked.Result == "":
+		return driftUnknown
+	}
+	return string(a.saved.Checked.Result)
+}
+
+// notConverged returns when the first apply started that didn't succeed since the last one that did. It returns nil if there was none,
+// or if one is running.
+func (a *applies) notConverged() *time.Time {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	// An older version of gruntled didn't save the time. Then the runs have to say it.
+	if !a.saved.Partial || a.saved.Attempts.Applying || a.saved.PartialSince.IsZero() {
+		return nil
+	}
+	since := a.saved.PartialSince
+	return &since
 }
 
 // of returns the attempts to apply a commit. Those of another commit don't matter, so a newer one never waits for them.
@@ -235,14 +409,17 @@ func (a *applies) next(settings string, blocked bool) (head string, wanted, due 
 	if head == "" || known.Commit == "" {
 		return head, false, false
 	}
-	if !known.Partial && (head == known.Commit || known.Unchanged == unchangedBranch{head, known.Commit, settings}) {
-		return head, false, false
-	}
 	attempts := known.of(head)
-	if attempts.GaveUp {
-		return head, false, false
+	scheduled := attempts.repeatable() && (known.Scheduled || attempts.Running && attempts.Scheduled)
+	changed := known.Partial || head != known.Commit && known.Unchanged != unchangedBranch{head, known.Commit, settings}
+	switch {
+	case a.onPush && changed && !attempts.GaveUp:
+		return head, true, attempts.due() && (!attempts.Blocked || !blocked)
+	case a.applying() && scheduled:
+		// Nothing says on the commit that this one waits for the end of a block, because it may be applied already.
+		return head, true, attempts.due() && !blocked
 	}
-	return head, true, attempts.due() && (!attempts.Blocked || !blocked)
+	return head, false, false
 }
 
 // update changes what is known. If it can't be saved, this server remembers it all the same.
@@ -268,7 +445,12 @@ func (a *applies) updateAttempts(head string, change func(*applied, *applyAttemp
 
 // begin records that an attempt starts, and returns its number. After an error it must not start.
 func (a *applies) begin(head string) (number int, err error) {
-	err = a.updateAttempts(head, func(_ *applied, attempts *applyAttempts) {
+	err = a.updateAttempts(head, func(known *applied, attempts *applyAttempts) {
+		if attempts.GaveUp {
+			*attempts = applyAttempts{Head: head}
+		}
+		// Another time that passes from now on asks for another apply.
+		attempts.Scheduled, known.Scheduled = known.Scheduled, false
 		attempts.Count, attempts.Running, attempts.Applying, attempts.Blocked = attempts.Count+1, true, false, false
 		number = attempts.Count
 	})
@@ -282,33 +464,32 @@ func (a *applies) begin(head string) (number int, err error) {
 func (a *applies) started(head string) error {
 	return a.updateAttempts(head, func(known *applied, attempts *applyAttempts) {
 		attempts.Applying = true
-		// What a drift check would find now says nothing about the commit that was applied last.
-		known.Partial, known.Drift = true, firstDriftCheck{}
+		known.partial()
 	})
 }
 
 // cancel forgets the attempt that is running, for example because the server stops.
 func (a *applies) cancel(head string) error {
-	return a.updateAttempts(head, func(_ *applied, attempts *applyAttempts) { attempts.takeBack() })
+	return a.updateAttempts(head, func(known *applied, attempts *applyAttempts) { attempts.takeBack(known) })
 }
 
 // postpone is cancel for an attempt that has to wait before it is repeated.
 func (a *applies) postpone(head string) error {
-	return a.updateAttempts(head, func(_ *applied, attempts *applyAttempts) {
-		attempts.takeBack()
+	return a.updateAttempts(head, func(known *applied, attempts *applyAttempts) {
+		attempts.takeBack(known)
 		attempts.postpone(a.shortest)
 	})
 }
 
-// fail records that an attempt failed. final means that the commit must not be applied again.
-func (a *applies) fail(head string, final bool) error {
-	return a.updateAttempts(head, func(_ *applied, attempts *applyAttempts) { a.end(attempts, final) })
+// fail records that an attempt failed. why says why the commit must not be tried again, or is empty if it can be.
+func (a *applies) fail(head string, why gaveUpFor) error {
+	return a.updateAttempts(head, func(known *applied, attempts *applyAttempts) { a.end(known, attempts, why) })
 }
 
 // block records that a run says that applies are blocked. That isn't an attempt.
 func (a *applies) block(head string) error {
-	return a.updateAttempts(head, func(_ *applied, attempts *applyAttempts) {
-		attempts.takeBack()
+	return a.updateAttempts(head, func(known *applied, attempts *applyAttempts) {
+		attempts.takeBack(known)
 		attempts.Blocked = true
 		// This only matters if nothing but an apply can see that applies are blocked.
 		attempts.postpone(a.shortest)
@@ -320,12 +501,45 @@ func (a *applies) skip(head, settings string) error {
 	return a.update(func(known *applied) {
 		known.Unchanged = unchangedBranch{head, known.Commit, settings}
 		known.Attempts = applyAttempts{}
+		// The branch is what was applied last again, and nothing is missing.
+		known.GaveUp = false
 	})
 }
 
-// succeed records what was applied.
+// succeed records what was applied. What a schedule has asked for since the attempt began is still to be done.
 func (a *applies) succeed(head, id string) error {
-	return a.update(func(known *applied) { *known = applied{Commit: head, Run: id} })
+	return a.update(func(known *applied) {
+		*known = applied{Commit: head, Run: id, Scheduled: known.Scheduled, Drift: known.Drift.afterApply()}
+	})
+}
+
+// beginDrift records that a drift check starts.
+func (a *applies) beginDrift() error {
+	return a.update(func(known *applied) { known.Drift.Running = true })
+}
+
+// endDrift records what a drift check has found.
+func (a *applies) endDrift(found driftResult) error {
+	return a.update(func(known *applied) { known.Drift, known.Checked = driftCheck{}, found })
+}
+
+// repeatDrift records that a drift check found nothing out. If it was cancelled, it doesn't have to wait.
+func (a *applies) repeatDrift(cancelled bool) error {
+	return a.update(func(known *applied) {
+		known.Drift.Running = false
+		if !cancelled {
+			known.Drift.postpone(a.shortest)
+		}
+	})
+}
+
+// driftPosted records that the issue on GitHub shows a result, unless there is another one by now.
+func (a *applies) driftPosted(shown driftResult) error {
+	return a.update(func(known *applied) {
+		if known.Checked == shown {
+			known.Checked.Posted = true
+		}
+	})
 }
 
 // keep remembers an apply of which something couldn't be saved.

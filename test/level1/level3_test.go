@@ -941,6 +941,114 @@ resource "terraform_data" "replica" {`)
 	}
 }
 
+// TestSchedules plays GitHub for a server that checks for drift every minute and applies main once, a few minutes after its start.
+func TestSchedules(t *testing.T) {
+	var beats, storageDown atomic.Int64
+	target, err := url.Parse(s3Endpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	for address, handler := range map[string]http.HandlerFunc{
+		// The path is what test/level3.sh gave the server.
+		":9200": func(_ http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/ping/fake-heartbeat-token" {
+				beats.Add(1)
+			}
+		},
+		":9100": func(w http.ResponseWriter, r *http.Request) {
+			if storageDown.Load() > 0 {
+				panic(http.ErrAbortHandler)
+			}
+			proxy.ServeHTTP(w, r)
+		},
+	} {
+		other := &http.Server{Addr: address, ReadHeaderTimeout: time.Minute, Handler: handler}
+		go func() { _ = other.ListenAndServe() }()
+		t.Cleanup(func() { _ = other.Close() })
+	}
+	hub := serveSecrets(t)
+	hub.AllowIssues()
+	theirs := hub.AddIssue(0, "Drift", "<!-- gruntled drift -->")
+	state := func(state string) {
+		t.Helper()
+		waitFor(t, "the state "+state, func() bool {
+			return strings.Contains(metrics(t, "runner"), `gruntled_drift_state{state="`+state+`"} 1`+"\n")
+		})
+	}
+	issue := func(state, title string) {
+		t.Helper()
+		waitFor(t, "an issue that is "+state+": "+title, func() bool {
+			issues := hub.OwnIssues()
+			return len(issues) == 1 && issues[0].State == state && strings.Contains(issues[0].Title, title)
+		})
+	}
+
+	t.Log("a commit that isn't applied yet")
+	waitFor(t, "the server", func() bool {
+		response, err := http.Get("http://runner:8081/metrics")
+		if err == nil {
+			_ = response.Body.Close()
+		}
+		return err == nil
+	})
+	state("clean")
+	before := len(runs(t, "drift"))
+	applyScenario(t, "create", hub.Work)
+	edit(t, filepath.Join(hub.Work, "backend.hcl"), s3Endpoint, "http://github:9100")
+	created := hub.Push(t)
+	waitFor(t, "a scheduled check", func() bool { return len(runs(t, "drift")) > before })
+	if len(runs(t, "apply")) > 0 {
+		t.Fatal("this test needs a check before the apply, so test/level3.sh has to plan that for later")
+	}
+	state("clean")
+
+	t.Log("the scheduled apply")
+	waitFor(t, "the apply", func() bool { return len(hub.Checks(created)) == 1 })
+	if check := hub.Checks(created)[0]; check.Conclusion != "success" || check.Output.Title != "Applied to 7 units" {
+		t.Errorf("got %+v", check)
+	}
+	state("clean")
+	if issues := hub.OwnIssues(); len(issues) > 0 {
+		t.Errorf("got issues %+v although nothing has drifted", issues)
+	}
+
+	t.Log("drift")
+	applyScenario(t, "drift", hub.Work)
+	issue("open", "Drift in 1 unit")
+	state("drifted")
+	expectUI(t, public+"/", "1 unit has drifted", "dns")
+
+	t.Log("a failed check while the issue is open")
+	storageDown.Store(1)
+	issue("open", "Not every unit could be checked for drift")
+	state("incomplete")
+	storageDown.Store(0)
+	issue("open", "Drift in 1 unit")
+
+	t.Log("somebody undoes the drift")
+	shell(t, filepath.Join(hub.Work, "infrastructure/dns"), "terragrunt apply -auto-approve --non-interactive")
+	issue("closed", "")
+	state("clean")
+	expectUI(t, public+"/", "match the code", "The next drift check is at")
+	if found := runs(t, "apply"); len(found) != 1 {
+		t.Errorf("got applies %v, want one", found)
+	}
+	for _, issue := range hub.Issues() {
+		if issue.Number == theirs && (issue.State != "open" || issue.Title != "Drift") {
+			t.Errorf("somebody else's issue was changed: %+v", issue)
+		}
+	}
+	if beats.Load() == 0 {
+		t.Error("the heartbeat address was never called")
+	}
+	for _, private := range []string{marker, "terraform_data", "apex", "fake-heartbeat-token"} {
+		if strings.Contains(hub.Received()+metrics(t, "runner"), private) {
+			t.Errorf("GitHub or the metrics got %q", private)
+		}
+	}
+}
+
 // TestAttempts plays GitHub for a server that test/level3.sh kills during each attempt to plan the first pull request. The
 // server has 2 GB of memory, and a volume and secrets of its own.
 func TestAttempts(t *testing.T) {

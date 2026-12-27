@@ -50,6 +50,10 @@ var whyUnplanned = map[result.NotPlanned]unplanned{
 		text: "An earlier run may have changed resources without saving their state, so this commit wasn't applied. " +
 			"Nothing is applied until an operator has recovered the state.",
 	},
+	result.NotConverged: {
+		conclusion: "failure", title: "Drift wasn't checked, because the last apply didn't succeed",
+		text: "Some of the last apply may be missing, and nobody could tell that from drift. Drift is checked again once an apply has succeeded.",
+	},
 	// This only replaces a comment that is there from before the pull request got another target.
 	result.OtherBranch: {
 		conclusion: "neutral", title: "Not planned", quiet: true,
@@ -67,6 +71,9 @@ func explain(summary result.PublicSummary) *unplanned {
 	}
 	if summary.Kind == result.KindApply {
 		return &unplanned{conclusion: "failure", title: "The apply failed", text: "Nothing is known about its units.", hasRun: true}
+	}
+	if summary.Kind == result.KindDrift {
+		return &unplanned{conclusion: "failure", title: "The drift check failed", text: "Nothing is known about its units.", hasRun: true}
 	}
 	return &unplanned{conclusion: "failure", title: "The run failed", text: "No unit was planned.", hasRun: true}
 }
@@ -103,6 +110,8 @@ func title(summary result.PublicSummary) string {
 		return "Not every unit was applied"
 	case summary.Kind == result.KindApply:
 		return "Applied to " + plural(len(summary.Units), "unit")
+	case summary.Kind == result.KindDrift:
+		return driftTitle(summary)
 	case summary.Result != result.Complete:
 		return "Not every unit was planned"
 	case summary.Risk == result.None:
@@ -111,6 +120,22 @@ func title(summary result.PublicSummary) string {
 		risk := string(summary.Risk)
 		return strings.ToUpper(risk[:1]) + risk[1:] + " risk"
 	}
+}
+
+func driftTitle(summary result.PublicSummary) string {
+	drifted := 0
+	for _, unit := range summary.Units {
+		if unit.Status == result.Changes {
+			drifted++
+		}
+	}
+	switch summary.Result {
+	case result.Clean:
+		return "No drift"
+	case result.Drifted:
+		return "Drift in " + plural(drifted, "unit")
+	}
+	return "Not every unit could be checked for drift"
 }
 
 // text returns a check's Markdown text. It takes only the public summary, because anyone can read it. link leads to the
@@ -181,10 +206,10 @@ func commentMarker(summary result.PublicSummary) string {
 	return "<!-- gruntled " + string(summary.Kind) + " -->"
 }
 
-// comment returns a comment's Markdown text.
+// comment returns the Markdown text of a comment, or of the issue about drift.
 func comment(summary result.PublicSummary, link string) string {
 	heading := title(summary)
-	if explain(summary) == nil && summary.Risk != result.None {
+	if explain(summary) == nil && summary.Kind != result.KindDrift && summary.Risk != result.None {
 		heading = strings.ToUpper(string(summary.Risk)) + " risk"
 		if summary.Result != result.Complete {
 			heading += ", not every unit was planned"

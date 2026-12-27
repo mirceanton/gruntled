@@ -36,6 +36,8 @@ const (
 	AppID = "12345"
 
 	installation = 678
+	// firstIssue keeps the numbers of issues apart from those of pull requests.
+	firstIssue = 5000
 )
 
 // Check is a check run that was posted.
@@ -67,6 +69,16 @@ type Comment struct {
 	pr  int
 }
 
+// Issue is an issue, never a pull request.
+type Issue struct {
+	Number int    `json:"number"`
+	Title  string `json:"title"`
+	Body   string `json:"body"`
+	State  string `json:"state"`
+	// App is nil if a person opened it.
+	App *app `json:"performed_via_github_app"`
+}
+
 // Server is a running fake.
 type Server struct {
 	// URL is the API, and GitURL is Repo's git remote.
@@ -84,12 +96,16 @@ type Server struct {
 	onCheck   func(*http.Request) int
 	onComment func(*http.Request) int
 	onBranch  func(*http.Request) int
-	packs     int
-	refused   []string
-	pulls     []pull
-	checks    []Check
-	comments  []Comment
-	received  bytes.Buffer
+	onIssue   func(*http.Request) int
+	issues    []Issue
+	// mayUseIssues means that the App has the Issues permission.
+	mayUseIssues bool
+	packs        int
+	refused      []string
+	pulls        []pull
+	checks       []Check
+	comments     []Comment
+	received     bytes.Buffer
 }
 
 type pull struct {
@@ -147,6 +163,9 @@ func Start(t testing.TB, address string) *Server {
 	mux.HandleFunc("GET /repos/"+Repo+"/issues/{pr}/comments", s.asInstallation(s.hooked(&s.onComment, s.listComments)))
 	mux.HandleFunc("POST /repos/"+Repo+"/issues/{pr}/comments", s.asInstallation(s.hooked(&s.onComment, s.createComment)))
 	mux.HandleFunc("PATCH /repos/"+Repo+"/issues/comments/{id}", s.asInstallation(s.hooked(&s.onComment, s.updateComment)))
+	mux.HandleFunc("GET /repos/"+Repo+"/issues", s.asInstallation(s.hooked(&s.onIssue, s.withIssues(s.listIssues))))
+	mux.HandleFunc("POST /repos/"+Repo+"/issues", s.asInstallation(s.hooked(&s.onIssue, s.withIssues(s.createIssue))))
+	mux.HandleFunc("PATCH /repos/"+Repo+"/issues/{number}", s.asInstallation(s.hooked(&s.onIssue, s.withIssues(s.updateIssue))))
 	mux.Handle("/git/", s.withGitCredentials(backend))
 	server := &http.Server{Handler: s.record(mux), ReadHeaderTimeout: time.Minute}
 	go func() { _ = server.Serve(listener) }()
@@ -236,6 +255,51 @@ func (s *Server) OnBranch(hook func(*http.Request) (status int)) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.onBranch = hook
+}
+
+// OnIssue is OnCheck for requests about issues.
+func (s *Server) OnIssue(hook func(*http.Request) (status int)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onIssue = hook
+}
+
+// AllowIssues gives the App the Issues permission, which it doesn't have at first.
+func (s *Server) AllowIssues() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.mayUseIssues = true
+}
+
+// AddIssue adds an open issue of another App, or of a person if appID is 0, and returns its number.
+func (s *Server) AddIssue(appID int, title, body string) (number int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	issue := Issue{Number: firstIssue + len(s.issues), Title: title, Body: body, State: "open"}
+	if appID != 0 {
+		issue.App = &app{appID}
+	}
+	s.issues = append(s.issues, issue)
+	return issue.Number
+}
+
+// SetIssueState closes or opens an issue, like a person can.
+func (s *Server) SetIssueState(number int, state string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.issues[number-firstIssue].State = state
+}
+
+// Issues returns all issues, whoever opened them.
+func (s *Server) Issues() []Issue {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.issues)
+}
+
+// OwnIssues returns the issues that the App opened.
+func (s *Server) OwnIssues() []Issue {
+	return slices.DeleteFunc(s.Issues(), func(issue Issue) bool { return issue.App == nil || strconv.Itoa(issue.App.ID) != AppID })
 }
 
 func (s *Server) hooked(on *func(*http.Request) int, next http.HandlerFunc) http.HandlerFunc {
@@ -683,6 +747,90 @@ func (s *Server) updateComment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	reply(w, http.StatusNotFound, map[string]string{"message": "Not Found"})
+}
+
+// withIssues refuses requests about issues without the permission.
+func (s *Server) withIssues(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		s.mu.Lock()
+		allowed := s.mayUseIssues
+		s.mu.Unlock()
+		if !allowed {
+			reply(w, http.StatusForbidden, map[string]string{"message": "Resource not accessible by integration"})
+			return
+		}
+		next(w, r)
+	}
+}
+
+// listIssues lists pull requests too, like GitHub does.
+func (s *Server) listIssues(w http.ResponseWriter, r *http.Request) {
+	type listed struct {
+		Issue
+		PullRequest *struct{} `json:"pull_request,omitempty"`
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	state := r.URL.Query().Get("state")
+	if state == "" {
+		state = "open"
+	}
+	var found []listed
+	for _, pull := range s.pulls {
+		if state != "closed" {
+			found = append(found, listed{Issue{Number: pull.Number, Title: pull.Title, State: pull.State}, &struct{}{}})
+		}
+	}
+	for _, issue := range s.issues {
+		if state == "all" || state == issue.State {
+			found = append(found, listed{issue, nil})
+		}
+	}
+	from, to := pageOf(r, len(found))
+	reply(w, http.StatusOK, append([]listed{}, found[from:to]...))
+}
+
+func (s *Server) createIssue(w http.ResponseWriter, r *http.Request) {
+	var issue Issue
+	if err := json.NewDecoder(r.Body).Decode(&issue); err != nil || !validIssue(issue) || issue.State != "" {
+		reply(w, http.StatusUnprocessableEntity, map[string]string{"message": "Validation Failed"})
+		return
+	}
+	id, _ := strconv.Atoi(AppID)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	issue.Number, issue.State, issue.App = firstIssue+len(s.issues), "open", &app{id}
+	s.issues = append(s.issues, issue)
+	if s.loseNext {
+		s.loseNext = false
+		panic(http.ErrAbortHandler)
+	}
+	reply(w, http.StatusCreated, issue)
+}
+
+// updateIssue lets an App change any issue, like GitHub does.
+func (s *Server) updateIssue(w http.ResponseWriter, r *http.Request) {
+	number, _ := strconv.Atoi(r.PathValue("number"))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	i := slices.IndexFunc(s.issues, func(issue Issue) bool { return issue.Number == number })
+	if i < 0 {
+		reply(w, http.StatusNotFound, map[string]string{"message": "Not Found"})
+		return
+	}
+	// What isn't in the request stays.
+	changed := s.issues[i]
+	if err := json.NewDecoder(r.Body).Decode(&changed); err != nil || !validIssue(changed) || changed.State != "open" && changed.State != "closed" {
+		reply(w, http.StatusUnprocessableEntity, map[string]string{"message": "Validation Failed"})
+		return
+	}
+	changed.Number, changed.App = number, s.issues[i].App
+	s.issues[i] = changed
+	reply(w, http.StatusOK, changed)
+}
+
+func validIssue(issue Issue) bool {
+	return issue.Title != "" && len(issue.Title) <= 256 && len(issue.Body) <= 65536
 }
 
 // readComment reads a comment's text from a request and refuses what GitHub would refuse.

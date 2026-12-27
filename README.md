@@ -339,6 +339,23 @@ Nothing in the UI can change anything. The pages also work without JavaScript.
   - After a state that may not have been saved, nothing is applied until you have
     [recovered it](#recovering-a-state) in the server's container and run `gruntled unblock` there. The commit that lost the state
     isn't applied again, only the next one. The UI shows the block, and the metric `gruntled_apply_blocked` is 1.
+- `GRUNTLED_APPLY_SCHEDULE`, such as `0 4 * * *`, applies the newest commit at fixed times, even if nothing has changed. **Leave it off for now** too,
+  for the same reason. It also works without `GRUNTLED_APPLY_ON_PUSH`.
+  - It applies a commit again after all attempts have failed, but never one that may have lost a state.
+  - A single apply that takes longer than `GRUNTLED_RUN_TIMEOUT` stops scheduled applies until the next push. The metric
+    `gruntled_apply_gave_up` is 1 then.
+  - While applies are blocked, a scheduled apply waits. So `gruntled unblock` can start an apply right away.
+  - A time that passes while the server isn't running is skipped. One that passes while it is busy or GitHub is down is made up for once.
+- `GRUNTLED_DRIFT_SCHEDULE`, such as `0 */6 * * *`, checks for drift at fixed times. Both schedules are in the time zone of `TZ`, or UTC.
+  - It compares with what the server applied last, so new commits don't count as drift. If the server applies nothing, it always compares with the
+    newest commit, so a change that is merged but not applied yet shows up as drift.
+  - If the last apply didn't succeed, the result is "not converged", and nothing is checked until an apply succeeds.
+  - The metric `gruntled_drift_state` has the result.
+  - `GRUNTLED_DRIFT_ISSUE=true` also keeps one GitHub issue about it. The App needs the permission to write issues for that. Only a check
+    that covers every unit and finds nothing closes the issue.
+- `GRUNTLED_HEARTBEAT_URL` is called after each poll that worked, so that an outside service notices when the server or its whole machine is
+  down. The address is never logged.
+- [`examples/prometheus-alerts.yml`](examples/prometheus-alerts.yml) has alert rules for all of this.
 - `GRUNTLED_RETAIN_APPLIES` (`90d`) and `GRUNTLED_RETAIN_RUNS` (`30d`) say how long applies and other runs are kept. The last run of
   each kind with each result always stays, and so does that of each open pull request. So does an apply that never said how it
   ended, because someone may be running it with `gruntled apply`.
@@ -351,6 +368,7 @@ test/level1.sh   # builds the image and tests it against test/project, needs onl
 test/level2.sh   # the same tests and a few more, with encrypted state in an S3 container
 test/level3.sh   # runs the image as a server against a fake GitHub
 test/check.sh    # checks test/project itself, without gruntled
+test/alerts.sh   # tests the example alert rules
 ```
 
 After changing the UI's templates or styles, run `internal/ui/build-css.sh` and commit the stylesheet. It downloads Tailwind's

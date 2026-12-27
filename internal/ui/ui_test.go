@@ -98,6 +98,32 @@ func TestOverviewWhenApplyFailed(t *testing.T) {
 	without(t, page, "match the code")
 }
 
+// The result of an older check must not stand for what is there after an apply that never said how it ended.
+func TestOverviewWhenNotConverged(t *testing.T) {
+	r := newResults(t)
+	r.save(t, savedRun{kind: "apply", status: "succeeded", start: at(26, 8, 0), units: []unit{{name: "app", status: "applied", counts: counts{}}}})
+	r.save(t, savedRun{kind: "drift", status: "succeeded", start: at(26, 9, 0), units: []unit{{name: "app", status: "no_changes"}}})
+	r.serverStatus(t, now, nil, "not_converged_since", at(26, 10, 0).UTC(), "next_drift_check", at(26, 22, 24).UTC())
+	page := r.get(t, "/", 200)
+	inOrder(t, page, "The last apply didn’t succeed", "An apply that started today at 10:00 didn’t succeed, so nobody knows whether the infrastructure matches the code. "+
+		"Drift isn’t checked until an apply succeeds.")
+	without(t, page, "match the code", "Drift hasn’t been checked")
+
+	r.save(t, savedRun{kind: "apply", status: "failed", start: at(26, 10, 0), units: []unit{{name: "app", status: "failed", err: "Error: no"}}})
+	inOrder(t, r.get(t, "/", 200), "Apply failed in app", "Needs attention", "Infrastructure and code may differ until an apply succeeds. Drift isn’t checked until then.")
+
+	// The server saves its status only when it polls.
+	r.save(t, savedRun{kind: "apply", status: "succeeded", start: at(26, 11, 0), units: []unit{{name: "app", status: "applied", counts: counts{}}}})
+	inOrder(t, r.get(t, "/", 200), "The last apply succeeded", "Drift hasn’t been checked since. The next drift check is at 22:24.")
+}
+
+func TestOverviewWhenADriftCheckIsLate(t *testing.T) {
+	r := newResults(t)
+	r.save(t, savedRun{kind: "drift", status: "succeeded", start: at(26, 9, 0), units: []unit{{name: "app", status: "no_changes"}}})
+	r.serverStatus(t, now, nil, "next_drift_check", at(26, 10, 0).UTC())
+	inOrder(t, r.get(t, "/", 200), "Last checked today at 09:00. Another drift check has been due since 10:00.")
+}
+
 func TestOverviewWhenBlocked(t *testing.T) {
 	r, _, _ := mocks(t)
 	r.serverStatus(t, now, nil, "blocked", map[string]any{"since": at(25, 20, 52).UTC(), "units": []string{"mikrotik/switch-crs310"}})

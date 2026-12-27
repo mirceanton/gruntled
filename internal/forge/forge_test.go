@@ -192,3 +192,21 @@ func TestConclusion(t *testing.T) {
 		}
 	}
 }
+
+func TestDriftWithoutUnits(t *testing.T) {
+	for _, test := range []struct {
+		why         result.NotPlanned
+		title, text string
+	}{
+		{"", "The drift check failed", "Nothing is known about its units.\n\nDetails: https://example.invalid/runs/1\n"},
+		{result.NotConverged, "Drift wasn't checked, because the last apply didn't succeed", whyUnplanned[result.NotConverged].text + "\n"},
+	} {
+		summary := result.PublicSummary{Kind: result.KindDrift, Result: result.Incomplete, Risk: result.High, NotPlanned: test.why}
+		if got := title(summary); got != test.title {
+			t.Errorf("got title %q", got)
+		}
+		if got := text(summary, "https://example.invalid/runs/1"); got != test.text {
+			t.Errorf("got text\n%s", got)
+		}
+	}
+}

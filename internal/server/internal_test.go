@@ -194,6 +194,14 @@ func (s *simulation) UpsertComment(_ context.Context, summary result.PublicSumma
 	return true, nil
 }
 
+func (s *simulation) UpsertDriftIssue(context.Context, result.PublicSummary) error {
+	return errors.New("not in this simulation")
+}
+
+func (s *simulation) CloseDriftIssue(context.Context) error {
+	return errors.New("not in this simulation")
+}
+
 // listed returns when the server has listed pull requests. Unlike the fields, it can be used while the server runs.
 func (s *simulation) listed() []time.Duration {
 	s.mu.Lock()
