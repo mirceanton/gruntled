@@ -9,6 +9,9 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
+
+	"github.com/mirceanton/gruntled/internal/store"
 )
 
 // answersFile is in the state directory. It holds what no run can: a run belongs to one commit, but a pull request keeps
@@ -17,11 +20,15 @@ const answersFile = "pull-requests.json"
 
 // answers remembers what open pull requests were told, even after a restart. It is safe for concurrent use.
 type answers struct {
-	file string
+	dir string
+	// shortest is the first wait between two attempts to plan a commit.
+	shortest time.Duration
 
-	// mu protects saved.
+	// mu protects saved and unsaved.
 	mu    sync.Mutex
 	saved map[int]answered
+	// unsaved means that the file lacks something that is in saved.
+	unsaved bool
 }
 
 // answered is what is known about one pull request. Each part names the commit that it is about, because they are written at
@@ -35,6 +42,8 @@ type answered struct {
 	NoComment bool `json:"no_comment,omitempty"`
 	// Unchanged is a commit that changes no infrastructure files.
 	Unchanged unchanged `json:"unchanged,omitzero"`
+	// Attempts is about the attempts to plan the newest commit, while that has no result.
+	Attempts attempts `json:"attempts,omitzero"`
 }
 
 // shown is an answer that GitHub has.
@@ -58,9 +67,9 @@ type savedAnswers struct {
 
 // loadAnswers reads what an earlier server saved. After an error, the result can still be used. The answers are then posted
 // again, which updates the old ones.
-func loadAnswers(stateDir string) (*answers, error) {
-	a := &answers{file: filepath.Join(stateDir, answersFile), saved: map[int]answered{}}
-	data, err := os.ReadFile(a.file)
+func loadAnswers(stateDir string, shortest time.Duration) (*answers, error) {
+	a := &answers{dir: stateDir, shortest: shortest, saved: map[int]answered{}}
+	data, err := os.ReadFile(filepath.Join(stateDir, answersFile))
 	if errors.Is(err, fs.ErrNotExist) {
 		return a, nil
 	}
@@ -93,7 +102,7 @@ func (a *answers) update(number int, change func(*answered)) error {
 	defer a.mu.Unlock()
 	known := a.saved[number]
 	change(&known)
-	if known == a.saved[number] {
+	if known == a.saved[number] && !a.unsaved {
 		return nil
 	}
 	a.saved[number] = known
@@ -106,29 +115,15 @@ func (a *answers) keep(open map[int]bool) error {
 	defer a.mu.Unlock()
 	before := len(a.saved)
 	maps.DeleteFunc(a.saved, func(number int, _ answered) bool { return !open[number] })
-	if len(a.saved) == before {
+	if len(a.saved) == before && !a.unsaved {
 		return nil
 	}
 	return a.save()
 }
 
-// save replaces the file whole, so a server that is killed leaves the old or the new one.
+// save replaces the file. It needs a.mu to be held.
 func (a *answers) save() error {
-	data, err := json.MarshalIndent(savedAnswers{1, a.saved}, "", "  ")
-	if err != nil {
-		return err
-	}
-	temporary := a.file + ".tmp"
-	file, err := os.OpenFile(temporary, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
-	if err != nil {
-		return err
-	}
-	_, err = file.Write(append(data, '\n'))
-	if err == nil {
-		err = file.Sync()
-	}
-	if err = errors.Join(err, file.Close()); err != nil {
-		return err
-	}
-	return os.Rename(temporary, a.file)
+	err := store.SaveJSON(a.dir, answersFile, savedAnswers{1, a.saved})
+	a.unsaved = err != nil
+	return err
 }

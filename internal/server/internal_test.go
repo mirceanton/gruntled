@@ -25,7 +25,7 @@ import (
 func TestUnknownKindsAreRefused(t *testing.T) {
 	for _, kind := range []queue.Kind{queue.Apply, queue.Drift, 99} {
 		var log bytes.Buffer
-		s := &server{log: slog.New(slog.NewTextHandler(&log, nil)), retries: newRetries(time.Minute)}
+		s := &server{log: slog.New(slog.NewTextHandler(&log, nil))}
 		s.config.workDir, s.config.run.Results = t.TempDir(), t.TempDir()
 		s.config.secretsDir = t.TempDir()
 		s.do(t.Context(), queue.Item{Kind: kind})
@@ -306,6 +306,25 @@ func TestOutdatedResultIsNotPosted(t *testing.T) {
 	})
 }
 
+// Nobody lists pull requests before a post about a fork, so only the post itself can notice that GitHub is gone.
+func TestOutageStopsPostsToForks(t *testing.T) {
+	simulate(t, func(t *testing.T, s *simulation) {
+		for number := range 5 {
+			s.open = append(s.open, forge.PullRequest{Number: number + 1, Head: strings.Repeat(fmt.Sprint(number+1), 40), Base: "main", Fork: true})
+		}
+		s.post = func(string) error { return forge.ErrUnavailable }
+		s.runFor(t, 30*time.Second)
+		sleep(time.Minute)
+		posts := 0
+		for _, pr := range s.open {
+			posts += len(s.posted(pr.Head))
+		}
+		if posts != 1 {
+			t.Errorf("GitHub got %d requests during an outage, want 1", posts)
+		}
+	})
+}
+
 // The next poll hands the result over again. The list says nothing about it, so it doesn't have to wait longer.
 func TestListThatFailsDuringPosting(t *testing.T) {
 	simulate(t, func(t *testing.T, s *simulation) {
@@ -342,7 +361,9 @@ func TestCommitIsNotPlannedAgain(t *testing.T) {
 				t.Fatal(err)
 			}
 		} else {
-			s.retries.postpone(pr, true)
+			if err := s.answers.failAttempt(pr, true); err != nil {
+				t.Fatal(err)
+			}
 		}
 		s.do(t.Context(), queue.Item{Kind: queue.Plan, PR: pr.Number, Commit: pr.Head})
 		if log.Len() > 0 {

@@ -1442,11 +1442,28 @@ func TestProblemsDuringAPlan(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				if check := e.check(t, commit); check.Conclusion != want {
-					t.Errorf("got %s, want %s", check.Conclusion, want)
+				check := e.check(t, commit)
+				if check.Conclusion != want || (check.Output.Title == "Gave up") != lasting {
+					t.Errorf("got %s, want %s: %+v", check.Conclusion, want, check)
+				}
+				if lasting && !strings.HasPrefix(check.Output.Summary, "gruntled gave up after 5 attempts, so nothing was planned. Push a new commit to try again.\n\nDetails: ") {
+					t.Errorf("the check says something else:\n%s", check.Output.Summary)
+				}
+				if attempts := strings.Count(e.log.String(), "msg=planning"); lasting && attempts != 5 {
+					t.Errorf("got %d attempts, want 5", attempts)
 				}
 				if runs := e.runs(t); len(runs) != 1 {
 					t.Errorf("got runs %v, want one", runs)
+				}
+				// The run belongs to the last attempt, whose log tells the owner what went wrong.
+				logs, err := filepath.Glob(filepath.Join(filepath.Dir(e.work), "results", "runs", "*", "private", "log.txt"))
+				if err != nil || len(logs) == 0 {
+					t.Errorf("the run has no log: %v", err)
+				}
+				for _, file := range logs {
+					if data, err := os.ReadFile(file); err != nil || strings.Contains(string(data), "The server stopped") {
+						t.Errorf("%s: %v\n%s", file, err, data)
+					}
 				}
 			})
 		}

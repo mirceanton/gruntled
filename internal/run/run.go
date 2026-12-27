@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"time"
@@ -32,6 +33,9 @@ type Config struct {
 	// Excuse is asked about a run that is about to fail, with its error if there is one. If it returns an error, something
 	// other than the project is to blame, so the run is deleted and that error is returned. It can be nil.
 	Excuse func(error) error
+	// LastAttempt means that the run isn't tried again, so what Excuse returns doesn't delete it. The run then says that
+	// gruntled gave up.
+	LastAttempt bool
 }
 
 // start records a new run.
@@ -122,7 +126,15 @@ func Execute(ctx context.Context, config Config, kind result.Kind) (*Outcome, er
 	}
 	if outcome.Status == store.Failed && config.Excuse != nil && !tooLong {
 		if problem := config.Excuse(err); problem != nil {
-			return nil, errors.Join(problem, err, saved.Discard())
+			if !config.LastAttempt {
+				return nil, errors.Join(problem, err, saved.Discard())
+			}
+			// Its private files stay, but what is known about the units isn't their fault.
+			outcome.Summary = result.Summarise(saved.ID, kind, saved.PR(), saved.Commit(), tools, nil)
+			outcome.Summary.NotPlanned = result.GaveUp
+			saved.SetNotPlanned(result.GaveUp)
+			saved.SetRemovedUnits(nil)
+			err = errors.Join(problem, err, saved.SaveResults(units, outcome.Summary))
 		}
 	}
 	if err := errors.Join(err, saved.Finish(outcome.Status, time.Now())); err != nil {
@@ -154,7 +166,12 @@ func planAll(ctx context.Context, config Config, saved *store.Run) (units []terr
 		if err != nil {
 			fmt.Fprintln(log, err)
 		}
-		text, readErr := os.ReadFile(log.Name())
+		// Not by its name, because what ran could have put something else there.
+		_, readErr := log.Seek(0, io.SeekStart)
+		var text []byte
+		if readErr == nil {
+			text, readErr = io.ReadAll(log)
+		}
 		if readErr == nil {
 			readErr = saved.SaveLog(text)
 		}

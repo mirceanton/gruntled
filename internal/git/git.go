@@ -2,7 +2,6 @@
 package git
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -219,12 +218,13 @@ func CheckOutMerged(ctx context.Context, dir, checkout, branch, commit string) e
 
 // fits reports whether the files of a commit fit on the volume that holds dir, or true if it can't tell.
 func fits(ctx context.Context, dir, commit string) bool {
-	files, err := run(ctx, dir, "ls-tree", "-r", "-l", "-z", commit)
+	free, err := disk.Free(dir)
 	if err != nil {
 		return true
 	}
-	var needed uint64
-	for file := range strings.SplitSeq(files, "\x00") {
+	needed := uint64(disk.Low)
+	full := errors.New("full")
+	err = eachRecord(command(ctx, dir, "ls-tree", "-r", "-l", "-z", commit), 0, func(file string) error {
 		// Each is "<mode> <type> <hash> <size>", a tab and the name.
 		attributes, _, _ := strings.Cut(file, "\t")
 		if fields := strings.Fields(attributes); len(fields) == 4 {
@@ -234,14 +234,19 @@ func fits(ctx context.Context, dir, commit string) bool {
 				needed += (size/block + 1) * block
 			}
 		}
-	}
-	free, err := disk.Free(dir)
-	return err != nil || needed+disk.Low <= free
+		if needed > free {
+			return full
+		}
+		return nil
+	})
+	return !errors.Is(err, full)
 }
 
 // mergeTree merges commit into branch and returns the tree of the result.
 func mergeTree(ctx context.Context, dir, branch, commit string) (string, error) {
-	tree, err := run(ctx, dir, "merge-tree", "--write-tree", "--messages", branch, commit)
+	var stdout start
+	err := outputTo(command(ctx, dir, "merge-tree", "--write-tree", "--messages", branch, commit), &stdout)
+	tree := strings.TrimSpace(stdout.String())
 	var exit *exec.ExitError
 	if errors.As(err, &exit) && exit.ExitCode() == 1 {
 		return "", &UnusableError{Reason: "merge conflict", Details: tree, Conflict: true}
@@ -266,6 +271,9 @@ func checkOutMerged(ctx context.Context, dir, checkout, branch, commit string) e
 		return err
 	}
 	// git would refuse to replace a checkout that was killed halfway, so forget every earlier one.
+	if err := disk.Empty(ctx, checkout); err != nil {
+		return err
+	}
 	if err := errors.Join(disk.RemoveAll(checkout), os.RemoveAll(filepath.Join(dir, "worktrees"))); err != nil {
 		return err
 	}
@@ -288,16 +296,4 @@ func command(ctx context.Context, dir string, args ...string) *exec.Cmd {
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM) }
 	cmd.WaitDelay = stopGrace
 	return cmd
-}
-
-// output runs a command and returns what it prints. The error includes what it wrote to stderr, so it is private.
-func output(cmd *exec.Cmd) (string, error) {
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	err := process.Run(cmd)
-	text := strings.TrimSpace(stdout.String())
-	if err != nil {
-		return text, fmt.Errorf("git: %w: %s", err, bytes.TrimSpace(stderr.Bytes()))
-	}
-	return text, nil
 }

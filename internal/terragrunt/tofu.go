@@ -115,7 +115,7 @@ func recordCheck(plans string, args []string) error {
 
 // planCheck returns an error unless the saved plan in file is known to be full.
 func planCheck(file string) error {
-	problem, err := os.ReadFile(file + checkSuffix)
+	problem, err := readFile(file + checkSuffix)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 		return errors.New("the plan may not cover the whole unit: OpenTofu's arguments were not seen")

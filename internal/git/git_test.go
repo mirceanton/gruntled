@@ -2,6 +2,7 @@ package git
 
 import (
 	"errors"
+	"fmt"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/mirceanton/gruntled/internal/disk"
 )
 
 func TestCommit(t *testing.T) {
@@ -186,5 +189,83 @@ func TestCompareMerged(t *testing.T) {
 	var unusable *UnusableError
 	if _, err := CompareMerged(t.Context(), dir, "main", head); !errors.As(err, &unusable) || !unusable.Conflict {
 		t.Errorf("got error %v, want a conflict", err)
+	}
+}
+
+// bareRepo returns a function that runs git in a new repo with an empty main branch, and one that commits a tree on top of it.
+func bareRepo(t *testing.T) (dir string, git func(stdin string, args ...string) string, commit func(tree string) string) {
+	t.Helper()
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	dir = t.TempDir()
+	git = func(stdin string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", dir, "-c", "user.name=test", "-c", "user.email=test@example.invalid"}, args...)...)
+		cmd.Stdin = strings.NewReader(stdin)
+		output, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, output)
+		}
+		return strings.TrimSpace(string(output))
+	}
+	git("", "init", "--quiet", "--bare", "--initial-branch=main")
+	base := git("", "commit-tree", "-m", "test", git("", "mktree"))
+	git("", "update-ref", "refs/heads/main", base)
+	return dir, git, func(tree string) string { t.Helper(); return git("", "commit-tree", "-m", "test", "-p", base, tree) }
+}
+
+func TestLinksThatCannotBeFollowed(t *testing.T) {
+	dir, git, commit := bareRepo(t)
+	link := func(target, name string) string {
+		return "120000 blob " + git(target, "hash-object", "-w", "--stdin") + "\t" + name + "\n"
+	}
+	longest := strings.Repeat("a", 4096)
+	tree := git(link(longest, "longest")+link(longest+"a", "too-long")+link("a\x00b", "nul")+link("", "empty")+link("a", "one")+link("a", "two"), "mktree")
+	changes, err := CompareMerged(t.Context(), dir, "main", commit(tree))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{"longest": longest, "too-long": "", "nul": "", "empty": "", "one": "a", "two": "a"}
+	if !maps.Equal(changes.Links, want) || changes.Incomplete || len(changes.Files) != len(want) {
+		t.Errorf("got %+v", changes)
+	}
+	// None can be read at all.
+	if changes, err = CompareMerged(t.Context(), dir, "main", commit(git(link(longest+"a", "too-long"), "mktree"))); err != nil || len(changes.Links) != 1 {
+		t.Errorf("got %+v, %v", changes, err)
+	}
+}
+
+// A few objects describe more files than anything could hold, or targets that are long together.
+func TestTooManyFiles(t *testing.T) {
+	old := outputLimit
+	outputLimit = 1 << 20
+	t.Cleanup(func() { outputLimit = old })
+	dir, git, commit := bareRepo(t)
+	object, kind := git("", "hash-object", "-w", "--stdin"), "100644 blob "
+	for range 8 {
+		var entries strings.Builder
+		for n := range 50 {
+			fmt.Fprintf(&entries, "%s%s\t%02d\n", kind, object, n)
+		}
+		object, kind = git(entries.String(), "mktree"), "040000 tree "
+	}
+	var targets strings.Builder
+	for n := range 300 {
+		fmt.Fprintf(&targets, "120000 blob %s\t%03d\n", git(fmt.Sprintf("%04096d", n), "hash-object", "-w", "--stdin"), n)
+	}
+	for name, tree := range map[string]string{"files": object, "targets": git(targets.String(), "mktree")} {
+		began := time.Now()
+		changes, err := CompareMerged(t.Context(), dir, "main", commit(tree))
+		if err != nil || !changes.Incomplete {
+			t.Errorf("%s: got %+v, %v", name, changes, err)
+		}
+		if took := time.Since(began); took > 10*time.Second {
+			t.Errorf("%s: it took %v", name, took)
+		}
+	}
+	free := disk.Free
+	disk.Free = func(string) (uint64, error) { return 100 << 20, nil }
+	t.Cleanup(func() { disk.Free = free })
+	if fits(t.Context(), dir, commit(object)) {
+		t.Error("more files than any disk can hold fit")
 	}
 }

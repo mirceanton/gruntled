@@ -34,7 +34,12 @@ const (
 	NoInfrastructureChanges NotPlanned = "no_infrastructure_changes"
 	// MergeConflict means that the pull request can't be merged into the branch that it targets.
 	MergeConflict NotPlanned = "merge_conflict"
+	// GaveUp means that every attempt to plan the commit failed, or never ended, for a reason that isn't certain.
+	GaveUp NotPlanned = "gave_up"
 )
+
+// MaxAttempts is how often one commit is tried before GaveUp.
+const MaxAttempts = 5
 
 // PublicUnit is one unit in a PublicSummary.
 type PublicUnit struct {

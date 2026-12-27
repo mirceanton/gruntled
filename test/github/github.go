@@ -207,7 +207,7 @@ func (s *Server) StallGit(stalled bool) {
 	s.stalled = stalled
 }
 
-// LoseNextAnswer makes the connection break after the next check or comment has been created, but before the answer.
+// LoseNextAnswer makes the connection break after the next check or comment has been created, or a comment has been changed, but before the answer.
 func (s *Server) LoseNextAnswer() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -269,6 +269,25 @@ func (s *Server) PushFile(t testing.TB, name string) string {
 	s.git(t, "add", ".")
 	empty := strings.TrimSpace(s.git(t, "hash-object", "-w", os.DevNull))
 	s.git(t, "update-index", "--add", "--cacheinfo", "100644,"+empty+","+name)
+	s.git(t, "commit", "--quiet", "--message", "test")
+	s.git(t, "push", "--quiet", "--force", "origin", "HEAD")
+	return strings.TrimSpace(s.git(t, "rev-parse", "HEAD"))
+}
+
+// PushLinks commits symbolic links that all have the same target, and pushes them, even if no file system can hold them.
+func (s *Server) PushLinks(t testing.TB, target []byte, names ...string) string {
+	t.Helper()
+	file := filepath.Join(t.TempDir(), "target")
+	if err := os.WriteFile(file, target, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s.git(t, "add", ".")
+	hash := strings.TrimSpace(s.git(t, "hash-object", "-w", "--no-filters", file))
+	args := []string{"update-index", "--add"}
+	for _, name := range names {
+		args = append(args, "--cacheinfo", "120000,"+hash+","+name)
+	}
+	s.git(t, args...)
 	s.git(t, "commit", "--quiet", "--message", "test")
 	s.git(t, "push", "--quiet", "--force", "origin", "HEAD")
 	return strings.TrimSpace(s.git(t, "rev-parse", "HEAD"))
@@ -635,6 +654,10 @@ func (s *Server) updateComment(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.comments[i].Body = body
+		if s.loseNext {
+			s.loseNext = false
+			panic(http.ErrAbortHandler)
+		}
 		reply(w, http.StatusOK, s.comments[i])
 		return
 	}

@@ -326,7 +326,7 @@ func (e reportEntry) errorText() string {
 // readReport returns the entry of each unit in a report, or nothing if the report is missing or invalid.
 func readReport(path string) map[string]reportEntry {
 	entries := make(map[string]reportEntry)
-	data, err := os.ReadFile(path)
+	data, err := readFile(path)
 	if err != nil {
 		return entries
 	}
@@ -343,9 +343,21 @@ func readReport(path string) map[string]reportEntry {
 	return entries
 }
 
+// readFile is os.ReadFile for files in scratch, where a project's code can write too. Reading a pipe would never end.
+func readFile(path string) ([]byte, error) {
+	info, err := os.Lstat(path)
+	if err == nil && !info.Mode().IsRegular() {
+		err = errors.New("not a file")
+	}
+	if err != nil {
+		return nil, err
+	}
+	return os.ReadFile(path)
+}
+
 // readPlan returns nil if the plan JSON is missing or invalid.
 func readPlan(path string) *Plan {
-	data, err := os.ReadFile(path)
+	data, err := readFile(path)
 	if err != nil {
 		return nil
 	}

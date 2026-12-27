@@ -176,7 +176,7 @@ func TestOutcome(t *testing.T) {
 	}
 }
 
-// Only a run that failed can have found a merge conflict. A reason that this version doesn't know isn't shown as one.
+// Only a run that failed can say why nothing was planned. A reason that this version doesn't know isn't shown as one.
 func TestNotPlanned(t *testing.T) {
 	for _, test := range []struct {
 		status store.Status
@@ -185,6 +185,7 @@ func TestNotPlanned(t *testing.T) {
 		usable bool
 	}{
 		{store.Failed, result.MergeConflict, store.DidFail, true},
+		{store.Failed, result.GaveUp, store.DidFail, true},
 		{store.Failed, "new", store.DidFail, false},
 		{store.Succeeded, result.MergeConflict, store.Unknown, false},
 	} {

@@ -209,8 +209,8 @@ func (v *view) riskyPlan(run *store.SavedRun) *attention {
 	}
 	if !run.Outcome().Successful() {
 		item.Title, item.Text, item.Button = pr+" has no complete plan", v.incomplete(run), "View run"
-		if run.NotPlanned == result.MergeConflict {
-			item.Title = pr + " has a merge conflict"
+		if why := notPlanned[run.NotPlanned]; why.title != "" {
+			item.Title = pr + " " + why.attention
 		}
 		item.Preview = firstError(run)
 		return item

@@ -2,6 +2,7 @@
 package disk
 
 import (
+	"context"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -23,6 +24,17 @@ var Free = func(dir string) (uint64, error) {
 		return 0, nil
 	}
 	return stat.Bavail * uint64(stat.Bsize), nil
+}
+
+// Empty deletes the files in a directory, which can take long if there are many. It stops when ctx ends, which is the only
+// error it returns.
+func Empty(ctx context.Context, path string) error {
+	return filepath.WalkDir(path, func(path string, entry fs.DirEntry, _ error) error {
+		if ctx.Err() == nil && entry != nil && !entry.IsDir() {
+			_ = os.Remove(path)
+		}
+		return ctx.Err()
+	})
 }
 
 // RemoveAll deletes a directory and everything in it, like os.RemoveAll, but also when directories in it are read-only.

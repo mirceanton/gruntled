@@ -85,8 +85,8 @@ func (v *view) gitHubURL(run *store.SavedRun) string {
 func (v *view) incomplete(run *store.SavedRun) string {
 	switch run.Outcome() {
 	case store.DidFail:
-		if run.NotPlanned == result.MergeConflict {
-			return "The pull request conflicts with the branch it targets, so nothing was planned."
+		if why := notPlanned[run.NotPlanned]; why.text != "" {
+			return why.text
 		}
 	case store.WasInterrupted:
 		if run.Kind == result.KindApply {
@@ -196,8 +196,8 @@ func (v *view) headline(run *store.SavedRun) statusCard {
 			store.Unknown: "has no known result"}[run.Outcome()]
 		if run.PR != 0 {
 			card.Lead = "The plan " + word + ":"
-			if run.NotPlanned == result.MergeConflict {
-				card.Lead = "Merge conflict:"
+			if why := notPlanned[run.NotPlanned]; why.title != "" {
+				card.Lead = why.title + ":"
 			}
 		} else {
 			card.Title = what + " " + word

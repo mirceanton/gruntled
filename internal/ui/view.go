@@ -186,10 +186,17 @@ func kindIcon(run *store.SavedRun) string {
 	return "git-pull-request"
 }
 
+// notPlanned says why a run that failed planned nothing. attention is what the overview says about its pull request.
+var notPlanned = map[result.NotPlanned]struct{ title, attention, text string }{
+	result.MergeConflict: {"Merge conflict", "has a merge conflict", "The pull request conflicts with the branch it targets, so nothing was planned."},
+	result.GaveUp: {"Gave up", "couldn’t be planned", fmt.Sprintf(
+		"gruntled gave up after %d attempts. A new commit is tried again. The log and the earlier runs may say why.", result.MaxAttempts)},
+}
+
 func resultBadge(run *store.SavedRun) badge {
 	outcome := string(run.Outcome())
-	if run.NotPlanned == result.MergeConflict {
-		outcome = "Merge conflict"
+	if why := notPlanned[run.NotPlanned]; why.title != "" {
+		outcome = why.title
 	}
 	switch run.Outcome() {
 	case store.Planned:

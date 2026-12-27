@@ -2,10 +2,11 @@ package server
 
 import (
 	"context"
-	"errors"
+	"fmt"
 	"maps"
 	"path"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -18,19 +19,8 @@ func parseInfraPaths(value, workingDir string) ([]string, error) {
 	patterns := []string{literal(filepath.ToSlash(workingDir)) + "/**"}
 	for pattern := range strings.SplitSeq(value, ",") {
 		pattern = strings.TrimSpace(pattern)
-		if pattern == "" || pattern == "." || path.IsAbs(pattern) || path.Clean(pattern) != pattern || strings.HasPrefix(pattern, "../") {
-			return nil, errors.New("GRUNTLED_INFRA_PATHS must be a list such as root.hcl,infrastructure/**, relative to the root of the repo")
-		}
-		if strings.HasPrefix(pattern, "!") || strings.ContainsAny(pattern, "{}") {
-			return nil, errors.New("GRUNTLED_INFRA_PATHS can't leave out paths with ! or list alternatives in braces. Write each path on its own")
-		}
-		for part := range strings.SplitSeq(pattern, "/") {
-			if part != "**" && strings.Contains(part, "**") {
-				return nil, errors.New("GRUNTLED_INFRA_PATHS can use ** only between slashes, such as modules/**/*.tf")
-			}
-			if _, err := path.Match(part, ""); err != nil {
-				return nil, errors.New("GRUNTLED_INFRA_PATHS has an invalid pattern. A range in square brackets can't contain a comma or a slash")
-			}
+		if problem := patternProblem(pattern); problem != "" {
+			return nil, fmt.Errorf("GRUNTLED_INFRA_PATHS contains %q, but %s", pattern, problem)
 		}
 		if !slices.Contains(patterns, pattern) {
 			patterns = append(patterns, pattern)
@@ -38,6 +28,39 @@ func parseInfraPaths(value, workingDir string) ([]string, error) {
 	}
 	return patterns, nil
 }
+
+// patternProblem returns why a pattern could never match, or nothing if it can.
+func patternProblem(pattern string) string {
+	switch {
+	case pattern == "":
+		return "every comma must be between two paths"
+	case path.IsAbs(pattern):
+		return "paths must be relative to the root of the repo"
+	case pattern == ".":
+		return "the whole repo is written as **"
+	case path.Clean(pattern) != pattern:
+		return fmt.Sprintf("this must be written as %q", path.Clean(pattern))
+	case pattern == ".." || strings.HasPrefix(pattern, "../"):
+		return "paths can't lead out of the repo"
+	case strings.HasPrefix(pattern, "!") || strings.ContainsAny(pattern, "{}"):
+		return "paths can't be left out with !, and alternatives in braces must be written as paths of their own"
+	}
+	for part := range strings.SplitSeq(pattern, "/") {
+		if part != "**" && strings.Contains(part, "**") {
+			return "** can only stand between slashes, such as in modules/**/*.tf"
+		}
+		if _, err := path.Match(part, ""); err != nil {
+			return "its square brackets are invalid. They can't contain a comma or a slash"
+		}
+		// What follows a backslash stands for itself.
+		if strings.Contains(escaped.ReplaceAllString(part, ""), "[!") {
+			return "square brackets that leave out characters start with [^ and not [!"
+		}
+	}
+	return ""
+}
+
+var escaped = regexp.MustCompile(`\\.`)
 
 // literal returns a pattern that matches only this path.
 func literal(file string) string {
@@ -84,8 +107,23 @@ func matches(pattern, file string, indirect bool) bool {
 	return read < len(parts) && reached[read] && !slices.Contains(parts[:read], "**")
 }
 
+// longestPath is the longest path that is looked at. No system that gruntled runs on can check out a longer one, and looking at
+// every directory on the way takes much longer for long paths.
+const longestPath = 4096
+
+// parent returns the directory that a clean, relative path is in. Unlike path.Dir, it doesn't read the whole path again.
+func parent(file string) string {
+	if end := strings.LastIndexByte(file, '/'); end >= 0 {
+		return file[:end]
+	}
+	return "."
+}
+
 // changesInfrastructure reports whether changes can affect a plan. In doubt, or if ctx ends first, it returns true.
 func changesInfrastructure(ctx context.Context, patterns []string, changes *git.Changes) bool {
+	if changes.Incomplete {
+		return true
+	}
 	belongs := func(file string, indirect bool) bool {
 		return slices.ContainsFunc(patterns, func(pattern string) bool { return matches(pattern, file, indirect) })
 	}
@@ -102,7 +140,7 @@ func changesInfrastructure(ctx context.Context, patterns []string, changes *git.
 		}
 	}
 	for _, link := range links {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || len(link) > longestPath {
 			return true
 		}
 		if belongs(link, true) {
@@ -116,9 +154,10 @@ func changesInfrastructure(ctx context.Context, patterns []string, changes *git.
 		link := waiting[len(waiting)-1]
 		waiting = waiting[:len(waiting)-1]
 		target := changes.Links[link]
-		joined := path.Join(path.Dir(link), target)
-		// Git knows nothing about files outside the repo, and .. after a link leads somewhere else than it seems.
-		if target != path.Clean(target) || path.IsAbs(target) || joined == "." || !filepath.IsLocal(joined) {
+		joined := path.Join(parent(link), target)
+		// Git knows nothing about files outside the repo, and .. after a link leads somewhere else than it seems. The target is
+		// empty if git couldn't follow the link either.
+		if target != path.Clean(target) || path.IsAbs(target) || joined == "." || len(joined) > longestPath || !filepath.IsLocal(joined) {
 			return true
 		}
 		if linked.covers(joined) {
@@ -126,9 +165,9 @@ func changesInfrastructure(ctx context.Context, patterns []string, changes *git.
 		}
 		linked.add(joined)
 		// The target can be a link, be behind one or contain some.
-		for parent := joined; parent != "."; parent = path.Dir(parent) {
-			if _, isLink := changes.Links[parent]; isLink {
-				follow(parent)
+		for dir := joined; dir != "."; dir = parent(dir) {
+			if _, isLink := changes.Links[dir]; isLink {
+				follow(dir)
 			}
 		}
 		first, _ := slices.BinarySearch(links, joined+"/")
@@ -141,7 +180,7 @@ func changesInfrastructure(ctx context.Context, patterns []string, changes *git.
 	}
 	for _, file := range changes.Files {
 		// Attributes can change the content of any other file when it is checked out.
-		if ctx.Err() != nil || path.Base(file.Path) == ".gitattributes" || belongs(file.Path, file.Indirect) || linked.touches(file.Path) {
+		if ctx.Err() != nil || len(file.Path) > longestPath || path.Base(file.Path) == ".gitattributes" || belongs(file.Path, file.Indirect) || linked.touches(file.Path) {
 			return true
 		}
 	}
@@ -159,14 +198,14 @@ func newPathSet() *pathSet { return &pathSet{map[string]bool{}, map[string]bool{
 
 func (s *pathSet) add(file string) {
 	s.paths[file] = true
-	for parent := path.Dir(file); parent != "." && !s.parents[parent]; parent = path.Dir(parent) {
-		s.parents[parent] = true
+	for dir := parent(file); dir != "." && !s.parents[dir]; dir = parent(dir) {
+		s.parents[dir] = true
 	}
 }
 
 // covers reports whether a path is in the set.
 func (s *pathSet) covers(file string) bool {
-	for ; file != "."; file = path.Dir(file) {
+	for ; file != "."; file = parent(file) {
 		if s.paths[file] {
 			return true
 		}
@@ -182,14 +221,17 @@ func (s *pathSet) touches(file string) bool { return s.parents[file] || s.covers
 func realDir(dir string, links map[string]string) string {
 	real := dir
 	for range 40 {
+		if len(real) > longestPath {
+			return dir
+		}
 		link := real
 		for link != "." && links[link] == "" {
-			link = path.Dir(link)
+			link = parent(link)
 		}
 		if link == "." {
 			return real
 		}
-		real = path.Join(path.Dir(link), links[link], strings.TrimPrefix(real, link))
+		real = path.Join(parent(link), links[link], strings.TrimPrefix(real, link))
 	}
 	return dir
 }

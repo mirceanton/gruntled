@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -124,11 +125,62 @@ func TestManyLinks(t *testing.T) {
 	}
 }
 
+// Whoever makes a path or a target long must not make the server slow, and what can't be followed can lead anywhere.
+func TestLongPaths(t *testing.T) {
+	long := strings.Repeat("a/", 500_000) + "b"
+	short := strings.Repeat("a/", 1000) + "b"
+	many := map[string]string{}
+	for n := range 2000 {
+		many[fmt.Sprintf("infrastructure/%06d", n)] = fmt.Sprintf("../%d/%s", n, short)
+	}
+	for name, test := range map[string]struct {
+		changes git.Changes
+		want    bool
+	}{
+		"target":          {git.Changes{Links: map[string]string{"infrastructure/x": long}}, true},
+		"link":            {git.Changes{Links: map[string]string{long: "x"}}, true},
+		"file":            {git.Changes{Files: []git.ChangedFile{{Path: long}}}, true},
+		"many targets":    {git.Changes{Links: many, Files: []git.ChangedFile{{Path: "README.md"}}}, false},
+		"incomplete":      {git.Changes{Incomplete: true}, true},
+		"not followed":    {git.Changes{Links: map[string]string{"infrastructure/x": ""}}, true},
+		"of no interest":  {git.Changes{Links: map[string]string{"docs/x": ""}}, false},
+		"working dir too": {git.Changes{Links: map[string]string{"infrastructure": long}}, true},
+	} {
+		began := time.Now()
+		if got := changesInfrastructure(t.Context(), []string{"infrastructure/**"}, &test.changes); got != test.want {
+			t.Errorf("%s: got %t, want %t", name, got, test.want)
+		}
+		_ = removedUnits("infrastructure", &test.changes)
+		if took := time.Since(began); took > 5*time.Second {
+			t.Errorf("%s: it took %v", name, took)
+		}
+	}
+}
+
+// Whoever wrote the setting has to find the mistake.
+func TestInfraPathsErrorNamesThePart(t *testing.T) {
+	for value, want := range map[string]string{
+		"root.hcl,modules/":        `contains "modules/", but this must be written as "modules"`,
+		"root.hcl,./modules/**":    `contains "./modules/**", but this must be written as "modules/**"`,
+		"root.hcl,":                `contains "", but every comma must be between two paths`,
+		"root.hcl,modules/[!a]/**": `contains "modules/[!a]/**", but square brackets that leave out characters start with [^`,
+	} {
+		if _, err := parseInfraPaths(value, "infrastructure"); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: got %v", value, err)
+		}
+	}
+	for _, value := range []string{"modules/[^a]/**", `modules/\[!a`} {
+		if _, err := parseInfraPaths(value, "infrastructure"); err != nil {
+			t.Errorf("%s: got %v", value, err)
+		}
+	}
+}
+
 func TestInvalidInfraPaths(t *testing.T) {
 	for _, value := range []string{
 		"", "a,,b", "/a", "../a", ".", "./a", "a/", "a/../b", "a[",
 		// These would match nothing, or not what they seem to.
-		"modules/[a/b]/**", "modules/{net,dns}/**", "modules/{net}/**", "modules/**.tf", "modules/a**", "!docs/**", "modules/[a,b]",
+		"modules/[a/b]/**", "modules/{net,dns}/**", "modules/{net}/**", "modules/**.tf", "modules/a**", "!docs/**", "modules/[a,b]", "modules/[!a]", "modules/x[!a]/**",
 	} {
 		if patterns, err := parseInfraPaths(value, "infrastructure"); err == nil {
 			t.Errorf("%q: got %v, want an error", value, patterns)

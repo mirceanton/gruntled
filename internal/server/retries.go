@@ -8,14 +8,9 @@ import (
 	"github.com/mirceanton/gruntled/internal/store"
 )
 
-const (
-	// maxWait is the longest wait between polls while GitHub is unavailable, and between attempts to plan a commit or to
-	// post its result.
-	maxWait = 15 * time.Minute
-	// maxAttempts is how many plans of a commit may fail for a reason that seems to have nothing to do with it. A commit
-	// can cause such failures too, for example by using up all memory, so it can't have more.
-	maxAttempts = 5
-)
+// maxWait is the longest wait between polls while GitHub is unavailable, and between attempts to plan a commit or to post
+// its result.
+const maxWait = 15 * time.Minute
 
 // longer returns the wait that follows another one: twice as long, up to maxWait. shortest is the first wait. If that is
 // longer than maxWait, every wait is.
@@ -37,8 +32,8 @@ type retries struct {
 type retry struct {
 	wait  time.Duration
 	after time.Time
-	// attempts counts the plans that failed after the commit was fetched.
-	attempts int
+	// never means that nothing is left to try.
+	never bool
 }
 
 func newRetries(shortest time.Duration) *retries {
@@ -49,7 +44,7 @@ func newRetries(shortest time.Duration) *retries {
 func (r *retries) due(pr store.PullRequest) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return !time.Now().Before(r.commits[pr].after)
+	return !r.commits[pr].never && !time.Now().Before(r.commits[pr].after)
 }
 
 // waited returns how long the last wait of a commit was, or 0 if nothing has failed yet.
@@ -59,24 +54,20 @@ func (r *retries) waited(pr store.PullRequest) time.Duration {
 	return r.commits[pr].wait
 }
 
-// lastAttempt reports whether the next failure counts against the pull request.
-func (r *retries) lastAttempt(pr store.PullRequest) bool {
+// settle makes sure that nothing is tried for a commit until it is forgotten.
+func (r *retries) settle(pr store.PullRequest) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.commits[pr].attempts+1 >= maxAttempts
+	r.commits[pr] = retry{never: true}
 }
 
-// postpone makes the next attempt wait longer than the last. counts says whether this attempt is one of
-// maxAttempts.
-func (r *retries) postpone(pr store.PullRequest, counts bool) {
+// postpone makes the next attempt wait longer than the last.
+func (r *retries) postpone(pr store.PullRequest) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	next := r.commits[pr]
 	next.wait = longer(next.wait, r.shortest)
 	next.after = time.Now().Add(next.wait)
-	if counts {
-		next.attempts++
-	}
 	r.commits[pr] = next
 }
 

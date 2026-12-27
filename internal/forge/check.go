@@ -31,6 +31,15 @@ var whyUnplanned = map[result.NotPlanned]unplanned{
 		conclusion: "failure", title: "Merge conflict", hasRun: true,
 		text: "This pull request conflicts with the branch it targets, so nothing was planned. Resolve the conflict and push the result.",
 	},
+	result.GaveUp: {
+		conclusion: "failure", title: "Gave up", hasRun: true,
+		text: fmt.Sprintf("gruntled gave up after %d attempts, so nothing was planned. Push a new commit to try again.", result.MaxAttempts),
+	},
+	// This only replaces a comment that is there from before the pull request got another target.
+	result.OtherBranch: {
+		conclusion: "neutral", title: "Not planned", quiet: true,
+		text: "This pull request targets a branch that gruntled doesn't apply, so there is nothing to plan.",
+	},
 }
 
 // explain returns what to say about a summary without units, or nil if it has some.

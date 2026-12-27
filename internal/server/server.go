@@ -34,8 +34,9 @@ type server struct {
 	queue  *queue.Queue
 	// answers remembers which answers were posted, as far as no run does.
 	answers *answers
-	// retries holds the commits that couldn't be planned yet.
-	retries *retries
+	// compares holds the commits that were compared while the server can't plan anything, because that is worth doing only
+	// once.
+	compares *retries
 	// posts holds the commits whose answers couldn't be posted yet, for each part of an answer.
 	posts map[part]*retries
 	// wake makes the next poll happen now.
@@ -100,15 +101,25 @@ func Run(ctx context.Context, log io.Writer) error {
 func newServer(config config, github forge.Forge, log *slog.Logger) *server {
 	s := &server{
 		config: config, forge: github, log: log,
-		retries: newRetries(config.pollInterval),
-		posts:   map[part]*retries{checkPart: newRetries(config.pollInterval), commentPart: newRetries(config.pollInterval)},
-		wake:    make(chan struct{}, 1), unposted: make(chan []posting, 1),
+		compares: newRetries(config.pollInterval),
+		posts:    map[part]*retries{checkPart: newRetries(config.pollInterval), commentPart: newRetries(config.pollInterval)},
+		wake:     make(chan struct{}, 1), unposted: make(chan []posting, 1),
 	}
 	var err error
-	if s.answers, err = loadAnswers(config.stateDir); err != nil {
+	if s.answers, err = loadAnswers(config.stateDir, config.pollInterval); err != nil {
 		s.report("answers may be posted again", reason.Wrap("a file in GRUNTLED_STATE_DIR can't be read", err))
 	}
-	s.queue = queue.New(s.do)
+	crashed, err := s.answers.endCrashed()
+	for _, pr := range crashed {
+		s.log.Warn("the server stopped during an attempt to plan this, which counts against it",
+			"pr", pr.Number, "commit", pr.Head, "attempts", s.answers.attemptsOf(pr).Count, "most", result.MaxAttempts)
+	}
+	if err != nil {
+		s.report("attempts to plan a pull request may be forgotten", reason.Wrap(stateProblem, err))
+	}
+	s.queue = queue.New(s.do, func(item queue.Item) bool {
+		return item.Kind == queue.Plan && s.answers.crashed(store.PullRequest{Number: item.PR, Head: item.Commit})
+	})
 	return s
 }
 
@@ -181,7 +192,7 @@ func (s *server) poll(ctx context.Context) (available bool) {
 	isCurrent := func(commit store.PullRequest) bool {
 		return slices.ContainsFunc(commits, func(pr pullRequest) bool { return pr.PullRequest == commit })
 	}
-	s.retries.keep(isCurrent)
+	s.compares.keep(isCurrent)
 	for _, posts := range s.posts {
 		posts.keep(isCurrent)
 	}
@@ -192,6 +203,10 @@ func (s *server) poll(ctx context.Context) (available bool) {
 	if err := s.answers.keep(answered); err != nil {
 		s.report("could not forget closed pull requests", reason.Wrap(stateProblem, err))
 	}
+	// The queue may start the first plan before it has the others.
+	crashed := func(pr pullRequest) bool { return s.answers.crashed(pr.PullRequest) }
+	commits = append(slices.DeleteFunc(slices.Clone(commits), crashed),
+		slices.DeleteFunc(commits, func(pr pullRequest) bool { return !crashed(pr) })...)
 	var unposted []posting
 	for _, pr := range commits {
 		found, due, err := s.find(pr)
@@ -209,7 +224,9 @@ func (s *server) poll(ctx context.Context) (available bool) {
 		}
 	}
 	s.queue.KeepPlans(func(item queue.Item) bool {
-		return isCurrent(store.PullRequest{Number: item.PR, Head: item.Commit})
+		return slices.ContainsFunc(commits, func(pr pullRequest) bool {
+			return pr.Number == item.PR && pr.Head == item.Commit && !pr.otherBranch
+		})
 	})
 
 	// Only the newest list matters. Nothing else sends, so there is room for it.
@@ -241,7 +258,8 @@ func (s *server) about(open []forge.PullRequest) (pullRequests []pullRequest) {
 	return pullRequests
 }
 
-// commits returns the pull requests that get an answer to their newest commit.
+// commits returns the pull requests that get an answer to their newest commit. If one targets another branch, that is only
+// so that no comment goes on showing a plan.
 func (s *server) commits(open []pullRequest) (commits []pullRequest) {
 	planned := make(map[string]bool)
 	for _, pr := range open {
@@ -250,7 +268,7 @@ func (s *server) commits(open []pullRequest) (commits []pullRequest) {
 	for _, pr := range open {
 		// A check belongs to a commit, not to a pull request. So a fork that opens one with the commit of another could hide
 		// a check that failed behind its own.
-		if !pr.otherBranch && (!pr.fork || !planned[pr.Head]) {
+		if !pr.fork || !pr.otherBranch && !planned[pr.Head] {
 			commits = append(commits, pr)
 		}
 	}
@@ -267,10 +285,15 @@ func (s *server) skipped(pr pullRequest) result.NotPlanned {
 	case pr.fork:
 		// A fork's code must never run here, because it would run with the secrets.
 		return result.Fork
-	case s.config.infraSetting != "" && s.answers.about(pr.Number).Unchanged == unchanged{pr.Head, s.config.infraSetting}:
+	case s.unchanged(pr.PullRequest):
 		return result.NoInfrastructureChanges
 	}
 	return ""
+}
+
+// unchanged reports whether a commit is known to change no infrastructure files.
+func (s *server) unchanged(pr store.PullRequest) bool {
+	return s.config.infraSetting != "" && s.answers.about(pr.Number).Unchanged == unchanged{pr.Head, s.config.infraSetting}
 }
 
 // saveStatus saves what a poll found, because the private UI has no access to GitHub.
@@ -347,7 +370,9 @@ func (s *server) tryPost(ctx context.Context, next posting) bool {
 		if err != nil {
 			return false
 		}
-		if !slices.ContainsFunc(s.commits(open), func(now pullRequest) bool { return now.PullRequest == pr.PullRequest && !now.fork }) {
+		if !slices.ContainsFunc(s.commits(open), func(now pullRequest) bool {
+			return now.PullRequest == pr.PullRequest && !now.fork && now.otherBranch == pr.otherBranch
+		}) {
 			return true
 		}
 	}
@@ -356,8 +381,11 @@ func (s *server) tryPost(ctx context.Context, next posting) bool {
 	case ctx.Err() != nil:
 		return false
 	case err != nil:
-		posts.postpone(pr.PullRequest, false)
+		posts.postpone(pr.PullRequest)
 		s.report("could not post the "+string(next.part), err, "pr", pr.Number, "commit", pr.Head)
+		// Without a list before each one, nothing else would notice that GitHub is gone. The others come first anyway, so this
+		// holds up only other forks.
+		return !pr.fork || !errors.Is(err, forge.ErrUnavailable)
 	default:
 		posts.forget(pr.PullRequest)
 	}
@@ -396,20 +424,31 @@ func (s *server) find(pr pullRequest) (found *answer, due bool, err error) {
 	if why := s.skipped(pr); why != "" {
 		return &answer{why: why}, false, nil
 	}
-	run, err := store.FindPlan(s.config.run.Results, pr.PullRequest)
+	return s.findPlan(pr.PullRequest)
+}
+
+// findPlan is find for a pull request that nothing but its changes can keep from being planned.
+func (s *server) findPlan(pr store.PullRequest) (found *answer, due bool, err error) {
+	if s.unchanged(pr) {
+		return &answer{why: result.NoInfrastructureChanges}, false, nil
+	}
+	run, err := store.FindPlan(s.config.run.Results, pr)
 	switch {
 	case err != nil:
 		return nil, false, reason.Wrap("the saved runs can't be read", err)
 	case run != nil:
 		return &answer{run: run}, false, nil
 	}
-	return nil, s.retries.due(pr.PullRequest), nil
+	return nil, s.answers.due(pr), nil
 }
 
 // posted reports whether GitHub has a part of an answer, or doesn't need it.
 func (s *server) posted(pr pullRequest, found *answer, part part) bool {
 	known, wanted := s.answers.about(pr.Number), shown{pr.Head, found.id()}
 	switch {
+	// This is about the commit's check for another branch, which nothing here can say anything about.
+	case part == checkPart && pr.otherBranch:
+		return true
 	case part == checkPart && found.run != nil:
 		return found.run.Posted()
 	case part == checkPart:
@@ -440,8 +479,8 @@ func (s *server) post(ctx context.Context, next posting) error {
 	if next.part == checkPart {
 		posted, err = s.forge.SetCheck(ctx, pr.Head, summary)
 	} else {
-		// If the server stops before it knows whether GitHub created the comment, the next one has to look for it.
-		s.remember(pr, func(known *answered) { known.NoComment = false })
+		// If no answer arrives, nobody knows whether GitHub created or changed the comment.
+		s.remember(pr.Number, func(known *answered) { known.Comment, known.NoComment = shown{}, false })
 		posted, err = s.forge.UpsertComment(ctx, summary)
 	}
 	about := []any{"pr", pr.Number, "answer", found.id()}
@@ -461,20 +500,20 @@ func (s *server) post(ctx context.Context, next posting) error {
 			return reason.Wrap("the run can't be marked as posted", err)
 		}
 	case next.part == checkPart:
-		s.remember(pr, func(known *answered) { known.Check = shown{pr.Head, found.id()} })
+		s.remember(pr.Number, func(known *answered) { known.Check = shown{pr.Head, found.id()} })
 	case posted:
-		s.remember(pr, func(known *answered) { known.Comment = shown{pr.Head, found.id()} })
+		s.remember(pr.Number, func(known *answered) { known.Comment = shown{pr.Head, found.id()} })
 	default:
-		s.remember(pr, func(known *answered) { known.Comment, known.NoComment = shown{}, true })
+		s.remember(pr.Number, func(known *answered) { known.NoComment = true })
 	}
 	return nil
 }
 
 // remember updates what is known about a pull request. If it can't be saved, only a restart forgets it, so nothing has to be
 // done again now.
-func (s *server) remember(pr pullRequest, change func(*answered)) {
-	if err := s.answers.update(pr.Number, change); err != nil {
-		s.report("an answer may be worked out or posted again after a restart", reason.Wrap(stateProblem, err), "pr", pr.Number)
+func (s *server) remember(number int, change func(*answered)) {
+	if err := s.answers.update(number, change); err != nil {
+		s.report("an answer may be worked out or posted again after a restart", reason.Wrap(stateProblem, err), "pr", number)
 	}
 }
 
@@ -493,27 +532,37 @@ func (s *server) planCommit(ctx context.Context, item queue.Item) {
 	pr := store.PullRequest{Number: item.PR, Head: item.Commit}
 	about := []any{"pr", pr.Number, "commit", pr.Head}
 	// An attempt can end just after a poll found that there was none, and then the poll queues another one.
-	if _, due, err := s.find(pullRequest{PullRequest: pr}); err != nil || !due {
+	if _, due, err := s.findPlan(pr); err != nil || !due {
 		return
 	}
-	s.log.Info("planning", about...)
-	planErr := s.plan(ctx, pr)
+	var planErr error
+	if s.answers.attemptsOf(pr).exhausted() {
+		planErr = errors.Join(reason.New(fmt.Sprintf("gruntled gave up after %d attempts", result.MaxAttempts)),
+			s.giveUp(pr, "The server stopped during the last one, for example because it ran out of memory."))
+	} else {
+		s.log.Info("planning", about...)
+		planErr = s.plan(ctx, pr)
+	}
 	if ctx.Err() != nil {
+		s.recordAttempt(pr, s.answers.cancelAttempt(pr))
 		// The poll that cancelled it has queued what follows. If the run was saved as finished, the next one posts it.
 		s.log.Info("the plan was cancelled", about...)
 		return
 	}
-	found, _, err := s.find(pullRequest{PullRequest: pr})
+	found, _, err := s.findPlan(pr)
 	if planErr == nil && err == nil && found == nil {
 		s.log.Info("the pull request was closed", about...)
 		return
 	}
 	if err != nil || found == nil {
-		// There is nothing to post, and another attempt has to wait.
+		// There is nothing to post, and another attempt has to wait. This is only for an attempt whose result couldn't be saved.
+		if s.answers.attemptsOf(pr).Running {
+			s.recordAttempt(pr, s.answers.failAttempt(pr, true))
+		}
 		s.report("could not update the pull request", errors.Join(planErr, err), about...)
 		return
 	}
-	s.retries.forget(pr)
+	s.recordAttempt(pr, s.answers.forgetAttempts(pr))
 	switch {
 	case planErr != nil:
 		// The run was saved as failed, so there is a result to post.
@@ -530,30 +579,30 @@ func (s *server) planCommit(ctx context.Context, item queue.Item) {
 // without saving a run that failed, nothing is known about the pull request yet.
 //
 // A problem that a pull request can't cause is tried again for as long as it lasts. If the pull request may have caused
-// it, there are only a few attempts, with longer and longer waits. The last one counts against the pull request.
+// it, there are only a few attempts, with longer and longer waits. The last one counts against the pull request. So does an
+// attempt that never ended, and therefore nothing may touch the commit before its attempt is on disk.
 //
 // If ctx is cancelled, the attempt doesn't count. Otherwise it may take as long as the time limit. So everything that can
 // take long uses limited, and ctx only says whether the attempt was cancelled. What happens after the limit, such as saving
-// a run that failed, uses ctx too.
+// a run that failed, uses neither.
 func (s *server) plan(ctx context.Context, pr store.PullRequest) error {
 	limited, stop := context.WithTimeout(ctx, s.config.runTimeout)
 	defer stop()
 	config := s.config.run
 	config.PullRequest, config.Title = &pr, s.title(pr.Number)
-	// It was for another value of GRUNTLED_INFRA_PATHS, and must not come back once there is a plan.
-	s.remember(pullRequest{PullRequest: pr}, func(known *answered) { known.Unchanged = unchanged{} })
 	var err error
 	config.Env, err = s.config.terragruntEnv()
 	if err == nil {
 		err = s.check(limited, config.Env)
 	}
 	if err != nil {
-		// A pull request that needs no plan needs little of what can be wrong. If this fails too, it proves nothing.
-		if s.config.claim() == nil && s.forge.Fetch(limited, s.clone(), s.config.branch, pr.Head) == nil {
-			if changes, compareErr := s.compare(limited, pr); compareErr == nil && changes == nil {
-				return nil
-			}
+		answered, compareErr := s.planNothing(ctx, pr)
+		if answered {
+			return nil
 		}
+		return errors.Join(err, compareErr)
+	}
+	if err := s.begin(pr); err != nil {
 		return err
 	}
 	space := s.config.watchSpace()
@@ -568,13 +617,13 @@ func (s *server) plan(ctx context.Context, pr store.PullRequest) error {
 			return err
 		// All of these can mean that the commit is too big.
 		case full != nil:
-			return s.failAttempt(ctx, pr, config, reason.Wrap(reason.Of(full), errors.New(err.Error())))
+			return s.failAttempt(pr, reason.Wrap(reason.Of(full), errors.New(err.Error())))
 		case limited.Err() != nil:
-			return s.failAttempt(ctx, pr, config, reason.Wrap("fetching the commit took longer than GRUNTLED_RUN_TIMEOUT", err))
+			return s.failAttempt(pr, reason.Wrap("fetching the commit took longer than GRUNTLED_RUN_TIMEOUT", err))
 		case errors.Is(err, git.ErrSlow):
-			return s.failAttempt(ctx, pr, config, err)
+			return s.failAttempt(pr, err)
 		default:
-			s.retries.postpone(pr, false)
+			s.recordAttempt(pr, s.answers.failAttempt(pr, false))
 			return err
 		}
 	}
@@ -588,35 +637,33 @@ func (s *server) plan(ctx context.Context, pr store.PullRequest) error {
 	}
 	// If the comparison failed, this normally fails too, and finds out why.
 	err = git.CheckOutMerged(limited, repo, config.Repo, s.config.branch, pr.Head)
-	if err == nil {
-		err = compareErr
-	}
 	var unusable *git.UnusableError
 	switch {
-	case err == nil:
 	case ctx.Err() != nil:
-		return err
+		return errors.Join(ctx.Err(), err)
 	case errors.As(err, &unusable):
 		var why result.NotPlanned
 		if unusable.Conflict {
 			why = result.MergeConflict
 		}
-		return errors.Join(reason.Wrap(unusable.Reason, err), run.Fail(ctx, config, result.KindPlan, why, unusable.Details))
+		return errors.Join(reason.Wrap(unusable.Reason, err), s.saveFailed(pr, why, unusable.Details))
 	case limited.Err() != nil:
-		return s.failAttempt(ctx, pr, config, reason.Wrap("checking out the commit took longer than GRUNTLED_RUN_TIMEOUT", err))
+		return s.failAttempt(pr, reason.Wrap("checking out the commit took longer than GRUNTLED_RUN_TIMEOUT", errors.Join(limited.Err(), err)))
 	case errors.Is(err, git.ErrBranch):
-		s.retries.postpone(pr, false)
+		s.recordAttempt(pr, s.answers.failAttempt(pr, false))
 		return reason.Wrap("GRUNTLED_BRANCH can't be checked out", err)
-	default:
-		return s.failAttempt(ctx, pr, config, reason.Wrap("the merged commit could not be checked out", err))
+	case err != nil:
+		return s.failAttempt(pr, reason.Wrap("the merged commit could not be checked out", err))
+	case compareErr != nil:
+		return s.failAttempt(pr, reason.Wrap("what the pull request changes could not be worked out", compareErr))
 	}
 
-	var excused error
-	if !s.retries.lastAttempt(pr) {
-		config.Excuse = func(failure error) error {
-			excused = s.excuse(ctx, config.Env, space, failure)
-			return excused
-		}
+	excused := false
+	config.LastAttempt = s.answers.lastAttempt(pr)
+	config.Excuse = func(failure error) error {
+		problem := s.excuse(ctx, config.Env, space, failure)
+		excused = problem != nil
+		return problem
 	}
 	_, err = run.Execute(limited, config, result.KindPlan)
 	switch {
@@ -625,9 +672,59 @@ func (s *server) plan(ctx context.Context, pr store.PullRequest) error {
 	case errors.Is(err, run.ErrTimeLimit):
 		return reason.Wrap("it took longer than GRUNTLED_RUN_TIMEOUT", err)
 	default:
-		s.retries.postpone(pr, excused != nil)
+		s.recordAttempt(pr, s.answers.failAttempt(pr, excused))
 	}
 	return err
+}
+
+// begin starts an attempt. After an error, nothing of the commit may be touched.
+func (s *server) begin(pr store.PullRequest) error {
+	if err := s.answers.begin(pr); err != nil {
+		return reason.Wrap("GRUNTLED_STATE_DIR can't be written to, so no attempt to plan can start", err)
+	}
+	// This was for another value of GRUNTLED_INFRA_PATHS, and must not come back once there is a plan.
+	s.remember(pr.Number, func(known *answered) { known.Unchanged = unchanged{} })
+	return nil
+}
+
+// planNothing is for a server that can't plan at the moment. A pull request without infrastructure changes gets its answer
+// all the same, which answered reports. Each commit is compared only once, or again after a wait if that fails.
+func (s *server) planNothing(ctx context.Context, pr store.PullRequest) (answered bool, err error) {
+	if s.config.claim() != nil || !s.compares.due(pr) {
+		return false, nil
+	}
+	if err := s.begin(pr); err != nil {
+		return false, err
+	}
+	// The server's check of itself may have used up the attempt's time.
+	limited, stop := context.WithTimeout(ctx, s.config.runTimeout)
+	defer stop()
+	err = s.forge.Fetch(limited, s.clone(), s.config.branch, pr.Head)
+	var changes *git.Changes
+	if err == nil {
+		changes, err = s.compare(limited, pr)
+	}
+	switch {
+	case ctx.Err() != nil:
+		return false, err
+	case err != nil:
+		s.compares.postpone(pr)
+		err = reason.Wrap("the pull request could not be compared either", err)
+	case changes != nil:
+		s.compares.settle(pr)
+	default:
+		return true, nil
+	}
+	// The server is to blame for whatever keeps the plan from starting, and the next poll tries again.
+	s.recordAttempt(pr, s.answers.cancelAttempt(pr))
+	return false, err
+}
+
+// saveFailed saves a failed run for a commit that couldn't be planned at all. why is public, and details are private.
+func (s *server) saveFailed(pr store.PullRequest, why result.NotPlanned, details string) error {
+	config := s.config.run
+	config.PullRequest, config.Title = &pr, s.title(pr.Number)
+	return run.Fail(context.Background(), config, result.KindPlan, why, details)
 }
 
 // clone returns the path of the bare repo that commits are fetched into.
@@ -640,7 +737,7 @@ func (s *server) compare(ctx context.Context, pr store.PullRequest) (*git.Change
 	if err != nil || changesInfrastructure(ctx, s.config.infraPaths, changes) {
 		return changes, err
 	}
-	s.remember(pullRequest{PullRequest: pr}, func(known *answered) { known.Unchanged = unchanged{pr.Head, s.config.infraSetting} })
+	s.remember(pr.Number, func(known *answered) { known.Unchanged = unchanged{pr.Head, s.config.infraSetting} })
 	return nil, nil
 }
 
@@ -669,16 +766,6 @@ func (s *server) check(ctx context.Context, env []string) error {
 	err := s.config.check(limited, env)
 	if err != nil && errors.Is(limited.Err(), context.DeadlineExceeded) {
 		return reason.Wrap("the server's check of itself took longer than GRUNTLED_RUN_TIMEOUT", err)
-	}
-	return err
-}
-
-// failAttempt postpones a commit that may have caused a problem. After the last attempt, it saves a run that failed.
-func (s *server) failAttempt(ctx context.Context, pr store.PullRequest, config run.Config, err error) error {
-	last := s.retries.lastAttempt(pr)
-	s.retries.postpone(pr, true)
-	if last {
-		return errors.Join(err, run.Fail(ctx, config, result.KindPlan, "", err.Error()))
 	}
 	return err
 }

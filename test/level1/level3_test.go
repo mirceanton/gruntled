@@ -5,6 +5,7 @@ package level1
 import (
 	"crypto/rand"
 	"encoding/json"
+	"fmt"
 	"html"
 	"io"
 	"net/http"
@@ -19,23 +20,26 @@ import (
 	"github.com/mirceanton/gruntled/test/github"
 )
 
-// TestServe plays GitHub for a server that test/level3.sh runs from the real image in another container. They share the
-// secrets and the server's volume.
-func TestServe(t *testing.T) {
-	const keyFile = "/secrets/app/private-key.pem"
-	secret := func(name, value string) {
-		t.Helper()
-		if err := os.WriteFile(filepath.Join("/secrets/terragrunt", name), []byte(value+"\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
+const keyFile = "/secrets/app/private-key.pem"
+
+// secret sets one of the secrets of a server in another container.
+func secret(t *testing.T, name, value string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join("/secrets/terragrunt", name), []byte(value+"\n"), 0o600); err != nil {
+		t.Fatal(err)
 	}
+}
+
+// serveSecrets starts a GitHub for a server in another container, and creates the secrets that the container waits for.
+func serveSecrets(t *testing.T) *github.Server {
+	t.Helper()
 	for _, dir := range []string{"/secrets/app", "/secrets/terragrunt"} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			t.Fatal(err)
 		}
 	}
 	for _, name := range []string{"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "TF_ENCRYPTION"} {
-		secret(name, os.Getenv(name))
+		secret(t, name, os.Getenv(name))
 	}
 	hub := github.Start(t, ":8080")
 	hub.NewKey(t, keyFile)
@@ -50,7 +54,13 @@ func TestServe(t *testing.T) {
 	if err := os.WriteFile("/secrets/ready", nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	return hub
+}
 
+// TestServe plays GitHub for a server that test/level3.sh runs from the real image in another container. They share the
+// secrets and the server's volume.
+func TestServe(t *testing.T) {
+	hub := serveSecrets(t)
 	push := func(number int) string {
 		t.Helper()
 		touch(t, hub)
@@ -123,9 +133,9 @@ func TestServe(t *testing.T) {
 
 	t.Log("secrets that are replaced while the server runs")
 	hub.Checkout(t, "secrets")
-	secret("AWS_SECRET_ACCESS_KEY", "wrong")
+	secret(t, "AWS_SECRET_ACCESS_KEY", "wrong")
 	expect(push(3), "failure", "| `network` | failed | - |")
-	secret("AWS_SECRET_ACCESS_KEY", os.Getenv("AWS_SECRET_ACCESS_KEY"))
+	secret(t, "AWS_SECRET_ACCESS_KEY", os.Getenv("AWS_SECRET_ACCESS_KEY"))
 	hub.NewKey(t, keyFile)
 	expect(push(3), "success")
 
@@ -499,4 +509,95 @@ func onlyRun(t *testing.T, pr, file string) string {
 		t.Fatalf("got runs %v, want one", found)
 	}
 	return filepath.Join(found[0], file)
+}
+
+// TestAttempts plays GitHub for a server that test/level3.sh kills during each attempt to plan the first pull request. The
+// server has 2 GB of memory, and a volume and secrets of its own.
+func TestAttempts(t *testing.T) {
+	hub := serveSecrets(t)
+	push := func(number int, scenario string) string {
+		t.Helper()
+		hub.Checkout(t, rand.Text())
+		if scenario != "" {
+			applyScenario(t, scenario, hub.Work)
+		}
+		touch(t, hub)
+		commit := hub.Push(t)
+		hub.SetPullRequest(number, commit)
+		return commit
+	}
+	check := func(what, commit string) github.Check {
+		t.Helper()
+		waitFor(t, "a check on "+what, func() bool { return len(hub.Checks(commit)) > 0 })
+		return hub.Checks(commit)[0]
+	}
+
+	crashing := push(1, "slow-plan")
+	started := func() (hanging, attempts int) {
+		for _, dir := range runs(t, "pr1") {
+			data, err := os.ReadFile(filepath.Join(dir, "run.json"))
+			if err == nil && strings.Contains(string(data), `"running"`) {
+				attempts++
+			}
+		}
+		if exists("/data/work/plan/infrastructure/dns/slow-started") {
+			hanging = 1
+		}
+		return hanging, attempts
+	}
+	for attempt := 1; attempt <= 5; attempt++ {
+		t.Logf("attempt %d", attempt)
+		waitFor(t, "the plan to hang", func() bool {
+			hanging, attempts := started()
+			return hanging == 1 && attempts == attempt
+		})
+		// This one has to be planned before the next attempt.
+		other := push(attempt+1, "")
+		if len(hub.Checks(crashing)) > 0 {
+			t.Fatal("the server gave up too early")
+		}
+		// test/level3.sh waits for this, kills the server and starts it again.
+		if err := os.WriteFile(fmt.Sprintf("/data/kill-%d", attempt), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if check := check("another pull request", other); check.Conclusion != "success" {
+			t.Errorf("got check %+v", check)
+		}
+	}
+
+	const text = "gruntled gave up after 5 attempts, so nothing was planned."
+	if check := check("the commit that crashes the server", crashing); check.Conclusion != "failure" || !strings.HasPrefix(check.Output.Summary, text) {
+		t.Errorf("got check %+v", check)
+	}
+	waitFor(t, "a comment", func() bool { return len(hub.Comments(1)) > 0 })
+	if body := hub.Comments(1)[0].Body; !strings.Contains(body, text) || strings.Contains(body, "dns") {
+		t.Errorf("got comment:\n%s", body)
+	}
+	if _, attempts := started(); attempts != 5 {
+		t.Errorf("got %d attempts, want 5", attempts)
+	}
+
+	t.Log("many links to a large file")
+	hub.Checkout(t, "large-links")
+	var names []string
+	for n := range 100 {
+		names = append(names, fmt.Sprintf("docs/link-%d", n))
+	}
+	large := hub.PushLinks(t, make([]byte, 40<<20), names...)
+	hub.SetPullRequest(10, large)
+	if check := check("the large links", large); check.Output.Title != "No infrastructure changes" {
+		t.Errorf("got check %+v", check)
+	}
+
+	t.Log("a link with a long target")
+	hub.Checkout(t, "long-link")
+	long := hub.PushLinks(t, []byte(strings.Repeat("a/", 500_000)), "infrastructure/x")
+	hub.SetPullRequest(11, long)
+	// No file system can hold it, so there is nothing to plan either.
+	if check := check("the long link", long); check.Conclusion != "failure" || check.Output.Title != "The run failed" {
+		t.Errorf("got check %+v", check)
+	}
+	if check := check("a pull request after them", push(12, "")); check.Conclusion != "success" {
+		t.Errorf("got check %+v", check)
+	}
 }
