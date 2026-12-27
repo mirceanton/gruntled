@@ -122,17 +122,31 @@ docker run --rm -it --stop-timeout 900 --tmpfs /scratch --volume "$PWD:/repo" --
 | `blocked` | Not applied, because a unit it depends on failed |
 | `unknown` | Nobody knows. For example, Terragrunt didn't report it, or its configuration ignored an error |
 
-It exits 0 only if every unit was applied. Otherwise fix the cause and run it again, which applies the rest. The counts are
-labelled "planned", because they come from the plan before the apply.
+It exits 0 only if every unit was applied. Otherwise look for unsaved state first, see below. Then fix the cause and run it again,
+which applies the rest. The counts are labelled "planned", because they come from the plan before the apply.
 
 - **Interrupting it:** press Ctrl-C once and wait. OpenTofu gets all the time it needs to save its state, and more signals don't
   speed it up. Don't kill `gruntled`. Docker does that 10 seconds after `docker stop`, unless you set `--stop-timeout`.
+- **If it never stops:** a provider or the storage of the state may hang, and `gruntled` waits for them without a limit. Find the
+  provider's process with `docker exec <container> ps`, its name starts with `terraform-provider-`, and kill only that one with
+  `docker exec <container> kill -9 <pid>`. OpenTofu then saves the finished resources and releases the lock. The resource that the
+  provider was working on may exist without being in the state, so look for it and import or delete it. If OpenTofu itself hangs
+  while it saves the state, all that is left is to kill it. That can lose everything it has done since its last save and leaves the
+  lock behind, so compare the real resources with the state before you remove the lock with `terragrunt force-unlock`.
 - **Locks:** an apply waits up to 5 minutes for a state that someone else has locked, and then fails. The private error text of
   the unit says who holds the lock.
-- **Unsaved state:** unless every unit was applied, the downloads stay in `infrastructure/.terragrunt-cache/gruntled-apply-*`.
-  If OpenTofu couldn't save a state, it is in a file called `errored.tfstate` in there. Look for one before you delete them.
-- **Refused units:** each unit needs a backend that keeps its state outside Terragrunt's cache, and can't be applied with
-  arguments such as `-target`, `-destroy` or `-lock=false`.
+- **Unsaved state:** if OpenTofu can't save a state, it leaves it in a file called `errored.tfstate`. The run then fails, and the
+  private error text of the unit and the private log say where the file is. **Recover it before you apply again.** `gruntled`
+  doesn't stop you yet, and another apply would create the same resources a second time. In the unit's directory, compare the file
+  with `terragrunt state pull`, save it with `terragrunt state push <absolute path of the file>`, and delete the file.
+- **Downloads:** unless every unit was applied, they stay in `infrastructure/.terragrunt-cache/gruntled-apply-*`. Look for an
+  `errored.tfstate` before you delete them, above all if `gruntled` was killed.
+- **Refused units:** each unit needs a backend that keeps its state outside Terragrunt's cache, in the selected workspace too. It
+  can't be applied with arguments such as `-target`, `-destroy` or `-lock=false`.
+- **Mock values:** a unit is refused if Terragrunt would fill in any of its `mock_outputs` during the apply, because a real output
+  is missing, or because of `skip_outputs` or `enabled = false`. That is so even if the unit doesn't use the value. If it needs
+  none, leave `apply` out of `mock_outputs_allowed_terraform_commands` or remove the mocks, for example with
+  `try(dependency.x.outputs.y, null)`. Mocks aren't allowed at all for an apply in a `dependency` with an `expansion` block.
 
 ## Development
 

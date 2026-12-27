@@ -30,6 +30,8 @@ type Config struct {
 	// other than the project is to blame, so the run is deleted and that error is returned. It can be nil.
 	// It isn't asked about an apply that has started, whose record and downloads must stay whatever is to blame.
 	Excuse func(error) error
+	// Applying is called when the plan is done and an apply is about to start. It can be nil.
+	Applying func()
 }
 
 // start records a new run.
@@ -61,6 +63,8 @@ type Outcome struct {
 	Summary result.PublicSummary
 	// Units holds the readable plans and errors. It is private.
 	Units []terragrunt.Unit
+	// Unsaved holds the files with state that an apply couldn't save, see terragrunt.Applied. It is private.
+	Unsaved []string
 	// Dir is where the run was saved, and LogFile is its private log.
 	Dir, LogFile string
 }
@@ -76,9 +80,9 @@ func (o *Outcome) Unexplained() bool {
 	return false
 }
 
-// Locked reports whether a unit wasn't applied because someone else holds the lock of its state. Its ErrorText says who.
+// Locked reports whether a unit wasn't applied because someone else holds the lock of its state. Its Lock says who.
 func (o *Outcome) Locked() bool {
-	return slices.ContainsFunc(o.Units, terragrunt.Unit.Locked)
+	return slices.ContainsFunc(o.Units, func(u terragrunt.Unit) bool { return u.Lock != nil })
 }
 
 // Execute plans every unit, applies them all if kind is an apply, and saves the run. A unit that isn't planned or applied
@@ -92,7 +96,8 @@ func Execute(ctx context.Context, config Config, kind result.Kind) (*Outcome, er
 		return nil, err
 	}
 
-	units, tools, err := runUnits(ctx, config, kind, saved)
+	done, tools, err := runUnits(ctx, config, kind, saved)
+	units, applied := done.Units, done.Started
 	classify := result.Classify
 	if kind == result.KindApply {
 		classify = result.ClassifyApply
@@ -101,11 +106,10 @@ func Execute(ctx context.Context, config Config, kind result.Kind) (*Outcome, er
 		Status:  store.Failed,
 		Summary: result.Summarise(saved.ID, kind, saved.PR(), saved.Commit(), tools, classify(units)),
 		Units:   units,
+		Unsaved: done.Unsaved,
 		Dir:     saved.Dir,
 		LogFile: saved.LogFile(),
 	}
-	// ApplyAll returns units exactly when it has started.
-	applied := kind == result.KindApply && len(units) > 0
 	switch {
 	case applied:
 		// Something may have changed, so what is known must be saved whatever else happened.
@@ -141,22 +145,22 @@ func Execute(ctx context.Context, config Config, kind result.Kind) (*Outcome, er
 	return outcome, nil
 }
 
-// runUnits plans every unit, applies them all if kind is an apply, and saves the log. It deletes everything else Terragrunt
-// wrote for the run, except the downloads of an apply that didn't fully succeed.
-func runUnits(ctx context.Context, config Config, kind result.Kind, saved *store.Run) (units []terragrunt.Unit, tools terragrunt.Versions, err error) {
+// runUnits plans every unit, applies them all if kind is an apply, and saves the log. After a plan it only sets the units.
+// It deletes everything else Terragrunt wrote for the run, except the downloads of an apply that didn't fully succeed.
+func runUnits(ctx context.Context, config Config, kind result.Kind, saved *store.Run) (done terragrunt.Applied, tools terragrunt.Versions, err error) {
 	if err := os.MkdirAll(config.Scratch, 0o700); err != nil {
-		return nil, tools, err
+		return done, tools, err
 	}
 	// Plan JSON holds sensitive values in plain text, so it must not outlive this function.
 	scratch := filepath.Join(config.Scratch, saved.ID)
 	if err := os.Mkdir(scratch, 0o700); err != nil {
-		return nil, tools, err
+		return done, tools, err
 	}
 	defer func() { err = errors.Join(err, os.RemoveAll(scratch)) }()
 
 	log, err := os.Create(filepath.Join(scratch, "log.txt"))
 	if err != nil {
-		return nil, tools, err
+		return done, tools, err
 	}
 	defer func() {
 		if err != nil {
@@ -174,24 +178,27 @@ func runUnits(ctx context.Context, config Config, kind result.Kind, saved *store
 	dir := filepath.Join(config.Repo, config.WorkingDir)
 	missing, inside, err := git.MissingSubmodules(ctx, dir, log)
 	if err != nil {
-		return nil, tools, err
+		return done, tools, err
 	}
 	if inside {
-		return nil, tools, fmt.Errorf("%s is in a submodule that isn't checked out: %s", config.WorkingDir, terragrunt.CheckOutSubmodules)
+		return done, tools, fmt.Errorf("%s is in a submodule that isn't checked out: %s", config.WorkingDir, terragrunt.CheckOutSubmodules)
 	}
 	if tools, err = terragrunt.ToolVersions(ctx, dir, config.Env, log); err != nil {
-		return nil, tools, err
+		return done, tools, err
 	}
-	units, err = terragrunt.PlanAll(ctx, dir, config.Env, scratch, missing, log)
+	units, err := terragrunt.PlanAll(ctx, dir, config.Env, scratch, missing, log)
 	if kind != result.KindApply {
-		return units, tools, err
+		return terragrunt.Applied{Units: units}, tools, err
 	}
 	if err != nil {
-		return nil, tools, err
+		return done, tools, err
 	}
 	if err := saved.SetLockIdentity(terragrunt.LockIdentity(config.Env)); err != nil {
-		return nil, tools, err
+		return done, tools, err
 	}
-	units, err = terragrunt.ApplyAll(ctx, dir, config.Env, scratch, missing, units, log)
-	return units, tools, err
+	if config.Applying != nil {
+		config.Applying()
+	}
+	done, err = terragrunt.ApplyAll(ctx, dir, config.Env, scratch, missing, units, log)
+	return done, tools, err
 }

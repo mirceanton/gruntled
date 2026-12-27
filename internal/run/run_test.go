@@ -75,8 +75,12 @@ esac
 		Excuse: func(error) error { return errors.New("not the project's fault") },
 	}
 	outcome, err := Execute(t.Context(), config, result.KindApply)
-	if err != nil {
+	if outcome == nil {
 		t.Fatal(err)
+	}
+	// Nobody knows which unit the state belongs to, so it is the run's problem.
+	if err == nil || !strings.Contains(err.Error(), "a state couldn't be saved") || len(outcome.Unsaved) != 1 {
+		t.Errorf("got error %v and unsaved states %q", err, outcome.Unsaved)
 	}
 	if outcome.Status != store.Failed || len(outcome.Units) != 1 {
 		t.Errorf("got status %s and units %v, want one unit that failed", outcome.Status, outcome.Units)

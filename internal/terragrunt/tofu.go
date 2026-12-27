@@ -121,18 +121,24 @@ func recordCheck(plans string, args []string) error {
 	return os.WriteFile(file+checkSuffix, []byte(text), 0o600)
 }
 
-// planCheck returns an error unless the saved plan in file is known to be full.
-func planCheck(file string) error {
-	problem, err := os.ReadFile(file + checkSuffix)
+// readProblem returns the problem that the stand-in saved in a file, or nil if that is empty. If there is no file, the
+// problem is missing.
+func readProblem(file, missing string) error {
+	problem, err := os.ReadFile(file)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
-		return errors.New("the plan may not cover the whole unit: OpenTofu's arguments were not seen")
+		return errors.New(missing)
 	case err != nil:
 		return err
 	case len(problem) > 0:
 		return errors.New(string(problem))
 	}
 	return nil
+}
+
+// planCheck returns an error unless the saved plan in file is known to be full.
+func planCheck(file string) error {
+	return readProblem(file+checkSuffix, "the plan may not cover the whole unit: OpenTofu's arguments were not seen")
 }
 
 // checkPlanArguments returns the file that a tofu plan command saves its plan to, and an error if the plan isn't full.
@@ -185,12 +191,17 @@ func checkArguments(command string, env, args []string) (flags *flag.FlagSet, er
 		"backup", "deprecation", "json-into", "lint", "lock-timeout", "parallelism", "replace", "var", "var-file",
 	}
 	if command == "apply" {
-		// These don't narrow an apply, but it must be locked and its state must be where the next one looks.
-		narrowing = append(narrowing, "state-out")
-		settings = append(settings, struct {
-			name    string
-			narrows bool
-		}{"lock", false})
+		flags.BoolFunc("lock", "", func(text string) error {
+			value, parseErr := strconv.ParseBool(text)
+			if parseErr == nil && !value {
+				err = errors.Join(err, errors.New("another apply could run at the same time, because of the argument -lock=false"))
+			}
+			return parseErr
+		})
+		flags.Func("state-out", "", func(string) error {
+			err = errors.Join(err, errors.New("the next apply wouldn't find the state, because of the argument -state-out"))
+			return nil
+		})
 		harmless = append(harmless, "auto-approve", "suppress-forget-errors")
 	} else {
 		harmless = append(harmless, "detailed-exitcode", "lock")

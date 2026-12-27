@@ -69,6 +69,7 @@ Tested locally with Terragrunt 1.2.0 and OpenTofu 1.13.2, using throwaway units 
 | In that test, the unit marked `failed` had in fact finished and saved its state | An interrupted unit is reported as failed, but may have been applied. Applying again fixes it |
 | 30 seconds after an interrupt, Terragrunt kills OpenTofu, even while it saves state. OpenTofu stops without saving when it is interrupted twice | Never interrupt Terragrunt while something is being applied, see section 9 |
 | Terragrunt also reports `succeeded` for an apply whose error is ignored, and for one that an `exclude` block with `no_run` skipped | Record how OpenTofu's own apply ended |
+| Terragrunt fills in mocks during an apply if a dependency has no outputs, `skip_outputs` is set or the block is disabled. With a merge strategy it fills in single ones without a word | Evaluate the dependencies with and without mocks before each apply, see section 5 |
 | Failed and blocked units have no plan JSON file | A missing file is an error, never "no changes" |
 | When an `errors { ignore }` block matches a failed plan, the report says `succeeded` and the plan JSON has `errored: true` | A plan with `errored: true` is invalid, never "no changes" |
 | `terragrunt find` also lists stacks, and lists the units a stack generates only once a run has generated them | Skip stacks, and run `find` after the plan |
@@ -354,14 +355,32 @@ failed:
 | Any argument that makes a plan not full, and any it doesn't recognise | The rest of the unit wouldn't be applied, or `-destroy` would destroy it |
 | A saved plan | It may contain a mock value |
 | `-lock=false` and `-state-out` | Another apply could run at the same time, or miss the state |
-| State in Terragrunt's cache, because the unit has no backend or a `local` one with a path in there | The cache is new in every run, so the next apply would create everything again |
+| State in Terragrunt's cache, because the unit has no backend or a `local` one that saves there. The selected workspace counts too, whether a variable or a hook selected it | The cache is new in every run, so the next apply would create everything again |
 | An `errored.tfstate` where OpenTofu runs | Terragrunt can retry an apply by itself, which would create resources twice |
+| A mock value in the outputs of a dependency, see below | It would end up in the state and in real resources |
 
 `TG_OUT_DIR`, `TG_JSON_OUT_DIR`, `TG_NO_DEPENDENCY_OUTPUTS` and `TG_SOURCE_UPDATE` aren't passed on to an apply, because they make
 it use saved plans or mock values, or delete state. Neither are `TG_QUEUE_IGNORE_ERRORS` and `TG_QUEUE_IGNORE_DAG_ORDER`, which
-apply units after a failed dependency or before it. A `dependency` block that allows mocks for `apply` still gets them if the
-dependency has no outputs at all. `gruntled` can't detect that, so list the commands in
-`mock_outputs_allowed_terraform_commands`.
+apply units after a failed dependency or before it.
+
+**Mock values.** Right before a unit's apply, when its dependencies are done, the stand-in runs `terragrunt render --json` for the
+unit to get its `dependency` blocks, with includes merged. It leaves out the blocks whose
+`mock_outputs_allowed_terraform_commands` forbid mocks for `apply`. It puts the others into a temporary configuration, renders that
+once with the mocks and once without, and refuses the unit if the outputs differ. So Terragrunt itself decides what its merge
+strategies and settings do. The error text names the dependency and the missing outputs, but no values. If a render fails, the
+unit is refused as well. `TG_NO_DEPENDENCY_FETCH_OUTPUT_FROM_STATE` is set for the apply, so that both read outputs the same way.
+
+A project keeps working if its real outputs exist, even if it never sets `mock_outputs_allowed_terraform_commands`. The check
+looks at what Terragrunt fills in, not at what the unit does with it, so it also refuses these:
+
+- A unit that never uses the mock that was filled in, for example of a disabled dependency.
+- An `expansion` block with mocks that are allowed for `apply`, because Terragrunt renders it without evaluating it.
+
+It can't see these:
+
+- Mocks of a configuration that is read with `read_terragrunt_config` anywhere but in the unit's own `locals`.
+- A configuration whose mocks depend on `get_terraform_command()`, because that is `render` during the check.
+- What a hook applies by itself, or a made-up value that isn't in `mock_outputs`, such as the default of `try`.
 
 Plans don't lock, so they can't leave a stale lock behind. After an apply changes `main`, open PRs are planned again.
 
@@ -384,11 +403,13 @@ Plans don't lock, so they can't leave a stale lock behind. After an apply change
    ```
 
 5. Read the report. A unit is `applied` only if the report says `succeeded` and the stand-in saw OpenTofu's last apply of that
-   unit succeed. Search the apply checkout for `errored.tfstate`.
+   unit succeed. Whatever the result, search the working directory for `errored.tfstate`, because a hook's own apply can leave one
+   too. If there is one, its unit has failed, and the private error text and log say where it is. If it belongs to no unit, the
+   run has failed. The downloads of earlier runs aren't searched.
 6. On full success, update `last-applied.json`. Otherwise follow section 9.
 
 An apply needs current sources too, but its download directory must stay until the run is resolved, because `errored.tfstate` is
-written there. `gruntled apply` deletes it only when every unit was applied. Don't use `--source-update`.
+written there. `gruntled apply` deletes it only when every unit was applied and the search found nothing. Don't use `--source-update`.
 
 If another apply holds the lock of a unit's state for longer than 5 minutes, the unit has failed. Its private error text names
 the holder, as `user@host`. Public output only says that a state is locked and which run has the details.
@@ -600,7 +621,9 @@ Default retries are 3 attempts, waiting 1 minute and then 2, doubling up to 15 m
 
 1. The stand-ins for OpenTofu start no more applies. Each sends its OpenTofu one SIGINT and ignores every other signal, because a
    second one makes OpenTofu stop without saving its state.
-2. `gruntled` waits until they are done, without a limit.
+2. `gruntled` waits until they are done, without a limit. It tells by a lock on a file that OpenTofu shares with its stand-in, so
+   it also waits if something killed only the stand-in. That OpenTofu gets no interrupt and finishes its apply. If `gruntled`
+   can't stop the applies or can't check the lock, it keeps trying.
 3. Only then does it send SIGINT to Terragrunt, and SIGKILL after 40 seconds. Terragrunt would have killed OpenTofu 30 seconds
    after an interrupt.
 

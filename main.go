@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"text/tabwriter"
 
@@ -54,14 +55,19 @@ func main() {
 	}
 	// Never restore the default handling: a second signal must not stop the cleanup after the first.
 	ctx, _ := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
+	var applying atomic.Bool
 	if command == string(result.KindApply) {
 		// Ctrl-C also ends whatever reads the output. Writing to it must not end gruntled before the apply has stopped.
 		signal.Notify(make(chan os.Signal, 1), syscall.SIGPIPE)
 		context.AfterFunc(ctx, func() {
+			if !applying.Load() {
+				return
+			}
 			fmt.Fprintln(os.Stderr, "gruntled: stopping. This can take a while, because state must be saved. Killing gruntled now could lose it")
 		})
 	}
-	outcome, err := execute(ctx, os.Stdout, result.Kind(command), full || printsFullByDefault(os.Stdout))
+	outcome, err := execute(ctx, os.Stdout, result.Kind(command), full || printsFullByDefault(os.Stdout),
+		func() { applying.Store(true) })
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "gruntled:", err)
 		os.Exit(1)
@@ -113,11 +119,13 @@ func printsFullByDefault(stdout *os.File) bool {
 }
 
 // execute carries out a run, and prints and returns the results. Only the public summary is printed unless full is set.
-func execute(ctx context.Context, w io.Writer, kind result.Kind, full bool) (*run.Outcome, error) {
+// applying is called when an apply is about to start.
+func execute(ctx context.Context, w io.Writer, kind result.Kind, full bool, applying func()) (*run.Outcome, error) {
 	config, err := run.ConfigFromEnv(".")
 	if err != nil {
 		return nil, err
 	}
+	config.Applying = applying
 	outcome, runErr := run.Execute(ctx, config, kind)
 	if outcome == nil {
 		return nil, runErr
@@ -143,6 +151,10 @@ func execute(ctx context.Context, w io.Writer, kind result.Kind, full bool) (*ru
 	if outcome.Locked() {
 		// Who holds it is a user and host name, so that is private.
 		fmt.Fprintf(os.Stderr, "gruntled: the state of some units is locked, the private errors of run %s say by whom\n", outcome.Summary.RunID)
+	}
+	if len(outcome.Unsaved) > 0 {
+		fmt.Fprintf(os.Stderr, "gruntled: a state couldn't be saved, the private log of run %s says where it is. Recover it before the next apply\n",
+			outcome.Summary.RunID)
 	}
 	return outcome, runErr
 }

@@ -33,6 +33,8 @@ Observed with Terragrunt 1.2.0 and OpenTofu 1.13.2:
   `-refresh=false` narrowed it. "Full coverage" in section 5 of the design has the rules. Check them when a tool version changes.
 - Terragrunt keeps using its cached copy of a module that changed. `--source-update` fixes that, but deletes any state in the
   cache, so `gruntled` uses a new `--download-dir` for each run.
+- Terragrunt fills in `mock_outputs` during an apply too, often without a word, unless
+  `mock_outputs_allowed_terraform_commands` forbids it. `mocks.go` finds out by evaluating the blocks with and without them.
 - A failed state save leaves `errored.tfstate` inside `.terragrunt-cache`. Search for it before any cleanup.
 
 ## Portability

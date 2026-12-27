@@ -38,6 +38,8 @@ type Unit struct {
 	// Applied is the result of applying the unit. Only ApplyAll sets it, and Result is then that of the plan before it. It is
 	// Succeeded only if the whole unit is known to have been applied, and empty if nobody knows what happened.
 	Applied Result
+	// Lock is set if the unit wasn't applied because someone else holds the lock of its state.
+	Lock *Lock
 }
 
 // Versions holds the versions of the tools used.

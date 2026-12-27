@@ -274,7 +274,7 @@ func TestApplyThatIsNotFull(t *testing.T) {
 	})
 	run.checkError(t, "dns", "-target")
 	run.checkError(t, "standalone", "-destroy=true")
-	run.checkError(t, "app/web", "-lock=false")
+	run.checkError(t, "app/web", "another apply could run at the same time, because of the argument -lock=false")
 	run.checkSaved(t, "apply", "incomplete", "failed")
 	if after := pullState(t, project, "dns"); after != before {
 		t.Errorf("the refused apply changed the state:\n%s", after)
@@ -344,6 +344,23 @@ func startSlowApply(t *testing.T, project string) *planRun {
 	return run
 }
 
+// waitForApplied waits until gruntled knows that a unit was applied.
+func (r *planRun) waitForApplied(t *testing.T, unit string) {
+	t.Helper()
+	for deadline := time.Now().Add(2 * time.Minute); ; time.Sleep(20 * time.Millisecond) {
+		files, _ := filepath.Glob(filepath.Join(r.scratch, "*/apply/applies", unit, "*.apply"))
+		if len(files) == 1 {
+			// An empty record means success.
+			if info, err := os.Stat(files[0]); err == nil && info.Size() == 0 {
+				return
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s wasn't applied", unit)
+		}
+	}
+}
+
 // interruptApply sends a signal several times, like an impatient user, and waits for the end.
 func (r *planRun) interruptApply(t *testing.T, signal syscall.Signal) time.Duration {
 	t.Helper()
@@ -374,6 +391,10 @@ func TestInterruptedApply(t *testing.T) {
 			project := appliedProject(t)
 			applyScenario(t, "slow-apply", project)
 			run := startSlowApply(t, project)
+			// It doesn't wait for any of these, but they must be done before the interrupt.
+			for _, unit := range []string{"network", "secrets", "standalone"} {
+				run.waitForApplied(t, unit)
+			}
 			run.interruptApply(t, signal)
 			run.checkStatuses(t, map[string]string{
 				"network": "applied", "secrets": "applied", "standalone": "applied",
@@ -448,6 +469,9 @@ func TestApplyInterruptedWhilePlanning(t *testing.T) {
 		t.Errorf("exit code %d and status %q", exit, run.status(t))
 	}
 	run.checkScratch(t)
+	if got := run.stderr.String(); strings.Contains(got, "state must be saved") {
+		t.Errorf("there was no state to save, but it printed %q", got)
+	}
 	if got := run.files(t); !slices.Equal(got, []string{"private/log.txt", "run.json"}) {
 		t.Errorf("got files %q", got)
 	}
@@ -517,5 +541,198 @@ func TestApplyOnTerminal(t *testing.T) {
 		if !regexp.MustCompile(want).MatchString(run.stdout.String()) {
 			t.Errorf("%s is missing from:\n%s", want, &run.stdout)
 		}
+	}
+}
+
+// addUnits creates units from their terragrunt.hcl, which gets the include of the root, and their main.tf.
+func addUnits(t *testing.T, project string, units map[string][2]string) {
+	t.Helper()
+	for name, files := range units {
+		dir := filepath.Join(project, "infrastructure", name)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		config := "include \"root\" {\n  path = find_in_parent_folders(\"root.hcl\")\n}\n" + files[0]
+		for file, text := range map[string]string{"terragrunt.hcl": config, "main.tf": files[1]} {
+			if err := os.WriteFile(filepath.Join(dir, file), []byte(text), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}
+
+// Terragrunt fills in mocks in many ways, most of them without a word, and all of these units would be applied with one.
+// The others only look like that, and must keep working.
+func TestMockValuesAreNotApplied(t *testing.T) {
+	t.Parallel()
+	project := appliedProject(t)
+	const resource = "variable \"v\" {}\nresource \"terraform_data\" \"a\" {\n  input = var.v\n}\n"
+	const mocks = "mock_outputs = { v = \"MOCK\" }\n"
+	const shallow = "mock_outputs_merge_strategy_with_state = \"shallow\"\n"
+	uses := func(dependency, attributes string) [2]string {
+		return [2]string{"dependency \"a\" {\nconfig_path = \"../" + dependency + "\"\n" + attributes +
+			"}\ninputs = { v = dependency.a.outputs.v }\n", resource}
+	}
+	units := map[string][2]string{
+		"a-empty":    {"", "resource \"terraform_data\" \"a\" {}\n"},
+		"a-renamed":  {"", "output \"new\" {\n  value = \"real\"\n}\n"},
+		"a-full":     {"", "output \"v\" {\n  value = \"real\"\n}\n"},
+		"a-excluded": {"exclude {\n  if      = true\n  actions = [\"apply\"]\n}\n", "output \"v\" {\n  value = \"real\"\n}\n"},
+		"a-ignored": {"errors {\n  ignore \"all\" {\n    ignorable_errors = [\".*\"]\n  }\n}\n",
+			"resource \"terraform_data\" \"a\" {\n  provisioner \"local-exec\" {\n    command = \"exit 1\"\n  }\n}\n" +
+				"output \"v\" {\n  value = terraform_data.a.id\n}\n"},
+
+		"bad-empty":      uses("a-empty", mocks),
+		"bad-listed":     uses("a-empty", mocks+"mock_outputs_allowed_terraform_commands = [\"plan\", \"apply\"]\n"),
+		"bad-renamed":    uses("a-renamed", mocks+shallow),
+		"bad-deprecated": uses("a-renamed", mocks+"mock_outputs_merge_with_state = true\n"),
+		"bad-deep":       uses("a-renamed", mocks+"mock_outputs_merge_strategy_with_state = \"deep_map_only\"\n"),
+		"bad-skip":       uses("a-full", mocks+"skip_outputs = true\n"),
+		"bad-disabled":   uses("a-full", mocks+"enabled = false\n"),
+		"bad-excluded":   uses("a-excluded", mocks),
+		"bad-ignored":    uses("a-ignored", mocks),
+		"bad-expansion": {"dependency \"a\" {\nexpansion {\n  for_each = toset([\"a-empty\"])\n}\nconfig_path = \"../${each.key}\"\n" + mocks +
+			"}\ninputs = { v = dependency.a[\"a-empty\"].outputs.v }\n", resource},
+		"bad-read": {"locals {\n  other = read_terragrunt_config(\"../bad-empty/terragrunt.hcl\")\n}\n" +
+			"dependencies {\n  paths = [\"../a-empty\"]\n}\n" +
+			"inputs = { v = local.other.dependency.a.outputs.v }\n", resource},
+
+		"good-unlisted": uses("a-full", mocks),
+		"good-shallow":  uses("a-full", mocks+shallow),
+		"good-listed":   uses("a-renamed", "mock_outputs = { new = \"MOCK\", v = \"MOCK\" }\nmock_outputs_allowed_terraform_commands = [\"plan\"]\n"),
+		"good-empty": {"dependency \"a\" {\nconfig_path = \"../a-empty\"\nmock_outputs = {}\n}\ninputs = { v = \"real\" }\n",
+			resource},
+		"good-read": {"locals {\n  other = read_terragrunt_config(\"../good-unlisted/terragrunt.hcl\")\n}\n" +
+			"dependencies {\n  paths = [\"../a-full\"]\n}\n" +
+			"inputs = { v = local.other.inputs.v }\n", resource},
+	}
+	const stackMocks = "mock_outputs = { full = { v = \"MOCK\" }, empty = { v = \"MOCK\" } }\n"
+	for name, unit := range map[string]string{"good-stack": "full", "bad-stack": "empty"} {
+		units[name] = uses("a-stack", stackMocks)
+		units[name] = [2]string{strings.Replace(units[name][0], "outputs.v", "outputs."+unit+".v", 1), resource}
+	}
+	shell(t, filepath.Join(project, "infrastructure"), `mkdir a-stack
+		for unit in full empty; do
+			printf 'unit "%s" {\n  source = "../a-%s"\n  path   = "%s"\n}\n' $unit $unit $unit >>a-stack/terragrunt.stack.hcl
+		done`)
+	// It uses the output that exists.
+	listed := units["good-listed"]
+	listed[0] = strings.Replace(listed[0], "outputs.v", "outputs.new", 1)
+	units["good-listed"] = listed
+	addUnits(t, project, units)
+	run := apply(t, project, 1)
+	want := map[string]string{"network": "applied"}
+	for name := range units {
+		switch {
+		case strings.HasPrefix(name, "bad-"):
+			want[name] = "failed"
+			if name == "bad-stack" {
+				// Terragrunt refuses this one itself.
+				run.checkError(t, name, `does not have an attribute named "empty"`)
+				continue
+			}
+			run.checkError(t, name, "gruntled refused to apply this unit: ")
+			run.checkError(t, name, "mock_outputs")
+		case strings.HasPrefix(name, "good-"):
+			want[name] = "applied"
+		}
+	}
+	run.checkStatuses(t, want)
+	run.checkError(t, "bad-renamed", "because these outputs are missing: v.")
+	for name := range units {
+		if strings.HasPrefix(name, "a-") {
+			continue
+		}
+		// Some of the dependencies can't be evaluated for anything but an apply.
+		addUnits(t, project, map[string][2]string{name: {"", resource}})
+		state := pullState(t, project, name)
+		if strings.Contains(state, "MOCK") {
+			t.Errorf("a mock value was applied to %s", name)
+		}
+		if good := strings.HasPrefix(name, "good-"); good != strings.Contains(state, "\"real\"") {
+			t.Errorf("%s has an unexpected state:\n%s", name, state)
+		}
+	}
+}
+
+// The workspace that is selected decides where a local backend keeps the state, not only the path.
+func TestApplyInSelectedWorkspace(t *testing.T) {
+	t.Parallel()
+	project := appliedProject(t)
+	kept := t.TempDir()
+	shell(t, filepath.Join(project, "infrastructure"), `
+		for unit in lost kept; do
+			mkdir $unit
+			cat >$unit/terragrunt.hcl <<'END'
+terraform {
+  before_hook "workspace" {
+    commands = ["plan", "apply"]
+    execute  = ["tofu", "workspace", "select", "-or-create", "prod"]
+  }
+}
+END
+			echo 'resource "terraform_data" "a" {}' >$unit/main.tf
+		done
+		printf 'terraform {\n  backend "local" {\n    path = "%s/lost.tfstate"\n  }\n}\n' "$KEPT" >>lost/main.tf
+		printf 'terraform {\n  backend "local" {\n    workspace_dir = "%s"\n  }\n}\n' "$KEPT" >>kept/main.tf`, "KEPT="+kept)
+	run := apply(t, project, 1)
+	run.checkStatuses(t, map[string]string{"lost": "failed", "kept": "applied", "network": "applied"})
+	run.checkError(t, "lost", "configure a backend")
+	if _, err := os.Stat(filepath.Join(kept, "prod/terraform.tfstate")); err != nil {
+		t.Error(err)
+	}
+}
+
+// Everything was applied, but a hook's own apply couldn't save its state.
+func TestUnsavedStateAfterSuccess(t *testing.T) {
+	t.Parallel()
+	project := appliedProject(t)
+	appendTo(t, project, "standalone", `terraform {
+  after_hook "test" {
+    commands = ["apply"]
+    execute  = ["sh", "-c", "echo unsaved >errored.tfstate"]
+  }
+}`)
+	run := apply(t, project, 1)
+	run.checkStatuses(t, map[string]string{"standalone": "failed", "network": "applied"})
+	run.checkSaved(t, "apply", "incomplete", "failed")
+	found, err := exec.Command("find", append(run.downloads(t), "-name", "errored.tfstate")...).Output()
+	file := strings.TrimSpace(string(found))
+	if err != nil || file == "" || strings.Contains(file, "\n") {
+		t.Fatalf("the unsaved state is gone: %v %q", err, found)
+	}
+	run.checkError(t, "standalone", file)
+	if log := run.read(t, "private/log.txt"); !strings.Contains(log, file) {
+		t.Error("the log doesn't say where the state is")
+	}
+	if got := run.stderr.String(); !strings.Contains(got, "gruntled: a state couldn't be saved") || strings.Contains(got, project) {
+		t.Errorf("printed %q", got)
+	}
+}
+
+// Something may kill only gruntled's part of an apply. OpenTofu goes on then, and gruntled must wait for it.
+func TestKilledStandIn(t *testing.T) {
+	t.Parallel()
+	project := appliedProject(t)
+	file := filepath.Join(t.TempDir(), "apply")
+	run := newRun(t, "apply", project)
+	run.cmd.Env = append(run.cmd.Env, replaceCommand(t, "tofu", `[ "$1" = apply ] && grep -q random_id main.tf`,
+		`echo $PPID >`+file+`.pid; touch `+file+`.started; for i in $(seq 50); do echo still working; sleep 0.1; done; touch `+file+`.finished; exit 0`))
+	if err := run.cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	waitForFile(t, file+".started")
+	shell(t, project, "kill -9 $(cat "+file+".pid)")
+	_ = run.cmd.Wait()
+	if exit := run.cmd.ProcessState.ExitCode(); exit != 1 {
+		t.Errorf("exit code %d, want 1", exit)
+	}
+	if _, err := os.Stat(file + ".finished"); err != nil {
+		t.Error("gruntled didn't wait for OpenTofu, or OpenTofu was killed")
+	}
+	run.checkApplied(t, false)
+	run.checkStatuses(t, map[string]string{"database": "failed", "dns": "blocked", "network": "applied"})
+	if log := run.read(t, "private/log.txt"); !strings.Contains(log, "still working") {
+		t.Error("OpenTofu's output is lost")
 	}
 }
