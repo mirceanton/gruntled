@@ -126,6 +126,7 @@ Both containers use the same image.
 /data/work/.gruntled               says that gruntled created the files above and can delete them
 /data/cache/providers              provider cache
 /data/state/runner.lock            locked while a server runs, see "Deployment"
+/data/state/pull-requests.json     which answers open PRs already have, see "Queue"
 /data/state/last-applied.json      last commit applied successfully
 /data/state/blocked.json           present when applies are blocked
 /scratch/<run-id>/                 saved plans and plan JSON
@@ -217,10 +218,9 @@ The interface grows with the features that need it. In full:
 type Forge interface {
     ListPullRequests(ctx context.Context) ([]PullRequest, error)
     BranchHead(ctx context.Context, branch string) (Commit, error)
-    ChangedFiles(ctx context.Context, base, head string) ([]string, error)
     Fetch(ctx context.Context, dir, branch, commit string) error
     SetCheck(ctx context.Context, commit string, s PublicSummary) error
-    UpsertComment(ctx context.Context, pr int, s PublicSummary) error
+    UpsertComment(ctx context.Context, s PublicSummary) error
     UpsertDriftIssue(ctx context.Context, s PublicSummary) error
     CloseDriftIssue(ctx context.Context) error
 }
@@ -233,12 +233,26 @@ type Forge interface {
 | Event | Action |
 |---|---|
 | New commit on a same-repo PR, infrastructure files changed | Queue a plan |
-| New commit on a PR, no infrastructure files changed | Post a passing check: "No infrastructure changes" |
+| New commit on a same-repo PR, no infrastructure files changed | Post a passing check: "No infrastructure changes" |
 | PR that targets another branch | Nothing, because merging it changes nothing that is applied. It is planned once it targets `main` |
 | Fork PR | Post a neutral check: "Not planned" |
 | `main` moved, infrastructure files changed since the last successful apply | Queue an apply |
 | Apply schedule | Queue an apply of `main` |
 | Drift schedule | Queue a drift check |
+
+**Infrastructure files** are those that `INFRA_PATHS` names, everything in the working directory and every `.gitattributes`,
+which can change how other files are checked out. If one of them is a symbolic link, what it leads to counts as well, through
+any further links. If git can't tell where a link leads, every file counts. `INFRA_PATHS` has to name everything else in the
+repo that units read, such as shared modules, because a PR that changes only other files passes without a plan. The check
+says so.
+
+A PR is compared locally: current `main` with `main` after merging the PR. The PR's own list of files isn't enough, because
+a merge applies its changes to files that `main` has renamed since. GitHub's API also leaves out files after the first 300.
+So the server only knows whether a PR needs a plan once it has fetched the commit. That happens when the PR has its turn in
+the queue. If the comparison fails, the PR isn't taken for one without infrastructure changes.
+
+A fork's commits are never fetched, so its check says "Not planned" whatever it changes. A check belongs to a commit, not to
+a PR. So a fork PR whose newest commit is also that of a same-repo PR gets no check of its own, which could hide a failure.
 
 Comparing `main` with the *last successful apply*, not the previous commit, means a missed poll or failed apply is never skipped.
 
@@ -264,16 +278,22 @@ When a plan ends with a result, the server polls right away instead of waiting f
 one comes when it would have come anyway. A plan that was cancelled, or an attempt without a result, causes no extra poll: the
 poll that cancelled a plan has already queued what follows, and an attempt that failed has to wait.
 
+The check and the comment are posted separately. If one fails, only that one is tried again. What was posted is on disk, so a
+restart repeats nothing: the run says whether its check was posted, and `pull-requests.json` has the rest, which no run can
+hold. That is what each open PR's comment shows, the checks of PRs without a run, and which commits change no infrastructure
+files, with the `INFRA_PATHS` for which that is true. If that file is lost, checks and comments are posted again in place.
+
 Results are posted one after another next to polling, so a slow GitHub doesn't delay cancelling. The PRs are listed again
 before each post, and a result whose commit is no longer the PR's newest isn't posted. A commit that is pushed during the
 post itself can't be noticed any more.
 
-A download or post that fails is tried again on its own. The waits belong to one commit of one PR, start at the poll interval
-and double, up to 15 minutes. They don't hold up other PRs: a result that hasn't failed goes before those that have, so at
-most it waits for the request that is under way. A download uses the queue, so one that hangs blocks it until its limit, see
-"Plan" below. If listing the PRs fails while results are being posted, posting stops and the next poll that works finds them
-again. So once the queued plans have failed to download, an outage leaves only polls, less and less often. The waits are kept in memory, but the results are on
-disk, so a restart loses none and tries them right away.
+A download or post that fails is tried again on its own. The waits belong to the plan, the check or the comment of one commit
+of one PR. They start at the poll interval and double, up to 15 minutes. They don't hold up other PRs: a result that hasn't
+failed goes before those that have, so at most it waits for the request that is under way. Answers to forks go last, because
+anyone can open many such PRs. A download uses the queue, so one that hangs blocks it until its limit, see "Plan" below. If
+listing the PRs fails while results are being posted, posting stops and the next poll that works finds them again. So once
+the queued plans have failed to download, an outage leaves only polls, less and less often. The waits are kept in memory, but
+the results are on disk, so a restart loses none and tries them right away.
 
 **Time limit.** An attempt that takes longer than `RUN_TIMEOUT` is stopped, so nothing blocks the queue forever. For a plan:
 
@@ -287,7 +307,9 @@ disk, so a restart loses none and tries them right away.
 
 ### Plan
 
-1. Check out the PR **merged into current `main`**, because that is what will be applied. A merge conflict fails the check.
+1. Compare current `main` with the PR merged into it. If no infrastructure file differs, stop here, see "Triggers".
+   Otherwise, check out the PR **merged into current `main`**, because that is what will be applied. A merge conflict fails
+   the check, whichever files it concerns.
    The merge commit exists only locally, so runs and checks name the PR's own commit.
 2. Read the secret files and build the child environment.
 3. Run:
@@ -506,6 +528,7 @@ A resource that is forgotten and then created again is high risk because of the 
   instead of `complete`, see section 5.
 - `counts` is left out for a unit that wasn't planned, because zeros would look like no changes.
 - The run ID is the UTC start time and the kind, plus the PR if there is one. If it is taken, it gets a suffix: `-2`, `-3`.
+- `removed_units` names the units and stacks that a PR deletes, see section 11. It is left out if there are none.
 - For a PR, `commit` is the PR's newest commit, not the merge that was planned.
 - A CLI run has no `pr`. Its `commit` is the short `HEAD`, read before Terragrunt creates files. It is left out when there
   is no git repo or there are uncommitted changes, including untracked files.
@@ -527,7 +550,9 @@ private/log.txt              full Terragrunt log
 ### `run.json`
 
 Holds the run's kind, commit, attempt number, start and end times, status and the lock identity used. A PR run also has
-`pr`, `head` with the full hash of the PR's commit, and `posted_at` once GitHub has the result. Plans take no lock, so theirs has no lock identity. Status is `running`, `succeeded`, `failed`, `interrupted` or `blocked`. A drift check that finds drift has `succeeded`. Files are written to a temporary name and then renamed, so the UI never reads half a file.
+`pr`, `head` with the full hash of the PR's commit, and `posted_at` once GitHub has the check. It also has `removed_units`
+like `summary.json`, and `not_planned` with the value `merge_conflict` after one, because a run that fails early has no
+`summary.json`. Plans take no lock, so theirs has no lock identity. Status is `running`, `succeeded`, `failed`, `interrupted` or `blocked`. A drift check that finds drift has `succeeded`. Files are written to a temporary name and then renamed, so the UI never reads half a file.
 
 ## 7. GitHub output
 
@@ -536,25 +561,38 @@ Holds the run's kind, commit, attempt number, start and end times, status and th
 | All units planned, no destroys, replaces or forgets | `success` |
 | All units planned, some destroys, replaces or forgets | `neutral` |
 | Any unit failed, blocked or unknown, or a merge conflict | `failure` |
+| No infrastructure changes | `success` |
+| The PR comes from a fork | `neutral` |
 
 `neutral` marks the risk without blocking the merge.
 
-The check is called `gruntled plan`. Its `external_id` is the run ID, so posting a result again updates the check instead
-of adding another. It shows the same table as the comment and links to the run. A run that failed before
-its units were known, such as after a merge conflict, has no `summary.json`. Its check fails without a table, and only the
-private log says why.
+The check is called `gruntled plan`. Its `external_id` is the run ID, or names the PR and the reason if there is no run. So
+posting a result again updates the check instead of adding another. It shows the same table as the comment and links to the
+run. A run that failed before its units were known has no `summary.json`. Its check fails without a table, and only the
+private log says why. After a merge conflict, the check says so, but only the private log names the files.
+
+Each PR has one comment, which shows the result for the commit that it names and is updated in place. It starts with an
+invisible marker, and only a comment that the App itself posted is updated. PRs that aren't planned get no comment, but one
+that already exists is updated, so that it doesn't go on showing an older commit's plan.
+
+Unit names come from directories in the PR, so they are untrusted. They are shown as code, and backticks, pipes and
+characters that can't be printed are replaced by `?`. So a name can't add links, mention anyone or break the table.
 
 Example comment:
 
 ```
-gruntled plan: HIGH risk
+gruntled plan: HIGH risk, not every unit was planned (commit c15c54e)
 
 | Unit                      | Status  | Create | Update | Replace | Destroy | Other |
 |---------------------------|---------|-------:|-------:|--------:|--------:|-------|
 | router-rb5009/firewall    | changes |      1 |      2 |       0 |       1 |       |
 | router-rb5009/dns-server  | failed  |      - |      - |       - |       - |       |
 
-25 units have no changes. Full plan: https://gruntled-mikrotik.example/runs/...
+1 unit removed, resources not destroyed: router-rb5009/old-vlan
+
+25 units have no changes.
+
+Full plan: https://gruntled-mikrotik.example/runs/...
 ```
 
 Applies post a check on the `main` commit. Failed units never include the error text.
@@ -640,7 +678,7 @@ All variables use the `GRUNTLED_` prefix.
 | `GITHUB_APP_ID` | required | ID of the GitHub App. Its key is a secret, see section 8 |
 | `BRANCH` | `main` | Branch to apply, and that PRs must target to be planned. Elsewhere, this document calls it `main` |
 | `WORKING_DIR` | `infrastructure` | Where Terragrunt runs |
-| `INFRA_PATHS` | `root.hcl,infrastructure/**` | Paths that trigger runs |
+| `INFRA_PATHS` | `root.hcl,infrastructure/**` | Paths that trigger runs, separated by commas and relative to the root of the repo. `*` stands for part of a name and `**` for any number of directories. `WORKING_DIR` always counts, see section 5 |
 | `POLL_INTERVAL` | `1m` | GitHub polling |
 | `PUBLIC_URL` | required | Base URL for links |
 | `APPLY_ON_PUSH` | `false` | Apply when `main` changes |
@@ -720,7 +758,7 @@ A JavaScript framework such as React or Svelte would add a Node build and a JSON
 
 ### Deleted units
 
-Terragrunt's `run --all` can't see a removed unit, so its resources stay live. When a PR removes a unit, the comment says "unit removed, resources not destroyed". Automatic destruction can be revisited after the repos are restructured.
+Terragrunt's `run --all` can't see a removed unit, so its resources stay live. When a PR removes a unit, the comment and the check say "unit removed, resources not destroyed" and name it. A unit counts as removed when merging the PR deletes its `terragrunt.hcl`, or a stack's `terragrunt.stack.hcl`. So a unit that moves counts too, because its state may stay behind. A unit that only disappears from a stack's file isn't noticed, because no file of its own is deleted. Automatic destruction can be revisited after the repos are restructured.
 
 ### Metrics
 

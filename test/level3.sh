@@ -33,6 +33,7 @@ start_runner() {
     --env GRUNTLED_REPO=example/infrastructure --env GRUNTLED_GITHUB_APP_ID=12345 \
     --env GRUNTLED_GITHUB_API_URL=http://github:8080 --env GRUNTLED_GIT_URL=http://github:8080/git/example/infrastructure.git \
     --env GRUNTLED_PUBLIC_URL=https://gruntled.example.invalid --env GRUNTLED_POLL_INTERVAL=1s \
+    --env 'GRUNTLED_INFRA_PATHS=root.hcl,modules/**' \
     "${prefix}image" serve >/dev/null
 }
 # wait_for_log <name> <text> [<times>]: waits until a server has printed something, once or more often.
@@ -73,10 +74,12 @@ if [[ $(docker inspect --format '{{.State.ExitCode}}' "${prefix}runner") != 0 ]]
   echo "FAIL: the server didn't stop normally" >&2
   failed=1
 fi
-if [[ $log != *"posted the check"* ]]; then
-  echo "FAIL: the server's log doesn't mention a check" >&2
-  failed=1
-fi
+for part in check comment; do
+  if [[ $log != *"posted the $part"* ]]; then
+    echo "FAIL: the server's log doesn't mention a $part" >&2
+    failed=1
+  fi
+done
 for private in FAKE-SENSITIVE-MARKER "fails to plan on purpose" terraform_data random_ gruntled-test-fake-secret; do
   if [[ $log == *"$private"* ]]; then
     echo "FAIL: the server's log contains '$private'" >&2

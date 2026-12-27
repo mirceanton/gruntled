@@ -2,11 +2,13 @@ package git
 
 import (
 	"errors"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -110,5 +112,77 @@ func TestLeftover(t *testing.T) {
 		if got := leftover(file); got != want {
 			t.Errorf("%s: got %t, want %t", file, got, want)
 		}
+	}
+}
+
+// A merge can change files that the commit itself doesn't touch.
+func TestCompareMerged(t *testing.T) {
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	dir := t.TempDir()
+	git := func(args ...string) string {
+		t.Helper()
+		output, err := exec.Command("git", append([]string{"-C", dir, "-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "maintenance.auto=false"}, args...)...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, output)
+		}
+		return strings.TrimSpace(string(output))
+	}
+	write := func(name, content string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(dir, name)), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	commit := func() string {
+		t.Helper()
+		git("add", ".")
+		git("commit", "--quiet", "--message", "test")
+		return git("rev-parse", "HEAD")
+	}
+	const text = "one\ntwo\nthree\nfour\nfive\n"
+	git("init", "--quiet", "--initial-branch=main")
+	write("draft.tf", text)
+	write("same", "")
+	write("deleted", "to delete")
+	if err := os.Symlink("odd \n target ", filepath.Join(dir, "link")); err != nil {
+		t.Fatal(err)
+	}
+	commit()
+	git("checkout", "--quiet", "-b", "feature")
+	write("draft.tf", text+"six\n")
+	write("odd \tname\n", "")
+	git("rm", "--quiet", "deleted")
+	if err := os.Symlink("same", filepath.Join(dir, "added")); err != nil {
+		t.Fatal(err)
+	}
+	head := commit()
+	git("checkout", "--quiet", "main")
+	git("mv", "draft.tf", "live.tf")
+	write("only-in-main", "")
+	commit()
+
+	changes, err := CompareMerged(t.Context(), dir, "main", head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []ChangedFile{{"added", false}, {"deleted", true}, {"live.tf", false}, {"odd \tname\n", false}}
+	if !slices.Equal(changes.Files, want) {
+		t.Errorf("got %+v, want %+v", changes.Files, want)
+	}
+	if links := map[string]string{"added": "same", "link": "odd \n target "}; !maps.Equal(changes.Links, links) {
+		t.Errorf("got links %q, want %q", changes.Links, links)
+	}
+	if changes, err := CompareMerged(t.Context(), dir, "main", "main"); err != nil || len(changes.Files) > 0 {
+		t.Errorf("without a change: got %v and error %v", changes, err)
+	}
+
+	write("live.tf", "conflict\n")
+	commit()
+	var unusable *UnusableError
+	if _, err := CompareMerged(t.Context(), dir, "main", head); !errors.As(err, &unusable) || !unusable.Conflict {
+		t.Errorf("got error %v, want a conflict", err)
 	}
 }

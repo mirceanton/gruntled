@@ -47,6 +47,9 @@ type record struct {
 	StartedAt time.Time   `json:"started_at"`
 	EndedAt   *time.Time  `json:"ended_at,omitempty"`
 	PostedAt  *time.Time  `json:"posted_at,omitempty"`
+	// These are in summary.json too, but a run that fails early has none.
+	RemovedUnits []string          `json:"removed_units,omitempty"`
+	NotPlanned   result.NotPlanned `json:"not_planned,omitempty"`
 }
 
 // PullRequest is one commit of a pull request.
@@ -135,10 +138,16 @@ func (r *Run) Commit() string { return r.record.Commit }
 // PR returns the number of the run's pull request, or 0.
 func (r *Run) PR() int { return r.record.PR }
 
-// Posted reports whether the run's result has reached GitHub.
+// SetRemovedUnits says which units the pull request deletes. Finish saves it.
+func (r *Run) SetRemovedUnits(names []string) { r.record.RemovedUnits = names }
+
+// SetNotPlanned says why nothing was planned. Finish saves it.
+func (r *Run) SetNotPlanned(why result.NotPlanned) { r.record.NotPlanned = why }
+
+// Posted reports whether the run's check is on GitHub.
 func (r *Run) Posted() bool { return r.record.PostedAt != nil }
 
-// MarkPosted records that the run's result has reached GitHub.
+// MarkPosted records that the run's check is on GitHub.
 func (r *Run) MarkPosted(now time.Time) error {
 	now = now.UTC().Truncate(time.Second)
 	r.record.PostedAt = &now
@@ -150,7 +159,9 @@ func (r *Run) MarkPosted(now time.Time) error {
 func (r *Run) Summary() (result.PublicSummary, error) {
 	data, err := os.ReadFile(filepath.Join(r.Dir, "summary.json"))
 	if errors.Is(err, fs.ErrNotExist) {
-		return result.Summarise(r.ID, r.record.Kind, r.record.PR, r.record.Commit, terragrunt.Versions{}, nil), nil
+		summary := result.Summarise(r.ID, r.record.Kind, r.record.PR, r.record.Commit, terragrunt.Versions{}, nil)
+		summary.RemovedUnits, summary.NotPlanned = r.record.RemovedUnits, r.record.NotPlanned
+		return summary, nil
 	}
 	if err != nil {
 		return result.PublicSummary{}, err

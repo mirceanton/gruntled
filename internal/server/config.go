@@ -28,7 +28,12 @@ type config struct {
 	// secretsDir holds one directory of secrets for Terragrunt and one for the server itself.
 	secretsDir, workDir, cacheDir, stateDir string
 	run                                     run.Config
+	// infraPaths holds the patterns of the files that plans read, and infraSetting is what they were made from.
+	infraPaths   []string
+	infraSetting string
 }
+
+const defaultInfraPaths = "root.hcl,infrastructure/**"
 
 var repoName = regexp.MustCompile(`^[\w.-]+/[\w.-]+$`)
 
@@ -74,7 +79,11 @@ func configFromEnv(ctx context.Context) (config, error) {
 			return c, err
 		}
 	}
-	c.run, err = run.ConfigFromEnv(filepath.Join(c.workDir, planDir))
+	if c.run, err = run.ConfigFromEnv(filepath.Join(c.workDir, planDir)); err != nil {
+		return c, err
+	}
+	c.infraSetting = setting("INFRA_PATHS", defaultInfraPaths)
+	c.infraPaths, err = parseInfraPaths(c.infraSetting, c.run.WorkingDir)
 	return c, err
 }
 

@@ -23,6 +23,8 @@ type Config struct {
 	Results, Scratch string
 	// PullRequest is what the checkout holds, merged into the branch it targets. It is nil outside the server.
 	PullRequest *store.PullRequest
+	// RemovedUnits names the units that the pull request deletes. They are published.
+	RemovedUnits []string
 	// Env is the whole environment of Terragrunt and OpenTofu. If it is nil, they get the one of this process.
 	Env []string
 	// Excuse is asked about a run that is about to fail, with its error if there is one. If it returns an error, something
@@ -40,16 +42,22 @@ func start(ctx context.Context, config Config, kind result.Kind) (*store.Run, er
 		// Terragrunt creates files in the repo, so this must come first.
 		commit = git.Commit(ctx, config.Repo)
 	}
-	return store.Start(config.Results, kind, commit, config.PullRequest, time.Now())
+	saved, err := store.Start(config.Results, kind, commit, config.PullRequest, time.Now())
+	if err == nil {
+		saved.SetRemovedUnits(config.RemovedUnits)
+	}
+	return saved, err
 }
 
-// Fail records a run that failed before Terragrunt could start. reason is private.
-func Fail(ctx context.Context, config Config, kind result.Kind, reason string) error {
+// Fail records a run that failed before Terragrunt could start. why is public, and empty unless there is a public reason.
+// details are private.
+func Fail(ctx context.Context, config Config, kind result.Kind, why result.NotPlanned, details string) error {
 	saved, err := start(ctx, config, kind)
 	if err != nil {
 		return err
 	}
-	return errors.Join(saved.SaveLog([]byte(reason+"\n")), saved.Finish(store.Failed, time.Now()))
+	saved.SetNotPlanned(why)
+	return errors.Join(saved.SaveLog([]byte(details+"\n")), saved.Finish(store.Failed, time.Now()))
 }
 
 // Outcome is what came out of a run that could classify its units.
@@ -95,6 +103,7 @@ func Execute(ctx context.Context, config Config, kind result.Kind) (*Outcome, er
 		Dir:     saved.Dir,
 		LogFile: saved.LogFile(),
 	}
+	outcome.Summary.RemovedUnits = config.RemovedUnits
 	tooLong := errors.Is(err, ErrTimeLimit)
 	switch {
 	case tooLong:

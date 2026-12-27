@@ -46,6 +46,7 @@ func TestServe(t *testing.T) {
 
 	push := func(number int) string {
 		t.Helper()
+		touch(t, hub)
 		commit := hub.Push(t)
 		hub.SetPullRequest(number, commit)
 		return commit
@@ -69,6 +70,23 @@ func TestServe(t *testing.T) {
 	applyScenario(t, "create", hub.Work)
 	first := push(1)
 	expect(first, "success", "| `database` | changes | 1 | 0 | 0 | 0 |", "6 units have no changes.")
+	comment := func(number int, commit string, texts ...string) {
+		t.Helper()
+		waitFor(t, "a comment about "+commit, func() bool {
+			comments := hub.Comments(number)
+			return len(comments) > 0 && strings.Contains(comments[0].Body, "(commit `"+commit[:7]+"`)")
+		})
+		comments := hub.Comments(number)
+		if len(comments) != 1 {
+			t.Errorf("pull request %d has %d comments, want 1", number, len(comments))
+		}
+		for _, text := range texts {
+			if !strings.Contains(comments[0].Body, text) {
+				t.Errorf("%q is missing from:\n%s", text, comments[0].Body)
+			}
+		}
+	}
+	comment(1, first, "gruntled plan: LOW risk", "| `database` | changes | 1 | 0 | 0 | 0 |", "Full plan: https://gruntled.example.invalid/runs/")
 
 	t.Log("a new commit that replaces a resource, while main moves")
 	hub.Checkout(t, "main")
@@ -76,13 +94,17 @@ func TestServe(t *testing.T) {
 	hub.Push(t)
 	hub.Checkout(t, "create")
 	edit(t, filepath.Join(hub.Work, "infrastructure/database/main.tf"), "byte_length = 4", "byte_length = 8")
-	expect(push(1), "neutral", "| `standalone` | changes | 0 | 0 | 0 | 0 | 1 output |")
+	replaced := push(1)
+	expect(replaced, "neutral", "| `standalone` | changes | 0 | 0 | 0 | 0 | 1 output |")
+	comment(1, replaced, "gruntled plan: HIGH risk", "| `standalone` | changes | 0 | 0 | 0 | 0 | 1 output |")
 
 	t.Log("a failed unit, and a plan that shows the marker")
 	hub.Checkout(t, "marker")
 	applyScenario(t, "plan-failure", hub.Work)
 	edit(t, filepath.Join(hub.Work, "infrastructure/secrets/main.tf"), `sensitive("`, `sensitive("NEW-`)
-	expect(push(2), "failure", "| `database` | failed | - |", "| `dns` | blocked | - |", "| `secrets` | changes | 0 | 1 |")
+	failed := push(2)
+	expect(failed, "failure", "| `database` | failed | - |", "| `dns` | blocked | - |", "| `secrets` | changes | 0 | 1 |")
+	comment(2, failed, "HIGH risk, not every unit was planned", "| `database` | failed | - |", "| `dns` | blocked | - |")
 	// Without this the search for the marker would prove nothing.
 	for file, private := range map[string]string{
 		"private/plans/secrets.txt": marker, "private/errors/database.txt": "fails to plan on purpose",
@@ -164,9 +186,71 @@ func TestServe(t *testing.T) {
 		}
 	}
 
+	t.Log("a removed unit")
+	hub.Checkout(t, "removed")
+	applyScenario(t, "remove-unit", hub.Work)
+	removed := push(7)
+	const note = "**1 unit removed, resources not destroyed:** `dns`"
+	expect(removed, "success", note)
+	comment(7, removed, note)
+
+	t.Log("a pull request that only changes documentation, and one that only changes a shared module")
+	hub.Checkout(t, "docs")
+	if err := os.WriteFile(filepath.Join(hub.Work, "README.md"), []byte("new"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	docs := hub.Push(t)
+	hub.SetPullRequest(8, docs)
+	expect(docs, "success", "changes none of the files in `GRUNTLED_INFRA_PATHS`")
+	hub.Checkout(t, "module")
+	applyScenario(t, "edit-module", hub.Work)
+	module := hub.Push(t)
+	hub.SetPullRequest(9, module)
+	expect(module, "success", "| `app/api` | changes | 0 | 1 | 0 | 0 |")
+
+	t.Log("a merge conflict")
+	conflicting := func(value string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(hub.Work, "infrastructure", "conflicting"), []byte(value), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hub.Checkout(t, "conflict")
+	conflicting("theirs")
+	conflict := hub.Push(t)
+	hub.Checkout(t, "main")
+	conflicting("ours")
+	hub.Push(t)
+	hub.SetPullRequest(10, conflict)
+	expect(conflict, "failure", "conflicts with the branch it targets")
+	comment(10, conflict, "gruntled plan: Merge conflict")
+
+	t.Log("a fork")
+	hub.Checkout(t, "fork")
+	touch(t, hub)
+	fork := hub.Push(t)
+	hub.SetForkPullRequest(11, fork, false)
+	expect(fork, "neutral", "forks are never planned")
+	if err := exec.Command("git", "-C", "/data/work/repo.git", "-c", "safe.directory=*", "cat-file", "-e", conflict).Run(); err != nil {
+		t.Errorf("a commit that was fetched can't be found: %v", err)
+	}
+	if exec.Command("git", "-C", "/data/work/repo.git", "-c", "safe.directory=*", "cat-file", "-e", fork).Run() == nil {
+		t.Error("the fork's commit was fetched")
+	}
+	for _, pr := range []string{"pr8", "pr11"} {
+		if found := runs(t, pr); len(found) > 0 {
+			t.Errorf("got runs %v", found)
+		}
+	}
+	for _, number := range []int{8, 11} {
+		if comments := hub.Comments(number); len(comments) > 0 {
+			t.Errorf("pull request %d has comments %+v", number, comments)
+		}
+	}
+
 	received := hub.Received()
 	for _, private := range []string{
-		marker, "fails to plan on purpose", "terraform_data", "random_", "database_password", "mock-", "PRIVATE KEY",
+		marker, "fails to plan on purpose", "terraform_data", "random_", "database_password", "mock-", "PRIVATE KEY", "conflicting",
 		os.Getenv("AWS_SECRET_ACCESS_KEY"), "fake-passphrase-for-tests",
 	} {
 		if strings.Contains(received, private) {
@@ -183,6 +267,14 @@ func TestServe(t *testing.T) {
 	}
 }
 
+// touch changes a file that plans read, without changing any plan.
+func touch(t *testing.T, hub *github.Server) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(hub.Work, "infrastructure", "touched"), []byte(rand.Text()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // TestFullVolume runs a server of its own, whose work directory is on a volume of 20 MB. main always fits.
 func TestFullVolume(t *testing.T) {
 	hub := github.Start(t, "127.0.0.1:0")
@@ -195,7 +287,7 @@ func TestFullVolume(t *testing.T) {
 	if _, err := rand.Read(big); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(hub.Work, "big"), big, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(hub.Work, "infrastructure", "big"), big, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	commit := hub.Push(t)

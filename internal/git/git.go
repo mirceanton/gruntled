@@ -177,6 +177,8 @@ type UnusableError struct {
 	Reason string
 	// Details says where the problem is. It is private.
 	Details string
+	// Conflict means that the commit and the branch can't be merged.
+	Conflict bool
 }
 
 func (e *UnusableError) Error() string { return e.Reason + ": " + e.Details }
@@ -212,7 +214,7 @@ func CheckOutMerged(ctx context.Context, dir, checkout, branch, commit string) e
 	case !fit:
 		return fmt.Errorf("not enough space for the commit: %w", err)
 	}
-	return &UnusableError{"the merged commit can't be checked out", err.Error()}
+	return &UnusableError{Reason: "the merged commit can't be checked out", Details: err.Error()}
 }
 
 // fits reports whether the files of a commit fit on the volume that holds dir, or true if it can't tell.
@@ -237,17 +239,23 @@ func fits(ctx context.Context, dir, commit string) bool {
 	return err != nil || needed+disk.Low <= free
 }
 
-func checkOutMerged(ctx context.Context, dir, checkout, branch, commit string) error {
+// mergeTree merges commit into branch and returns the tree of the result.
+func mergeTree(ctx context.Context, dir, branch, commit string) (string, error) {
 	tree, err := run(ctx, dir, "merge-tree", "--write-tree", "--messages", branch, commit)
 	var exit *exec.ExitError
 	if errors.As(err, &exit) && exit.ExitCode() == 1 {
-		return &UnusableError{"merge conflict", tree}
-	}
-	if err != nil {
-		return err
+		return "", &UnusableError{Reason: "merge conflict", Details: tree, Conflict: true}
 	}
 	// Without a conflict, messages can still follow the tree, for example about a file that merged automatically.
 	tree, _, _ = strings.Cut(tree, "\n")
+	return tree, err
+}
+
+func checkOutMerged(ctx context.Context, dir, checkout, branch, commit string) error {
+	tree, err := mergeTree(ctx, dir, branch, commit)
+	if err != nil {
+		return err
+	}
 	merged, err := run(ctx, dir, "-c", "user.name=gruntled", "-c", "user.email=gruntled@localhost",
 		"commit-tree", "-p", branch, "-p", commit, "-m", "Merge "+commit, tree)
 	if err != nil {

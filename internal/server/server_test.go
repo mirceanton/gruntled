@@ -3,6 +3,7 @@ package server_test
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -223,6 +224,120 @@ func TestPlansNewPullRequestsAndCommits(t *testing.T) {
 	}
 }
 
+// comment waits until the App's only comment on a pull request contains a text.
+func (e *environment) comment(t *testing.T, pr int, text string) string {
+	t.Helper()
+	eventually(t, "a comment with "+text, func() bool {
+		comments := e.github.Comments(pr)
+		return len(comments) > 0 && strings.Contains(comments[0].Body, text)
+	})
+	comments := e.github.Comments(pr)
+	if len(comments) != 1 {
+		t.Errorf("got %d comments, want 1: %+v", len(comments), comments)
+	}
+	return comments[0].Body
+}
+
+func TestCommentIsUpdatedInPlace(t *testing.T) {
+	e := setUp(t)
+	// Neither may be changed, whatever they say. There is more than one page.
+	for i := range 100 {
+		e.github.AddComment(1, i%2, "<!-- gruntled plan -->")
+	}
+	e.github.Checkout(t, "feature")
+	e.unit(t, "network", destroy)
+	first := e.github.Push(t)
+	e.github.SetPullRequest(1, first)
+	// GitHub creates the comment, but its answer is lost.
+	e.github.OnComment(func(r *http.Request) int {
+		if r.Method == http.MethodPost {
+			e.github.OnComment(nil)
+			e.github.LoseNextAnswer()
+		}
+		return 0
+	})
+	stop := e.start(t)
+	body := e.comment(t, 1, first[:7])
+	for _, want := range []string{"gruntled plan: HIGH risk", "| `network` | changes | 0 | 0 | 0 | 1 |", "Full plan: https://gruntled.example.invalid/runs/"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("%q is missing from:\n%s", want, body)
+		}
+	}
+
+	e.unit(t, "network", "")
+	second := e.github.Push(t)
+	e.github.SetPullRequest(1, second)
+	if body := e.comment(t, 1, second[:7]); !strings.Contains(body, "| `network` | failed | - | - | - | - |") {
+		t.Errorf("the failed unit is missing from:\n%s", body)
+	}
+
+	// Going back to an old commit doesn't need another plan, but the comment must show its result again.
+	e.github.SetPullRequest(1, first)
+	e.comment(t, 1, first[:7])
+	stop()
+	e.start(t)
+	e.unit(t, "network", create)
+	third := e.github.Push(t)
+	e.github.SetPullRequest(1, third)
+	e.comment(t, 1, third[:7])
+	if runs := e.runs(t); len(runs) != 3 {
+		t.Errorf("got %d runs, want one per commit", len(runs))
+	}
+}
+
+// Only what failed may be posted again.
+func TestCheckAndCommentAreRetriedSeparately(t *testing.T) {
+	for _, test := range []struct {
+		name         string
+		fail, count  func(*environment, func(*http.Request) int)
+		posted       func(e *environment, commit string) int
+		stillMissing func(e *environment, commit string) int
+	}{
+		{
+			"comment fails", func(e *environment, hook func(*http.Request) int) { e.github.OnComment(hook) },
+			func(e *environment, hook func(*http.Request) int) { e.github.OnCheck(hook) },
+			func(e *environment, commit string) int { return len(e.github.Checks(commit)) },
+			func(e *environment, _ string) int { return len(e.github.Comments(1)) },
+		},
+		{
+			"check fails", func(e *environment, hook func(*http.Request) int) { e.github.OnCheck(hook) },
+			func(e *environment, hook func(*http.Request) int) { e.github.OnComment(hook) },
+			func(e *environment, _ string) int { return len(e.github.Comments(1)) },
+			func(e *environment, commit string) int { return len(e.github.Checks(commit)) },
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			e := setUp(t)
+			var failed, succeeded atomic.Int32
+			test.fail(e, func(*http.Request) int { failed.Add(1); return http.StatusForbidden })
+			test.count(e, func(r *http.Request) int {
+				if r.Method != http.MethodGet {
+					succeeded.Add(1)
+				}
+				return 0
+			})
+			commit := e.open(t, 1)
+			stop := e.start(t)
+			eventually(t, "a few attempts", func() bool { return failed.Load() > 3 })
+			eventually(t, "the other one", func() bool { return test.posted(e, commit) == 1 })
+			// A restart must not forget which one is missing.
+			stop()
+			e.start(t)
+			before := failed.Load()
+			eventually(t, "another attempt", func() bool { return failed.Load() > before })
+			if test.stillMissing(e, commit) != 0 || succeeded.Load() != 1 {
+				t.Errorf("the one that worked was posted %d times", succeeded.Load())
+			}
+			test.fail(e, nil)
+			eventually(t, "the one that failed", func() bool { return test.stillMissing(e, commit) == 1 })
+			e.waitForPoll(t)
+			if succeeded.Load() != 1 {
+				t.Errorf("the one that worked was posted %d times", succeeded.Load())
+			}
+		})
+	}
+}
+
 // Only main has the new unit, and only the pull request has the change.
 func TestPlansTheMergeIntoCurrentMain(t *testing.T) {
 	e := setUp(t)
@@ -247,6 +362,7 @@ func TestPlansTheMergeIntoCurrentMain(t *testing.T) {
 	e.unit(t, "added-later", create)
 	e.github.Push(t)
 	e.github.Checkout(t, "another")
+	e.touch(t)
 	commit = e.github.Push(t)
 	e.github.Checkout(t, "main")
 	e.unit(t, "added-last", create)
@@ -288,14 +404,17 @@ func TestRunsWithoutUnitsFail(t *testing.T) {
 	e.github.Push(t)
 	e.github.SetPullRequest(1, conflict)
 	e.start(t)
-	checkFailed := func(commit string) {
+	checkFailed := func(commit, title string) {
 		t.Helper()
 		check := e.check(t, commit)
-		if check.Conclusion != "failure" || check.Output.Title != "The run failed" || strings.Contains(check.Output.Summary, "network") {
+		if check.Conclusion != "failure" || check.Output.Title != title || strings.Contains(check.Output.Summary, "network") {
 			t.Errorf("got check %+v", check)
 		}
 	}
-	checkFailed(conflict)
+	checkFailed(conflict, "Merge conflict")
+	if body := e.comment(t, 1, conflict[:7]); !strings.Contains(body, "conflicts with the branch it targets") || strings.Contains(body, "network") {
+		t.Errorf("got comment:\n%s", body)
+	}
 	logs, err := filepath.Glob(filepath.Join(e.results, "runs", "*-pr1", "private", "log.txt"))
 	if err != nil || len(logs) != 1 {
 		t.Fatalf("got logs %v and error %v", logs, err)
@@ -311,26 +430,189 @@ func TestRunsWithoutUnitsFail(t *testing.T) {
 	write(t, filepath.Join(e.github.Work, "infrastructure", "OTHER"), "")
 	e.github.Push(t)
 	e.github.Checkout(t, "no-units")
+	e.touch(t)
 	commit := e.github.Push(t)
 	e.github.SetPullRequest(2, commit)
-	checkFailed(commit)
+	checkFailed(commit, "The run failed")
 }
 
 func TestForksAreNeverPlanned(t *testing.T) {
 	e := setUp(t)
 	e.github.Checkout(t, "fork")
+	e.touch(t)
 	fork := e.github.Push(t)
 	e.github.Checkout(t, "deleted-fork")
+	e.touch(t)
 	deleted := e.github.Push(t)
 	e.github.Checkout(t, "own")
+	e.touch(t)
 	own := e.github.Push(t)
 	e.github.SetForkPullRequest(1, fork, false)
 	e.github.SetForkPullRequest(2, deleted, true)
 	e.github.SetPullRequest(3, own)
-	e.start(t)
+	stop := e.start(t)
 	e.check(t, own)
+	for _, commit := range []string{fork, deleted} {
+		check := e.check(t, commit)
+		if check.Name != "gruntled plan" || check.Conclusion != "neutral" || check.Output.Title != "Not planned" || check.DetailsURL != "" {
+			t.Errorf("got check %+v", check)
+		}
+		// Fetching a commit names it in the body of a request to the remote.
+		if strings.Contains(e.github.Received(), "want "+commit) {
+			t.Errorf("%s was fetched", commit)
+		}
+	}
+	if !strings.Contains(e.github.Received(), "want "+own) {
+		t.Error("the search for fetched commits proves nothing")
+	}
 	if runs := e.runs(t); len(runs) != 1 || runs[0]["head"] != own {
 		t.Errorf("got runs %v, want only %s", runs, own)
+	}
+	if comments := slices.Concat(e.github.Comments(1), e.github.Comments(2)); len(comments) > 0 {
+		t.Errorf("got comments %+v", comments)
+	}
+	e.comment(t, 3, own[:7])
+	e.checkPostsNothing(t, stop)
+}
+
+// checkPostsNothing checks that neither this server nor the next one posts anything that was posted before.
+func (e *environment) checkPostsNothing(t *testing.T, stop func()) {
+	t.Helper()
+	e.waitForAnswers(t)
+	posts := func() int {
+		received := e.github.Received()
+		return strings.Count(received, "/check-runs") + strings.Count(received, "/comments")
+	}
+	before := posts()
+	e.waitForPoll(t)
+	stop()
+	e.start(t)
+	e.waitForPoll(t)
+	if after := posts(); after != before {
+		t.Errorf("%d requests were made to post again what was posted before", after-before)
+	}
+}
+
+// waitForAnswers waits until the server has nothing left to post.
+func (e *environment) waitForAnswers(t *testing.T) {
+	t.Helper()
+	posts := func() int { return strings.Count(e.log.String(), "msg=\"posted the") }
+	for before := -1; before != posts(); {
+		before = posts()
+		e.waitForPoll(t)
+		e.waitForPoll(t)
+	}
+}
+
+// A check belongs to a commit, so a fork's check would hide that of a pull request with the same commit.
+func TestForkCannotHideACheck(t *testing.T) {
+	e := setUp(t)
+	e.github.Checkout(t, "own")
+	e.unit(t, "network", "")
+	own := e.github.Push(t)
+	e.github.SetForkPullRequest(1, own, false)
+	e.github.SetPullRequest(2, own)
+	e.start(t)
+	e.check(t, own)
+	e.waitForAnswers(t)
+	if checks := e.github.Checks(own); len(checks) != 1 || checks[0].Conclusion != "failure" {
+		t.Errorf("got checks %+v", checks)
+	}
+}
+
+func TestPullRequestWithoutInfrastructureChanges(t *testing.T) {
+	e := setUp(t)
+	e.github.Checkout(t, "docs")
+	write(t, filepath.Join(e.github.Work, "README.md"), "new")
+	docs := e.github.Push(t)
+	e.github.SetPullRequest(1, docs)
+	stop := e.start(t)
+	check := e.check(t, docs)
+	if check.Name != "gruntled plan" || check.Conclusion != "success" || check.Output.Title != "No infrastructure changes" || check.DetailsURL != "" {
+		t.Errorf("got check %+v", check)
+	}
+	e.checkPostsNothing(t, stop)
+	if runs, comments := e.runs(t), e.github.Comments(1); len(runs) > 0 || len(comments) > 0 {
+		t.Errorf("got runs %v and comments %+v", runs, comments)
+	}
+
+	// A comment about an earlier commit must not stay.
+	e.unit(t, "network", destroy)
+	changed := e.github.Push(t)
+	e.github.SetPullRequest(1, changed)
+	e.comment(t, 1, "HIGH risk")
+	e.unit(t, "network", noChanges)
+	reverted := e.github.Push(t)
+	e.github.SetPullRequest(1, reverted)
+	if body := e.comment(t, 1, reverted[:7]); !strings.Contains(body, "No infrastructure changes") || strings.Contains(body, "HIGH") {
+		t.Errorf("got comment:\n%s", body)
+	}
+}
+
+// Files outside the working directory can matter too. main has moved since, which isn't the pull request's change.
+func TestInfraPathsSetting(t *testing.T) {
+	e := setUp(t)
+	t.Setenv("GRUNTLED_INFRA_PATHS", "root.hcl")
+	e.github.Checkout(t, "module")
+	write(t, filepath.Join(e.github.Work, "modules", "app", "main.tf"), "")
+	module := e.github.Push(t)
+	e.github.Checkout(t, "main")
+	e.unit(t, "added-to-main", create)
+	e.github.Push(t)
+	e.github.SetPullRequest(1, module)
+	stop := e.start(t)
+	if check := e.check(t, module); check.Output.Title != "No infrastructure changes" {
+		t.Errorf("got check %+v", check)
+	}
+	e.waitForAnswers(t)
+	stop()
+
+	// The old answer isn't valid with another setting.
+	t.Setenv("GRUNTLED_INFRA_PATHS", "root.hcl,modules/**")
+	stop = e.start(t)
+	e.comment(t, 1, "added-to-main")
+	stop()
+
+	// Neither is a file that can't be read, and that must not stop the server.
+	write(t, filepath.Join(filepath.Dir(e.work), "state", "pull-requests.json"), "{")
+	e.start(t)
+	eventually(t, "the comment to be posted again", func() bool { return strings.Count(e.log.String(), "posted the comment") > 2 })
+	e.comment(t, 1, "added-to-main")
+	if runs := e.runs(t); len(runs) != 1 {
+		t.Errorf("got runs %v", runs)
+	}
+}
+
+func TestRemovedUnits(t *testing.T) {
+	e := setUp(t)
+	e.unit(t, "old", noChanges)
+	for _, name := range []string{"old", "network"} {
+		write(t, filepath.Join(e.github.Work, "infrastructure", name, "terragrunt.hcl"), "")
+	}
+	e.github.Push(t)
+	e.github.Checkout(t, "remove")
+	if err := os.RemoveAll(filepath.Join(e.github.Work, "infrastructure", "old")); err != nil {
+		t.Fatal(err)
+	}
+	commit := e.github.Push(t)
+	e.github.SetPullRequest(1, commit)
+	e.start(t)
+	const note = "**1 unit removed, resources not destroyed:** `old`"
+	e.comment(t, 1, note)
+	if check := e.check(t, commit); !strings.Contains(check.Output.Summary, note) || check.Conclusion != "success" {
+		t.Errorf("got check %+v", check)
+	}
+
+	// A run that fails before its units are known must not lose the note.
+	if err := os.RemoveAll(filepath.Join(e.github.Work, "infrastructure")); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(e.github.Work, "infrastructure", "OTHER"), "")
+	commit = e.github.Push(t)
+	e.github.SetPullRequest(1, commit)
+	if body := e.comment(t, 1, commit[:7]); !strings.Contains(body, "The run failed") ||
+		!strings.Contains(body, "**2 units removed, resources not destroyed:** `network`, `old`") {
+		t.Errorf("got comment:\n%s", body)
 	}
 }
 
@@ -338,6 +620,7 @@ func TestForksAreNeverPlanned(t *testing.T) {
 func TestManyPullRequests(t *testing.T) {
 	e := setUp(t)
 	e.github.Checkout(t, "own")
+	e.touch(t)
 	own := e.github.Push(t)
 	for number := range 100 {
 		e.github.SetForkPullRequest(number+1, own, false)
@@ -360,6 +643,7 @@ func TestTerragruntEnvironment(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.github.Checkout(t, "feature")
+	e.touch(t)
 	commit := e.github.Push(t)
 	e.github.SetPullRequest(1, commit)
 	e.start(t)
@@ -424,6 +708,7 @@ func TestReplacedSecretsAreUsed(t *testing.T) {
 	e := setUp(t)
 	e.start(t)
 	e.github.Checkout(t, "feature")
+	e.touch(t)
 	commit := e.github.Push(t)
 	e.github.SetPullRequest(1, commit)
 	e.check(t, commit)
@@ -440,6 +725,7 @@ func TestReplacedSecretsAreUsed(t *testing.T) {
 	if err := os.Mkdir(e.calls, 0o700); err != nil {
 		t.Fatal(err)
 	}
+	e.touch(t)
 	commit = e.github.Push(t)
 	e.github.SetPullRequest(1, commit)
 	e.check(t, commit)
@@ -455,6 +741,7 @@ func TestReplacedSecretsAreUsed(t *testing.T) {
 
 	// GitHub can also end a token early.
 	e.github.RevokeToken()
+	e.touch(t)
 	commit = e.github.Push(t)
 	e.github.SetPullRequest(1, commit)
 	e.check(t, commit)
@@ -496,10 +783,17 @@ func TestResultIsPostedOnceGitHubIsBack(t *testing.T) {
 	}
 }
 
-// open pushes an unchanged commit on a new branch and opens a pull request for it.
+// touch changes a file that plans read, without changing any plan.
+func (e *environment) touch(t *testing.T) {
+	t.Helper()
+	write(t, filepath.Join(e.github.Work, "infrastructure", "touched"), rand.Text())
+}
+
+// open pushes a commit that changes no plan on a new branch and opens a pull request for it.
 func (e *environment) open(t *testing.T, number int) (commit string) {
 	t.Helper()
 	e.github.Checkout(t, fmt.Sprintf("open-%d", number))
+	e.touch(t)
 	commit = e.github.Push(t)
 	e.github.SetPullRequest(number, commit)
 	return commit
@@ -696,7 +990,7 @@ func TestChecksAreUpdatedInPlace(t *testing.T) {
 	}
 
 	// GitHub creates the check, but its answer is lost.
-	e.github.LoseNextCheck()
+	e.github.LoseNextAnswer()
 	stop := e.start(t)
 	eventually(t, "the check", posted)
 	if checks := own(); len(checks) != 1 {
@@ -1047,6 +1341,7 @@ func TestBranchSetting(t *testing.T) {
 	e.github.SetPullRequest(1, ignored)
 	e.github.Checkout(t, "into-release")
 	for number := range 2 {
+		e.touch(t)
 		commit := e.github.Push(t)
 		e.github.SetPullRequestInto("tmp_release/1.0", number+2, commit)
 		if number == 0 {
@@ -1064,6 +1359,7 @@ func TestBranchSetting(t *testing.T) {
 func TestOnlyPullRequestsIntoMainArePlanned(t *testing.T) {
 	e := setUp(t)
 	e.github.Checkout(t, "stacked")
+	e.touch(t)
 	stacked := e.github.Push(t)
 	e.github.SetPullRequestInto("develop", 1, stacked)
 	e.start(t)
@@ -1080,6 +1376,7 @@ func TestStoppedPlanIsRepeated(t *testing.T) {
 	hold := filepath.Join(e.calls, "hold")
 	write(t, hold, "")
 	e.github.Checkout(t, "feature")
+	e.touch(t)
 	commit := e.github.Push(t)
 	e.github.SetPullRequest(1, commit)
 	stop := e.start(t)

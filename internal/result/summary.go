@@ -16,7 +16,23 @@ type PublicSummary struct {
 	Risk   Risk                `json:"risk"`
 	Tools  terragrunt.Versions `json:"tools"`
 	Units  []PublicUnit        `json:"units"`
+	// RemovedUnits names the units that the pull request deletes. Their resources stay, and no plan shows them.
+	RemovedUnits []string `json:"removed_units,omitempty"`
+	// NotPlanned says why there are no units, if that is known and public.
+	NotPlanned NotPlanned `json:"not_planned,omitempty"`
 }
+
+// NotPlanned is a public reason why nothing was planned.
+type NotPlanned string
+
+const (
+	// Fork means that the pull request comes from another repo, whose code must never run.
+	Fork NotPlanned = "fork"
+	// NoInfrastructureChanges means that the pull request changes nothing that a plan reads.
+	NoInfrastructureChanges NotPlanned = "no_infrastructure_changes"
+	// MergeConflict means that the pull request can't be merged into the branch that it targets.
+	MergeConflict NotPlanned = "merge_conflict"
+)
 
 // PublicUnit is one unit in a PublicSummary.
 type PublicUnit struct {

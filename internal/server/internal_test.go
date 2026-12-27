@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -72,17 +73,18 @@ type simulation struct {
 	// list and post answer requests. nil means that they work.
 	list func() error
 	post func(commit string) error
-	// lists and posts say when each request arrived.
-	lists []time.Duration
-	posts map[string][]time.Duration
+	// lists, posts and comments say when each request arrived.
+	lists    []time.Duration
+	posts    map[string][]time.Duration
+	comments map[int][]time.Duration
 }
 
 func simulate(t *testing.T, test func(t *testing.T, s *simulation)) {
 	t.Helper()
-	config := config{branch: "main", pollInterval: time.Minute, workDir: t.TempDir()}
+	config := config{branch: "main", pollInterval: time.Minute, workDir: t.TempDir(), stateDir: t.TempDir()}
 	config.run.Results = t.TempDir()
 	synctest.Test(t, func(t *testing.T) {
-		s := &simulation{start: time.Now(), posts: map[string][]time.Duration{}}
+		s := &simulation{start: time.Now(), posts: map[string][]time.Duration{}, comments: map[int][]time.Duration{}}
 		s.server = newServer(config, s, slog.New(slog.DiscardHandler))
 		test(t, s)
 	})
@@ -142,6 +144,13 @@ func (s *simulation) SetCheck(_ context.Context, commit string, _ result.PublicS
 	return s.post(commit)
 }
 
+func (s *simulation) UpsertComment(_ context.Context, summary result.PublicSummary) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.comments[summary.PR] = append(s.comments[summary.PR], time.Since(s.start))
+	return nil
+}
+
 // sleep lets time pass and waits until everything that happens by then is done.
 func sleep(during time.Duration) {
 	time.Sleep(during)
@@ -194,8 +203,12 @@ func TestEachResultIsRetriedOnItsOwn(t *testing.T) {
 				t.Errorf("posted %s after %v, want %v", commit[:1], got, want)
 			}
 		}
-		// One for each poll and one for each post.
-		if len(s.lists) != 51+9 {
+		// The comment doesn't wait for a check that is refused.
+		if want := map[int][]time.Duration{1: minutes(0), 2: minutes(0), 3: minutes(0)}; !maps.EqualFunc(s.comments, want, slices.Equal) {
+			t.Errorf("commented after %v, want %v", s.comments, want)
+		}
+		// One for each poll, one for each check and one for each comment.
+		if len(s.lists) != 51+9+3 {
 			t.Errorf("listed pull requests %d times: %v", len(s.lists), s.lists)
 		}
 	})
@@ -269,7 +282,7 @@ func TestListThatFailsDuringPosting(t *testing.T) {
 func TestCommitIsNotPlannedAgain(t *testing.T) {
 	for _, finished := range []bool{true, false} {
 		var log bytes.Buffer
-		c := config{pollInterval: time.Minute, runTimeout: time.Minute, workDir: t.TempDir(), secretsDir: t.TempDir()}
+		c := config{pollInterval: time.Minute, runTimeout: time.Minute, workDir: t.TempDir(), secretsDir: t.TempDir(), stateDir: t.TempDir()}
 		c.run.Results = t.TempDir()
 		s := newServer(c, nil, slog.New(slog.NewTextHandler(&log, nil)))
 		pr := store.PullRequest{Number: 1, Head: strings.Repeat("a", 40)}
