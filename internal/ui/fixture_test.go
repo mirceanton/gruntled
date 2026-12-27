@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -93,7 +94,7 @@ func (r results) save(t *testing.T, run savedRun) string {
 	if run.units == nil {
 		return id
 	}
-	outcome, changed := "complete", false
+	outcome, changed, risk := "complete", false, 0
 	var units []map[string]any
 	for _, u := range run.units {
 		saved := map[string]any{"name": u.name, "status": u.status, "provisional": u.provisional}
@@ -115,6 +116,14 @@ func (r results) save(t *testing.T, run savedRun) string {
 				saved["planned_counts"] = all
 			}
 		}
+		switch {
+		case !slices.Contains([]string{"changes", "no_changes", "applied"}, u.status) || all["destroy"]+all["replace"]+all["forget"] > 0:
+			risk = max(risk, 3)
+		case all["update"]+all["import"]+all["move"] > 0:
+			risk = max(risk, 2)
+		case all["create"]+all["output"] > 0:
+			risk = max(risk, 1)
+		}
 		units = append(units, saved)
 		if u.plan != "" {
 			r.write(t, dir+"private/plans/"+u.name+".txt", u.plan)
@@ -127,7 +136,8 @@ func (r results) save(t *testing.T, run savedRun) string {
 		outcome = map[bool]string{true: "drifted", false: "clean"}[changed]
 	}
 	r.write(t, dir+"summary.json", map[string]any{
-		"schema": 1, "run_id": id, "kind": run.kind, "result": outcome, "risk": "none",
+		"schema": 1, "run_id": id, "kind": run.kind, "result": outcome, "risk": []string{"none", "low", "medium", "high"}[risk],
+		"pr": run.pr, "commit": run.commit,
 		"tools": map[string]string{"terragrunt": "1.2.0", "opentofu": "1.13.2"}, "units": units,
 	})
 	return id
@@ -142,6 +152,9 @@ type openPR struct {
 
 func (r results) serverStatus(t *testing.T, polled time.Time, prs []openPR, more ...any) {
 	t.Helper()
+	if prs == nil {
+		prs = []openPR{}
+	}
 	status := map[string]any{"schema": 1, "repo": "mirceanton/mikrotik-terraform", "branch": "main", "polled_at": polled.UTC(), "pull_requests": prs}
 	for i := 0; i < len(more); i += 2 {
 		status[more[i].(string)] = more[i+1]

@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -24,8 +25,8 @@ import (
 	"github.com/mirceanton/gruntled/internal/store"
 )
 
-// maxRuns is how many runs the pages look at. The oldest ones beyond that aren't listed, but their links still work.
-const maxRuns = 1000
+// stalled is how long a reader can stop reading before the connection is closed.
+const stalled = 2 * time.Minute
 
 // Config says what to serve.
 type Config struct {
@@ -67,9 +68,10 @@ func Run(ctx context.Context, log io.Writer) error {
 		ErrorLog:          slog.NewLogLogger(slog.DiscardHandler, slog.LevelError),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       10 * time.Second,
-		WriteTimeout:      2 * time.Minute,
-		IdleTimeout:       2 * time.Minute,
-		MaxHeaderBytes:    64 << 10,
+		// send extends this for as long as the reader keeps reading.
+		WriteTimeout:   stalled,
+		IdleTimeout:    2 * time.Minute,
+		MaxHeaderBytes: 64 << 10,
 	}
 	served := make(chan error, 1)
 	go func() { served <- server.Serve(listener) }()
@@ -204,18 +206,18 @@ func (h *handler) knows(host string) bool {
 }
 
 func (h *handler) health(w http.ResponseWriter) {
-	if _, _, err := h.list(0); err != nil {
+	if _, err := h.open(); err != nil {
 		http.Error(w, "GRUNTLED_RESULTS_DIR can't be read", http.StatusServiceUnavailable)
 		return
 	}
 	_, _ = io.WriteString(w, "ok\n")
 }
 
-// list returns the newest runs and how many there are, and logs when they can't be read.
-func (h *handler) list(most int) ([]*store.SavedRun, int, error) {
-	runs, total, err := store.ListRuns(h.Results, most)
+// open looks up which runs there are, and logs when that isn't possible.
+func (h *handler) open() (*store.Runs, error) {
+	runs, err := store.OpenRuns(h.Results)
 	h.noteReading(err)
-	return runs, total, err
+	return runs, err
 }
 
 func (h *handler) noteReading(err error) {
@@ -228,48 +230,59 @@ func (h *handler) noteReading(err error) {
 	}
 }
 
-// state is what the server last said about itself, or nil if that isn't known.
-func (h *handler) state() *store.ServerStatus {
-	status, err := store.ReadServerStatus(h.Results)
-	if err != nil {
-		return nil
-	}
-	return status
+// view returns what is known right now.
+func (h *handler) view(runs *store.Runs) *view {
+	v := newView(h.Now(), runs)
+	var err error
+	v.server, err = store.ReadServerStatus(h.Results)
+	v.unreadable = err != nil
+	return v
 }
 
 func (h *handler) overview(w http.ResponseWriter, _ *http.Request) {
-	runs, _, err := h.list(maxRuns)
-	if err != nil {
-		h.unreadable(w)
-		return
-	}
-	v := newView(h.Now(), h.state(), runs)
-	h.render(w, http.StatusOK, "overview", v.page("Overview", "/", v.overview()))
+	h.pageOfRuns(w, func(v *view) (string, page) { return "overview", v.page("Overview", "/", v.overview()) })
 }
 
 func (h *handler) runs(w http.ResponseWriter, r *http.Request) {
-	runs, total, err := h.list(maxRuns)
+	query := r.URL.Query()
+	h.pageOfRuns(w, func(v *view) (string, page) {
+		return "runs", v.page("Runs", "/runs", v.history(query.Get("kind"), query.Get("result")))
+	})
+}
+
+// pageOfRuns shows a page about many runs. If one of them can't be read, the page would be wrong without saying so.
+func (h *handler) pageOfRuns(w http.ResponseWriter, build func(*view) (name string, content page)) {
+	runs, err := h.open()
 	if err != nil {
 		h.unreadable(w)
 		return
 	}
-	v := newView(h.Now(), h.state(), runs)
-	query := r.URL.Query()
-	h.render(w, http.StatusOK, "runs", v.page("Runs", "/runs", v.history(query.Get("kind"), query.Get("result"), total)))
+	name, content := build(h.view(runs))
+	if err := runs.Err(); err != nil {
+		h.noteReading(err)
+		h.unreadable(w)
+		return
+	}
+	h.render(w, http.StatusOK, name, content)
 }
 
 func (h *handler) run(w http.ResponseWriter, r *http.Request) {
-	run, err := store.ReadRun(h.Results, r.PathValue("id"))
+	runs, err := h.open()
+	if err != nil {
+		h.unreadable(w)
+		return
+	}
+	run, err := runs.Get(r.PathValue("id"))
 	if errors.Is(err, fs.ErrNotExist) {
 		h.notFound(w, r)
 		return
 	}
-	h.noteReading(err)
 	if err != nil {
+		h.noteReading(err)
 		h.unreadable(w)
 		return
 	}
-	v := h.newestRun()
+	v := h.view(runs)
 	body := v.run(run)
 	// Texts that were deleted meanwhile look as if they had never been saved.
 	if !run.Exists() {
@@ -279,24 +292,18 @@ func (h *handler) run(w http.ResponseWriter, r *http.Request) {
 	h.render(w, http.StatusOK, "run", v.page(runTitle(run, v.title(run)), "/runs", body))
 }
 
-// newestRun returns a view that knows only the newest run, which is enough for the header.
-func (h *handler) newestRun() *view {
-	runs, _, err := h.list(1)
-	if err != nil {
-		runs = nil
-	}
-	return newView(h.Now(), h.state(), runs)
-}
-
 func (h *handler) notFound(w http.ResponseWriter, _ *http.Request) {
-	v := h.newestRun()
-	h.render(w, http.StatusNotFound, "problem", v.page("Not found", "", statusCard{
+	runs, err := h.open()
+	if err != nil {
+		runs = &store.Runs{}
+	}
+	h.render(w, http.StatusNotFound, "problem", h.view(runs).page("Not found", "", statusCard{
 		Tone: "quiet", Icon: "search-x", Title: "Nothing here", Text: "There is no such page, or the run has been deleted.",
 	}))
 }
 
 func (h *handler) unreadable(w http.ResponseWriter) {
-	v := newView(h.Now(), nil, nil)
+	v := newView(h.Now(), &store.Runs{})
 	h.render(w, http.StatusServiceUnavailable, "problem", v.page("Results can’t be read", "", statusCard{
 		Tone: "bad", Icon: "circle-x", Title: "The results can’t be read",
 		Text: "So nothing is known about any run. Check that GRUNTLED_RESULTS_DIR is mounted and that gruntled can read it.",
@@ -310,6 +317,19 @@ func (h *handler) render(w http.ResponseWriter, code int, name string, data page
 		panic(err)
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Content-Length", strconv.Itoa(out.Len()))
 	w.WriteHeader(code)
-	_, _ = out.WriteTo(w)
+	send(w, out.Bytes())
+}
+
+// send writes a page of any size to a reader of any speed. Only one who has stopped reading is cut off.
+func send(w http.ResponseWriter, data []byte) {
+	control := http.NewResponseController(w)
+	for part := range slices.Chunk(data, 64<<10) {
+		// Not every ResponseWriter has deadlines, and then there is none to extend.
+		_ = control.SetWriteDeadline(time.Now().Add(stalled))
+		if _, err := w.Write(part); err != nil {
+			return
+		}
+	}
 }

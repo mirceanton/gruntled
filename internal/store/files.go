@@ -1,0 +1,107 @@
+package store
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+)
+
+// maxJSON is the largest JSON file that is read. A summary has a few hundred bytes for each unit.
+const maxJSON = 16 << 20
+
+// saveJSON saves value as a JSON file in dir. See save.
+func saveJSON(dir, name string, value any) error {
+	data, err := json.MarshalIndent(value, "", "  ")
+	if err != nil {
+		return err
+	}
+	return save(dir, name, append(data, '\n'))
+}
+
+// save writes a file in dir. It writes to a temporary name first, so nobody can read half a file. It fails if name leads
+// out of dir.
+func save(dir, name string, data []byte) (err error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, root.Close()) }()
+	if err := root.MkdirAll(filepath.Dir(name), 0o700); err != nil {
+		return err
+	}
+	temporary := name + ".tmp"
+	file, err := root.OpenFile(temporary, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	_, err = file.Write(data)
+	if err == nil {
+		err = file.Sync()
+	}
+	err = errors.Join(err, file.Close())
+	if err == nil {
+		err = root.Rename(temporary, name)
+	}
+	if err != nil {
+		return errors.Join(err, root.Remove(temporary))
+	}
+	return nil
+}
+
+// readJSON reads a JSON file in dir. The error is fs.ErrNotExist if there is none. Its text is for readers of the results.
+func readJSON(dir, name string, value any) error {
+	data, size, err := read(dir, name, 0, maxJSON)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return missing(name)
+	case err != nil:
+		return fmt.Errorf("%s can't be read", name)
+	case size > int64(len(data)), json.Unmarshal(data, value) != nil:
+		return fmt.Errorf("%s is damaged or from another version of gruntled", name)
+	}
+	return nil
+}
+
+// missing is the error for a file that isn't there.
+type missing string
+
+func (m missing) Error() string { return string(m) + " is missing" }
+
+func (m missing) Is(target error) bool { return target == fs.ErrNotExist }
+
+// read returns up to most bytes of a file in dir, and the size of the file. With fromEnd, it starts that many bytes before
+// the end. It never follows a link out of dir, and never waits for a pipe.
+func read(dir, name string, fromEnd int64, most int) (data []byte, size int64, err error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer func() { _ = root.Close() }()
+	info, err := root.Lstat(name)
+	if err != nil {
+		return nil, 0, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, 0, fmt.Errorf("%s isn't a file", name)
+	}
+	file, err := root.Open(name)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer func() { _ = file.Close() }()
+	// The file may have been replaced since, so its size must come from the one that is open.
+	if info, err = file.Stat(); err != nil {
+		return nil, 0, err
+	}
+	if fromEnd > 0 && info.Size() > fromEnd {
+		if _, err := file.Seek(-fromEnd, io.SeekEnd); err != nil {
+			return nil, 0, err
+		}
+	}
+	data, err = io.ReadAll(io.LimitReader(file, int64(most)))
+	return data, info.Size(), err
+}

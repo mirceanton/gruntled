@@ -14,6 +14,14 @@ import (
 	"github.com/mirceanton/gruntled/internal/terragrunt"
 )
 
+func get(root, id string) (*store.SavedRun, error) {
+	runs, err := store.OpenRuns(root)
+	if err != nil {
+		return nil, err
+	}
+	return runs.Get(id)
+}
+
 var start = time.Date(2026, 12, 26, 14, 3, 12, 0, time.UTC)
 
 // planned saves a run of two units, one with a plan that destroys something.
@@ -73,8 +81,7 @@ func TestOutcome(t *testing.T) {
 			}
 		}
 	}
-	asApply := both(replace("run.json", `"kind": "plan"`, `"kind": "apply"`), replace("summary.json", `"kind": "plan"`, `"kind": "apply"`),
-		replace("summary.json", `"counts"`, `"planned_counts"`), replace("summary.json", `"changes"`, `"applied"`),
+	asApply := both(replace("summary.json", `"counts"`, `"planned_counts"`), replace("summary.json", `"changes"`, `"applied"`), replace("summary.json", `"incomplete"`, `"complete"`),
 		replace("summary.json", `"no_changes"`, `"applied"`))
 	for name, test := range map[string]struct {
 		kind   result.Kind
@@ -84,7 +91,7 @@ func TestOutcome(t *testing.T) {
 	}{
 		"plan":                 {result.KindPlan, store.Succeeded, nil, store.Planned},
 		"drift":                {result.KindDrift, store.Succeeded, nil, store.Drifted},
-		"apply":                {result.KindPlan, store.Succeeded, asApply, store.Applied},
+		"apply":                {result.KindApply, store.Succeeded, asApply, store.Applied},
 		"failed":               {result.KindPlan, store.Failed, nil, store.DidFail},
 		"failed, no summary":   {result.KindPlan, store.Failed, remove("summary.json"), store.DidFail},
 		"interrupted":          {result.KindPlan, store.Interrupted, nil, store.WasInterrupted},
@@ -107,10 +114,22 @@ func TestOutcome(t *testing.T) {
 		"changes not counted":  {result.KindPlan, store.Succeeded, replace("summary.json", `"destroy": 1`, `"destroy": 0`), store.Unknown},
 		"counts missing":       {result.KindPlan, store.Succeeded, replace("summary.json", `"counts"`, `"other"`), store.Unknown},
 		"negative counts":      {result.KindPlan, store.Succeeded, replace("summary.json", `"destroy": 1`, `"destroy": -1`), store.Unknown},
+		"count missing":        {result.KindDrift, store.Succeeded, replace("summary.json", `"destroy": 0,`, ``), store.Unknown},
+		"count null":           {result.KindDrift, store.Succeeded, replace("summary.json", `"create": 0`, `"create": null`), store.Unknown},
+		"new kind of change":   {result.KindDrift, store.Succeeded, replace("summary.json", `"create": 0`, `"defer": 3, "create": 0`), store.Unknown},
+		"provisional missing":  {result.KindPlan, store.Succeeded, replace("summary.json", `"provisional": false,`, ``), store.Unknown},
+		"provisional null":     {result.KindPlan, store.Succeeded, replace("summary.json", `"provisional": false`, `"provisional": null`), store.Unknown},
+		"unit twice":           {result.KindPlan, store.Succeeded, replace("summary.json", `"network"`, `"app/api"`), store.Unknown},
+		"counts of an apply":   {result.KindPlan, store.Succeeded, replace("summary.json", `"counts": {`, `"planned_counts": {}, "counts": {`), store.Unknown},
+		"risk missing":         {result.KindPlan, store.Succeeded, replace("summary.json", `"risk"`, `"other"`), store.Unknown},
+		"risk too low":         {result.KindPlan, store.Succeeded, replace("summary.json", `"high"`, `"low"`), store.Unknown},
+		"another commit":       {result.KindPlan, store.Succeeded, replace("summary.json", "c15c54e", "0000000"), store.Unknown},
+		"another PR":           {result.KindPlan, store.Succeeded, replace("summary.json", `"kind"`, `"pr": 7, "kind"`), store.Unknown},
+		"PR not in the ID":     {result.KindPlan, store.Succeeded, replace("run.json", `"attempt"`, `"pr": 7, "head": "abc", "attempt"`), store.Unknown},
 		"clean with changes":   {result.KindDrift, store.Succeeded, replace("summary.json", `"drifted"`, `"clean"`), store.Unknown},
 		"drift not drifted":    {result.KindDrift, store.Succeeded, replace("summary.json", `"drifted"`, `"complete"`), store.Unknown},
 		"no units":             {result.KindPlan, store.Succeeded, replace("summary.json", `"units"`, `"other"`), store.Unknown},
-		"apply not applied": {result.KindPlan, store.Succeeded, both(asApply, replace("summary.json", `"applied"`, `"no_changes"`)),
+		"apply not applied": {result.KindApply, store.Succeeded, both(asApply, replace("summary.json", `"applied"`, `"no_changes"`)),
 			store.Unknown},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -119,9 +138,13 @@ func TestOutcome(t *testing.T) {
 			if test.change != nil {
 				test.change(t, run.Dir)
 			}
-			runs, total, err := store.ListRuns(root, 10)
-			if err != nil || total != 1 || len(runs) != 1 {
-				t.Fatalf("got %v, %d, %v", runs, total, err)
+			saved, err := store.OpenRuns(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			runs := saved.Newest(10)
+			if saved.Len() != 1 || len(runs) != 1 || saved.Err() != nil {
+				t.Fatalf("got %v, %d, %v", runs, saved.Len(), saved.Err())
 			}
 			if got := runs[0].Outcome(); got != test.want {
 				t.Errorf("got %s, want %s (%s)", got, test.want, runs[0].Problem)
@@ -133,7 +156,7 @@ func TestOutcome(t *testing.T) {
 			if !runs[0].StartedAt.Equal(start) {
 				t.Errorf("started at %v", runs[0].StartedAt)
 			}
-			if one, err := store.ReadRun(root, run.ID); err != nil || one.Outcome() != test.want {
+			if one, err := get(root, run.ID); err != nil || one.Outcome() != test.want {
 				t.Errorf("got %v, %v", one, err)
 			}
 		})
@@ -142,10 +165,10 @@ func TestOutcome(t *testing.T) {
 
 func TestListRunsNewestFirst(t *testing.T) {
 	root := t.TempDir()
-	if runs, total, err := store.ListRuns(root, 10); err != nil || len(runs) != 0 || total != 0 {
-		t.Errorf("before the first run: %v, %d, %v", runs, total, err)
+	if runs, err := store.OpenRuns(root); err != nil || len(runs.Newest(10)) != 0 || runs.Len() != 0 {
+		t.Errorf("before the first run: %v, %v", runs, err)
 	}
-	if _, _, err := store.ListRuns(filepath.Join(root, "missing"), 10); err == nil {
+	if _, err := store.OpenRuns(filepath.Join(root, "missing")); err == nil {
 		t.Error("a missing results directory looks like one without runs")
 	}
 	for i := range 11 {
@@ -159,13 +182,17 @@ func TestListRunsNewestFirst(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	runs, total, err := store.ListRuns(root, 3)
-	if err != nil || total != 11 {
-		t.Fatalf("got %d, %v", total, err)
+	runs, err := store.OpenRuns(root)
+	if err != nil || runs.Len() != 11 {
+		t.Fatalf("got %v, %v", runs, err)
 	}
 	var ids []string
-	for _, run := range runs {
+	for i, run := range runs.Newest(3) {
 		ids = append(ids, run.ID)
+		// Only one runs at a time, so an older one was killed.
+		if want := []store.Outcome{store.IsRunning, store.NotFinished, store.NotFinished}[i]; run.Outcome() != want {
+			t.Errorf("%s: got %s", run.ID, run.Outcome())
+		}
 	}
 	if got := strings.Join(ids, " "); got != "20261226T150312Z-plan 20261226T140312Z-plan-10 20261226T140312Z-plan-9" {
 		t.Errorf("got %s", got)
@@ -182,11 +209,11 @@ func TestReadStaysInRun(t *testing.T) {
 	}
 	for _, id := range []string{"", ".", "..", "../runs/" + run.ID, run.ID + "/", run.ID + "/private", "/etc", run.ID + "\x00",
 		"20261226T140312Z-plan-9", strings.Repeat("x", 5000)} {
-		if _, err := store.ReadRun(root, id); !errors.Is(err, fs.ErrNotExist) {
+		if _, err := get(root, id); !errors.Is(err, fs.ErrNotExist) {
 			t.Errorf("%q: got %v", id, err)
 		}
 	}
-	saved, err := store.ReadRun(root, run.ID)
+	saved, err := get(root, run.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -207,7 +234,7 @@ func TestReadStaysInRun(t *testing.T) {
 	if err := run.Discard(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.ReadRun(root, run.ID); !errors.Is(err, fs.ErrNotExist) {
+	if _, err := get(root, run.ID); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("a deleted run: got %v", err)
 	}
 	if saved.Exists() {
@@ -229,7 +256,8 @@ func TestServerStatus(t *testing.T) {
 	if err != nil || got.Repo != want.Repo || !got.PolledAt.Equal(start) || len(got.PullRequests) != 2 || got.PullRequests[0] != want.PullRequests[0] {
 		t.Errorf("got %+v, %v", got, err)
 	}
-	for _, damaged := range []string{"{", `{"schema": 2}`} {
+	for _, damaged := range []string{"{", `{"schema": 2}`, `{"schema": 1, "polled_at": "2026-12-26T14:03:12Z"}`, `{"schema": 1, "pull_requests": []}`,
+		`{"schema": 1, "polled_at": "2026-12-26T14:03:12Z", "pull_requests": null}`} {
 		if err := os.WriteFile(filepath.Join(root, "status.json"), []byte(damaged), 0o600); err != nil {
 			t.Fatal(err)
 		}

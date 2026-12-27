@@ -15,12 +15,12 @@
 
 {{define "changes"}}{{if .Badges}}<span class="flex flex-wrap gap-1.5">{{range .Badges}}{{template "badge" .}}{{end}}</span>{{else}}<span class="text-sm text-muted-foreground">{{.Instead}}</span>{{end}}{{end}}
 
-{{define "lines"}}<pre class="code" tabindex="0">{{range .}}<span{{if .Tone}} class="{{.Tone}}"{{end}}>{{.Text}}</span>{{end}}</pre>{{end}}
+{{define "lines"}}<pre class="code" tabindex="0" role="group" aria-label="{{.Label}}">{{range .Lines}}<span{{if .Tone}} class="{{.Tone}}"{{end}}>{{.Text}}</span>{{end}}</pre>{{end}}
 
 {{define "heading"}}<div class="mb-3 flex flex-wrap items-center justify-between gap-3"><h2 class="text-lg font-semibold tracking-tight">{{.}}</h2></div>{{end}}
 
 {{define "status"}}<div class="card status {{.Tone}} overflow-hidden pt-0!{{if not (or .Map .Meta)}} pb-0!{{end}}"><header class="flex! flex-wrap items-start gap-4 py-6"><span class="tint grid size-11 shrink-0 place-items-center rounded-full">{{icon .Icon "size-5"}}</span><div class="min-w-0 flex-1 basis-64"><h1 class="text-2xl font-semibold tracking-tight text-balance wrap-anywhere sm:text-[28px] sm:leading-9">{{.Title}}</h1><p class="mt-1.5 max-w-[68ch] text-[15px] leading-6 wrap-anywhere text-muted-foreground">{{if .Lead}}<b class="font-medium text-(--tone)">{{.Lead}}</b> {{end}}{{.Text}}{{if .Code}} <code class="font-mono text-sm text-foreground">{{.Code}}</code>{{end}}{{.TextAfter}}</p></div>{{if .GitHub}}<a class="btn" data-variant="outline" data-size="sm" href="{{.GitHub}}" rel="noreferrer">View on GitHub{{icon "external-link" "size-4"}}</a>{{end}}</header>
-{{- with .Map}}<section class="grid gap-4">{{range .Groups}}<div class="{{if not .Marked}}max-sm:hidden {{end}}grid gap-2 sm:grid-cols-[8.5rem_minmax(0,1fr)]"><h3 class="text-sm font-medium wrap-anywhere sm:pt-1" title="{{.Path}}">{{.Name}}</h3><ul class="flex flex-wrap gap-1.5">
+{{- with .Map}}<section class="grid gap-4">{{range .Groups}}<div class="{{if not .Marked}}max-sm:hidden {{end}}grid gap-2 sm:grid-cols-[8.5rem_minmax(0,1fr)]"><h2 class="text-sm font-medium wrap-anywhere sm:pt-1" title="{{.Path}}">{{.Name}}</h2><ul class="flex flex-wrap gap-1.5">
 {{- range .Units}}{{if .Marked}}<li class="inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-[13px] wrap-anywhere tint {{$.Map.Tone}} font-medium" title="{{.Path}}">{{icon $.Map.Icon "size-3.5"}}{{.Name}}<span class="sr-only">: {{$.Map.Word}}</span></li>
 {{- else}}<li class="inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-[13px] wrap-anywhere text-muted-foreground border border-border max-sm:hidden" title="{{.Path}}">{{icon "check" "size-3.5"}}{{.Name}}<span class="sr-only">: {{$.Map.RestWord}}</span></li>{{end}}{{end -}}
 </ul></div>{{end}}<p class="text-sm text-muted-foreground sm:hidden">{{.Rest}} {{if eq .Rest 1}}unit{{else}}units{{end}} {{.RestWord}}</p></section>{{end}}

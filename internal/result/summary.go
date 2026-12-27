@@ -31,13 +31,13 @@ type PublicUnit struct {
 type Completion string
 
 const (
-	// Complete means that every unit was planned. A drift check says Clean or Drifted instead.
+	// Complete means that every unit was planned, or applied by an apply. A drift check says Clean or Drifted instead.
 	Complete Completion = "complete"
 	// Clean means that no unit has changes.
 	Clean Completion = "clean"
 	// Drifted means that at least one unit has changes.
 	Drifted Completion = "drifted"
-	// Incomplete means that at least one unit wasn't planned, whatever the others show.
+	// Incomplete means that at least one unit wasn't planned or applied, whatever the others show.
 	Incomplete Completion = "incomplete"
 )
 
@@ -48,7 +48,7 @@ func completion(kind Kind, units []Unit) Completion {
 	}
 	changed := false
 	for _, unit := range units {
-		if !unit.Status.Planned() {
+		if kind == KindApply && unit.Status != Applied || kind != KindApply && !unit.Status.Planned() {
 			return Incomplete
 		}
 		changed = changed || unit.Status == Changes

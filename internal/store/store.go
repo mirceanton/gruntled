@@ -1,4 +1,5 @@
-// Package store writes run directories. It owns their layout, which is in sections 4 and 6 of docs/design.md.
+// Package store writes and reads the results directory: the runs, and what the server saves for the private UI. It owns
+// their layout, which is in sections 4 and 6 of docs/design.md, and decides whether a saved run can be believed.
 package store
 
 import (
@@ -55,8 +56,6 @@ type PullRequest struct {
 	Number int
 	// Head is the full hash of the commit.
 	Head string
-	// Title is only for readers of the run.
-	Title string
 }
 
 // Start creates a run's directory under root and records it as running. commit can be empty, and pr
@@ -88,7 +87,7 @@ func Start(root string, kind result.Kind, commit string, pr *PullRequest, now ti
 		ID:  id,
 		Dir: filepath.Join(runs, id),
 		record: record{
-			RunID: id, Kind: kind, Commit: commit, PR: pr.Number, Title: pr.Title, Head: pr.Head,
+			RunID: id, Kind: kind, Commit: commit, PR: pr.Number, Head: pr.Head,
 			Attempt: 1, Status: Running, StartedAt: now,
 		},
 	}
@@ -132,6 +131,12 @@ func FindPlan(root string, pr PullRequest) (*Run, error) {
 
 // Discard deletes a run that hasn't finished, as if it had never started.
 func (r *Run) Discard() error { return os.RemoveAll(r.Dir) }
+
+// SetTitle records the title of the run's pull request, for readers of the run.
+func (r *Run) SetTitle(title string) error {
+	r.record.Title = title
+	return r.saveJSON("run.json", r.record)
+}
 
 // Commit returns the short hash of the run's commit, or nothing if no commit matches.
 func (r *Run) Commit() string { return r.record.Commit }
@@ -193,41 +198,6 @@ func (r *Run) SaveResults(units []terragrunt.Unit, summary result.PublicSummary)
 	return r.saveJSON("summary.json", summary)
 }
 
-// saveJSON saves value as a JSON file. See save.
-func (r *Run) saveJSON(name string, value any) error {
-	data, err := json.MarshalIndent(value, "", "  ")
-	if err != nil {
-		return err
-	}
-	return r.save(name, append(data, '\n'))
-}
+func (r *Run) saveJSON(name string, value any) error { return saveJSON(r.Dir, name, value) }
 
-// save writes a file in the run's directory. It writes to a temporary name first, so nobody can read half a file. It
-// fails if name leads out of the directory.
-func (r *Run) save(name string, data []byte) (err error) {
-	root, err := os.OpenRoot(r.Dir)
-	if err != nil {
-		return err
-	}
-	defer func() { err = errors.Join(err, root.Close()) }()
-	if err := root.MkdirAll(filepath.Dir(name), 0o700); err != nil {
-		return err
-	}
-	temporary := name + ".tmp"
-	file, err := root.OpenFile(temporary, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
-	if err != nil {
-		return err
-	}
-	_, err = file.Write(data)
-	if err == nil {
-		err = file.Sync()
-	}
-	err = errors.Join(err, file.Close())
-	if err == nil {
-		err = root.Rename(temporary, name)
-	}
-	if err != nil {
-		return errors.Join(err, root.Remove(temporary))
-	}
-	return nil
-}
+func (r *Run) save(name string, data []byte) error { return save(r.Dir, name, data) }

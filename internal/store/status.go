@@ -1,12 +1,10 @@
 package store
 
 import (
-	"encoding/json"
 	"errors"
-	"fmt"
 	"io/fs"
 	"os"
-	"path/filepath"
+	"regexp"
 	"time"
 )
 
@@ -33,9 +31,22 @@ type OpenPullRequest struct {
 	Title  string `json:"title"`
 	// Head is the full hash of its newest commit.
 	Head string `json:"head"`
-	// Skipped says why it is never planned: "fork" or "other_branch". It is empty if it is planned.
-	Skipped string `json:"skipped,omitempty"`
+	// Skipped says why it is never planned. It is empty if it is planned.
+	Skipped Skipped `json:"skipped,omitempty"`
 }
+
+// Skipped is a reason to never plan a pull request.
+type Skipped string
+
+const (
+	SkippedFork        Skipped = "fork"
+	SkippedOtherBranch Skipped = "other_branch"
+)
+
+var repo = regexp.MustCompile(`^[\w.-]+/[\w.-]+$`)
+
+// IsRepo reports whether name looks like owner/name.
+func IsRepo(name string) bool { return repo.MatchString(name) }
 
 // Blocked says why nothing is applied: the state of these units couldn't be saved.
 type Blocked struct {
@@ -50,25 +61,25 @@ func SaveServerStatus(root string, status ServerStatus) error {
 	}
 	status.Schema = 1
 	status.PolledAt = status.PolledAt.UTC().Truncate(time.Second)
-	return (&Run{Dir: root}).saveJSON(statusName, status)
+	if status.PullRequests == nil {
+		// Without a list, readers couldn't know that there are none.
+		status.PullRequests = []OpenPullRequest{}
+	}
+	return saveJSON(root, statusName, status)
 }
 
 // ReadServerStatus returns nil if no server has saved anything under root.
 func ReadServerStatus(root string) (*ServerStatus, error) {
-	// It has the same protection as the files of a run.
-	data, size, err := (&SavedRun{dir: root}).read(statusName, 0, maxJSON)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
 	var status ServerStatus
-	if size > int64(len(data)) || json.Unmarshal(data, &status) != nil {
-		return nil, fmt.Errorf("%s is damaged", filepath.Join(root, statusName))
-	}
-	if status.Schema != 1 {
-		return nil, fmt.Errorf("%s was written by another version of gruntled", filepath.Join(root, statusName))
+	switch err := readJSON(root, statusName, &status); {
+	case errors.Is(err, fs.ErrNotExist):
+		return nil, nil
+	case err != nil:
+		return nil, err
+	case status.Schema != 1:
+		return nil, errors.New("status.json was written by another version of gruntled")
+	case status.PullRequests == nil || status.PolledAt.IsZero():
+		return nil, errors.New("status.json is incomplete")
 	}
 	return &status, nil
 }

@@ -3,14 +3,17 @@ package ui_test
 import (
 	"fmt"
 	"html"
+	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/mirceanton/gruntled/internal/ui"
 )
 
 var (
@@ -51,7 +54,7 @@ func TestOverviewShowsAttentionThenPullRequestsThenRuns(t *testing.T) {
 	r, _, _ := mocks(t)
 	inOrder(t, r.get(t, "/", 200),
 		"mirceanton/ mikrotik-terraform", "Planning #193. Checked GitHub 20 seconds ago",
-		"2 units have drifted", "The other 25 match the code, as of the check today at 06:24. The next apply will undo the drift.",
+		"2 units have drifted", "The other 25 match the code, as of the check at 06:24. The next apply will undo the drift.",
 		"25 units in sync",
 		"Needs attention",
 		"Drift in dns-server and dhcp/trusted", "1 to create and 1 to update. First seen today at 06:24.",
@@ -77,7 +80,7 @@ func TestOverviewWhenAllIsWell(t *testing.T) {
 	r.serverStatus(t, now, nil, "next_drift_check", at(26, 22, 24).UTC())
 	page := r.get(t, "/", 200)
 	inOrder(t, page, "Idle. Checked GitHub just now", "All 27 units match the code",
-		"Last checked today at 13:24. The next drift check is today at 22:24.", "No open pull requests", "Recent runs", "Clean No changes")
+		"Last checked today at 13:24. The next drift check is at 22:24.", "No open pull requests", "Recent runs", "Clean No changes")
 	without(t, page, "Needs attention")
 }
 
@@ -211,6 +214,11 @@ func TestRunsThatAreNotComplete(t *testing.T) {
 			inOrder(t, list, "Showing", test.badge)
 			page := r.get(t, "/runs/"+id, 200)
 			inOrder(t, page, test.page...)
+			filtered := r.get(t, "/runs?result="+url.QueryEscape(test.badge), 200)
+			inOrder(t, filtered, "Showing 1 of", test.badge)
+			if !strings.Contains(filtered, "<option selected>"+test.badge+"</option>") {
+				t.Error("the filter doesn't offer what the page shows")
+			}
 			for _, page := range []string{list, page, r.get(t, "/", 200)} {
 				if strings.Contains(page, "tint ok") || strings.Contains(page, "status ok") {
 					t.Error("it looks successful")
@@ -301,8 +309,24 @@ func TestUntrustedTextIsEscaped(t *testing.T) {
 func TestHiddenCharactersAreShown(t *testing.T) {
 	r := newResults(t)
 	id := r.save(t, savedRun{kind: "plan", status: "succeeded", start: at(26, 9, 0), units: []unit{
-		{name: "app", status: "changes", counts: counts{"update": 1}, plan: "a\u202eb\u200bc\x00d\x1b]0;title\x07e\x1b[1mf"}}})
-	inOrder(t, r.get(t, "/runs/"+id, 200), "a<U+202E>b<U+200B>c<U+0000>def")
+		{name: "app", status: "changes", counts: counts{"update": 1}, plan: "a\u202eb\u200bc\x00de\x1b[1mf\r\n" +
+			"a\u3164b\u180ec\u2028d\u2029e\U000e0041f\u115fg\u200dh\u2800i\ufe0fj"}}})
+	inOrder(t, r.get(t, "/runs/"+id, 200), "a<U+202E>b<U+200B>c<U+0000>def",
+		"a<U+3164>b<U+180E>c<U+2028>d<U+2029>e<U+E0041>f<U+115F>g<U+200D>h<U+2800>i\ufe0fj")
+}
+
+// Only colours may be left out. A terminal ignores everything up to the end of some other codes, which may never come.
+func TestNoTextDisappears(t *testing.T) {
+	r := newResults(t)
+	for i, start := range []string{"\x1b]", "\x1b]0;", "\x1b]8;;http://x\x07", "\x1bP", "\x1b_", "\x1b^", "\x1bX", "\x1b[", "\x1b[31", "\x1b[2J", "\x1b[1A", "\x1b[8m", "\x9d", "\r", "\x1b"} {
+		text := "before " + start + "same line\n  # db.main will be destroyed\n\x07\x1b\\after\n"
+		id := r.save(t, savedRun{kind: "plan", status: "failed", start: at(26, 9, i), log: text, units: []unit{
+			{name: "app", status: "failed", err: text, plan: text}}})
+		page := r.get(t, "/runs/"+id, 200)
+		if got := strings.Count(page, "db.main will be destroyed"); got != 3 || strings.Count(page, "same line") != 3 || strings.Count(page, "before") != 3 {
+			t.Errorf("%q hides something:\n%s", start, page)
+		}
+	}
 }
 
 func TestHostilePaths(t *testing.T) {
@@ -414,14 +438,55 @@ func TestEverythingIsEmbedded(t *testing.T) {
 			t.Errorf("the licence of %s is missing", owner)
 		}
 	}
-	// Without its rule, a class that is only in the templates does nothing.
+}
+
+// Without its rule, a class does nothing. Tailwind only makes rules for what it finds in the templates and in app.js.
+func TestEveryClassHasARule(t *testing.T) {
+	r, plan, apply := mocks(t)
+	failed := r.save(t, savedRun{kind: "plan", status: "failed", pr: 9, title: "x", head: "x", commit: "x", start: at(26, 9, 0), units: []unit{
+		{name: "a", status: "unknown"}, {name: "b", status: "blocked"}, {name: "c", status: "failed", err: "Error: x"}}})
+	rare := r.save(t, savedRun{kind: "plan", status: "succeeded", start: at(26, 9, 1), units: []unit{
+		{name: "a", status: "changes", counts: counts{"import": 1, "move": 1, "forget": 1, "output": 1}, plan: "x"}}})
+	other := r.save(t, savedRun{kind: "plan", status: "succeeded", start: at(26, 9, 2)})
+	var pages strings.Builder
+	for _, target := range []string{"/", "/runs", "/runs?result=Clean", "/runs/" + plan, "/runs/" + apply, "/runs/" + failed, "/runs/" + rare, "/runs/" + other} {
+		pages.WriteString(r.get(t, target, 200))
+	}
+	pages.WriteString(r.get(t, "/nope", 404))
+	r.serverStatus(t, now, nil, "blocked", map[string]any{"since": now, "units": []string{"mikrotik/switch-hex"}})
+	pages.WriteString(r.get(t, "/", 200))
+	pages.WriteString(newResults(t).get(t, "/", 200))
+	// Some of these are only in branches that no page above takes.
 	templates, err := filepath.Glob("templates/*.html")
 	if err != nil || len(templates) == 0 {
 		t.Fatal(templates, err)
 	}
-	for _, class := range []string{`md\:grid-cols-\[auto_minmax\(0\,1fr\)_7rem_20\.5rem_8rem\]`, `max-sm\:hidden`, `max-sm\:self-end`} {
-		if !strings.Contains(styles, class) {
-			t.Errorf("the stylesheet lacks %s: run internal/ui/build-css.sh", class)
+	for _, name := range append(templates, "assets/app.js") {
+		source, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pages.WriteString(regexp.MustCompile(`{{.*?}}`).ReplaceAllString(string(source), " "))
+	}
+	styles := r.get(t, "/assets/gruntled.css", 200)
+	classes := make(map[string]bool)
+	for _, match := range regexp.MustCompile(`class(?:Name)?\s*=\s*["']([^"']*)["']`).FindAllStringSubmatch(html.UnescapeString(pages.String()), -1) {
+		for _, class := range strings.Fields(match[1]) {
+			classes[class] = true
+		}
+	}
+	if len(classes) < 100 {
+		t.Fatalf("found only %d classes", len(classes))
+	}
+	// app.js looks for this one.
+	delete(classes, "index")
+	for class := range classes {
+		rule := regexp.MustCompile(`[^\w-]`).ReplaceAllString(class, `\$0`)
+		if class[0] >= '0' && class[0] <= '9' {
+			rule = `\3` + class[:1] + " " + rule[1:]
+		}
+		if !regexp.MustCompile(`\.` + regexp.QuoteMeta(rule) + `([^\w\\-]|$)`).MatchString(styles) {
+			t.Errorf("the stylesheet has no rule for %s", class)
 		}
 	}
 }
@@ -484,42 +549,34 @@ func TestResultsThatCannotBeRead(t *testing.T) {
 	}
 }
 
-// Runs appear and disappear while pages are read.
-func TestReadingWhileRunsChange(t *testing.T) {
-	r := newResults(t)
-	run := savedRun{kind: "plan", status: "succeeded", start: at(26, 9, 0), units: []unit{
-		{name: "app", status: "changes", counts: counts{"destroy": 1}, plan: "THE-PLAN"}}}
-	plan := r.save(t, run)
-	handler := r.handler(t, &strings.Builder{})
-	stop, done := make(chan struct{}), make(chan struct{})
-	go func() {
-		defer close(done)
-		for {
-			select {
-			case <-stop:
-				return
-			default:
-				if err := os.RemoveAll(filepath.Join(r.dir, "runs", plan)); err != nil {
-					t.Error(err)
+// Runs can be deleted at any time. The clock is read after a page has found its runs, and before it reads their plans.
+func TestRunsDeletedWhileReading(t *testing.T) {
+	for target, want := range map[string]int{"/": 200, "/runs": 200, "/runs/PLAN": 404} {
+		t.Run(target, func(t *testing.T) {
+			r, plan, _ := mocks(t)
+			deleted := 0
+			handler, err := ui.New(ui.Config{Results: r.dir, PublicURL: "https://gruntled.example.invalid", Now: func() time.Time {
+				if deleted++; deleted == 1 {
+					if err := os.RemoveAll(filepath.Join(r.dir, "runs", plan)); err != nil {
+						t.Error(err)
+					}
 				}
-				r.save(t, run)
+				return now
+			}}, slog.New(slog.DiscardHandler))
+			if err != nil {
+				t.Fatal(err)
 			}
-		}
-	}()
-	for range 300 {
-		for _, target := range []string{"/", "/runs", "/runs/" + plan} {
-			w := request(handler, http.MethodGet, target)
+			w := request(handler, http.MethodGet, strings.Replace(target, "PLAN", plan, 1))
+			if deleted == 0 {
+				t.Fatal("nothing was deleted")
+			}
 			page := text(w.Body.String())
-			if !slices.Contains([]int{200, 404}, w.Code) {
-				t.Errorf("%s: got %d %s", target, w.Code, page)
+			if w.Code != want || strings.Contains(page, "is missing") {
+				t.Errorf("got %d %s", w.Code, page)
 			}
-			// Whatever is gone already, the page must not be silent about it.
-			if target == "/runs/"+plan && w.Code == 200 && !strings.Contains(page, "THE-PLAN") &&
-				!strings.Contains(page, "is missing") && !strings.Contains(page, "is damaged") {
-				t.Errorf("got %s", page)
+			if want == 404 {
+				inOrder(t, w.Body.String(), "Nothing here", "the run has been deleted")
 			}
-		}
+		})
 	}
-	close(stop)
-	<-done
 }

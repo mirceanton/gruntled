@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Builds assets/gruntled.css with Tailwind's standalone program, which it downloads and checks first. Run it after
-# changing the templates, css/ or the classes in Go code, and commit the result. It needs no Node.
+# changing the templates, css/ or the classes in assets/app.js, and commit the result. Tailwind only looks for classes in
+# those, so Go code may only use classes that css/app.css defines itself, such as the tones. It needs no Node.
 # Usage: internal/ui/build-css.sh [--check]. With --check, it changes nothing and fails if the committed file is outdated.
 set -euo pipefail
 

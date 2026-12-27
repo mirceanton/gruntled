@@ -62,8 +62,12 @@ func TestPullRequestsAreSaved(t *testing.T) {
 		t.Errorf("got %+v", status)
 	}
 	// The run keeps the title after the pull request is closed.
-	runs, _, err := store.ListRuns(e.results, 10)
-	if err != nil || len(runs) != 1 || runs[0].Title != github.Title(1) || runs[0].Outcome() != store.Planned {
+	saved, err := store.OpenRuns(e.results)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runs := saved.Newest(10)
+	if len(runs) != 1 || runs[0].Title != github.Title(1) || runs[0].Outcome() != store.Planned {
 		t.Errorf("got %+v, %v", runs, err)
 	}
 }

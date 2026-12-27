@@ -2,49 +2,119 @@ package ui
 
 import (
 	"fmt"
+	"iter"
 	"path"
 	"regexp"
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 )
 
 // line is one line of a plan or an error. Tone picks its colour, and the sign in the text says the same.
 type line struct{ Tone, Text string }
 
-var (
-	terminalCodes = regexp.MustCompile(`\x1b(\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(\x07|\x1b\\)?)`)
-	changeSign    = regexp.MustCompile(`^\s*(-/\+|\+/-|\+|-|~)\s`)
-	errorStart    = regexp.MustCompile(`^[\s│╷]*Error: `)
-)
-
-// visible removes the colours that tools print, and shows characters that could hide or reorder text as codes.
-func visible(text string) string {
-	text = strings.ReplaceAll(strings.ToValidUTF8(text, "\uFFFD"), "\r", "")
-	return hidden.ReplaceAllStringFunc(terminalCodes.ReplaceAllString(text, ""), func(found string) string {
-		return fmt.Sprintf("<U+%04X>", []rune(found)[0])
-	})
+// code is a block of lines. Label says what it is to those who can't see where it stands.
+type code struct {
+	Label string
+	Lines []line
 }
 
-// hidden matches control characters other than line ends and tabs, and characters that change the direction of text or
-// have no width.
-var hidden = regexp.MustCompile(`[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x{9f}\x{ad}\x{61c}\x{200b}\x{200e}\x{200f}\x{202a}-\x{202e}\x{2060}-\x{2069}\x{feff}]`)
+var (
+	// colours are the only terminal codes that are left out. Others can hide text: some even end only at another code, so
+	// a terminal would ignore everything if that is missing.
+	colours    = regexp.MustCompile(`\x1b\[[0-9;:]{0,30}m`)
+	changeSign = regexp.MustCompile(`^\s*(-/\+|\+/-|\+|-|~)\s`)
+	errorStart = regexp.MustCompile(`^[\s│╷]*Error: `)
+)
+
+// visible removes the colours that tools print, and shows everything else that could hide or reorder text as codes.
+func visible(text string) string {
+	text = strings.ReplaceAll(strings.ToValidUTF8(text, "\uFFFD"), "\r\n", "\n")
+	text = colours.ReplaceAllString(text, "")
+	if strings.IndexFunc(text, hidden) < 0 {
+		return text
+	}
+	var shown strings.Builder
+	shown.Grow(2 * len(text))
+	for _, r := range text {
+		if hidden(r) {
+			fmt.Fprintf(&shown, "<U+%04X>", r)
+		} else {
+			shown.WriteRune(r)
+		}
+	}
+	return shown.String()
+}
+
+// hidden matches characters that nobody can see, or that change the direction of text. Emoji in titles often end with a
+// variation selector, and those two do no harm.
+func hidden(r rune) bool {
+	switch {
+	case r == '\n' || r == '\t' || r == '\ufe0e' || r == '\ufe0f':
+		return false
+	case r < 0x7f:
+		return r < ' '
+	}
+	const emptyBraille = '\u2800'
+	return r == emptyBraille || unicode.In(r, unicode.Cc, unicode.Cf, unicode.Zl, unicode.Zp,
+		unicode.Other_Default_Ignorable_Code_Point, unicode.Variation_Selector)
+}
 
 // oneLine makes a name or a title safe to show in a sentence.
 func oneLine(text string) string {
 	return strings.Join(strings.FieldsFunc(visible(text), unicode.IsSpace), " ")
 }
 
-func splitLines(text string) []string {
-	return strings.Split(strings.Trim(visible(text), "\n"), "\n")
+// linesOf goes through the lines of a text, without empty ones at its start and end.
+func linesOf(text string) iter.Seq[string] {
+	return func(yield func(string) bool) {
+		for l := range strings.SplitSeq(strings.Trim(text, "\r\n"), "\n") {
+			if !yield(visible(strings.TrimSuffix(l, "\r"))) {
+				return
+			}
+		}
+	}
 }
 
-func planLines(text string) []line {
-	var lines []line
-	for _, text := range splitLines(text) {
-		lines = append(lines, planLine(text))
+// lineHTML is about how much HTML and memory a line takes besides its text.
+const lineHTML = 64
+
+// fit returns as many lines of a text as fit into most bytes of HTML, how many bytes that is, and whether it is all.
+func fit(text string, style func(string) line, most int) (lines []line, size int, whole bool) {
+	whole = true
+	if len(text) > most {
+		// HTML is never shorter, apart from the colours. This saves working through text that can't fit.
+		text, whole = text[:max(most, 0)], false
 	}
-	return lines
+	for text := range linesOf(text) {
+		size += lineHTML
+		for i, r := range text {
+			if size > most {
+				if i > 0 {
+					lines = append(lines, style(text[:i]))
+				}
+				return lines, size, false
+			}
+			size += htmlSize(r)
+		}
+		if size > most {
+			return lines, size, false
+		}
+		lines = append(lines, style(text))
+	}
+	return lines, size, whole
+}
+
+// htmlSize returns how many bytes html/template writes for a character.
+func htmlSize(r rune) int {
+	switch r {
+	case '<', '>':
+		return len("&lt;")
+	case '&', '+', '"', '\'':
+		return len("&#43;")
+	}
+	return utf8.RuneLen(r)
 }
 
 func planLine(text string) line {
@@ -58,16 +128,11 @@ func planLine(text string) line {
 	return blank(line{"", text})
 }
 
-func errorLines(text string) []line {
-	var lines []line
-	for _, text := range splitLines(text) {
-		tone := ""
-		if errorStart.MatchString(text) {
-			tone = "destroy"
-		}
-		lines = append(lines, blank(line{tone, text}))
+func errorLine(text string) line {
+	if errorStart.MatchString(text) {
+		return line{"destroy", text}
 	}
-	return lines
+	return blank(line{"", text})
 }
 
 // blank keeps an empty line from collapsing.
@@ -86,7 +151,7 @@ var resourceHeader = regexp.MustCompile(`^  # (.+?) (will be created|will be des
 func highlights(plan string, risky bool) []line {
 	var lines []line
 	inside := ""
-	for _, text := range splitLines(plan) {
+	for text := range linesOf(plan) {
 		if found := resourceHeader.FindStringSubmatch(text); found != nil {
 			switch found[2] {
 			case "will be created":
@@ -152,6 +217,9 @@ func (m *moment) sentence() string {
 	}
 	return "on " + day + " at " + m.clock()
 }
+
+// at is like sentence, but leaves out today, for where that is clear.
+func (m *moment) at() string { return strings.TrimPrefix(m.sentence(), "today ") }
 
 // ago says how long ago something was, such as "20 seconds ago".
 func (m *moment) ago() string {

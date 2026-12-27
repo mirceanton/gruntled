@@ -449,9 +449,10 @@ A resource that is forgotten and then created again is high risk because of the 
 
 `provisional` is true when a unit this one depends on, directly or through other units, also has changes in the same plan. Its real changes may differ after the dependency is applied, so a unit with no changes can be provisional too.
 
-- `result` is `complete` when every unit was planned, otherwise `incomplete`. A drift check says `clean` or `drifted`
-  instead of `complete`, see section 5.
+- `result` is `complete` when every unit was planned, or applied in an apply, otherwise `incomplete`. A drift check says
+  `clean` or `drifted` instead of `complete`, see section 5.
 - `counts` is left out for a unit that wasn't planned, because zeros would look like no changes.
+- An apply has `planned_counts` instead of `counts`.
 - The run ID is the UTC start time and the kind, plus the PR if there is one. If it is taken, it gets a suffix: `-2`, `-3`.
 - For a PR, `commit` is the PR's newest commit, not the merge that was planned.
 - A CLI run has no `pr`. Its `commit` is the short `HEAD`, read before Terragrunt creates files. It is left out when there
@@ -495,6 +496,7 @@ The UI container can't reach GitHub, so the server saves what it learns there af
 }
 ```
 
+- `pull_requests` is there even if it is empty, because readers must be able to tell none from unknown.
 - `skipped` says why a PR is never planned: `fork` or `other_branch`.
 - `blocked` is there only while applies are blocked, and `next_drift_check` only with a drift schedule. The UI shows both, but
   the server doesn't write them until those features exist.
@@ -505,14 +507,22 @@ The UI container can't reach GitHub, so the server saves what it learns there af
 Runs are read while they are written and deleted, and by versions that didn't write them. So a run is shown as planned, applied,
 clean or drifted only if all of this is true:
 
-- `run.json` names this run and a known kind, says `succeeded` and has an end.
-- `summary.json` names the same run and kind and has a known schema.
-- Every unit has a known status that means success, with counts that fit it.
-- The result is the one that these units lead to.
+- `run.json` names this run, with the kind and PR that are in its ID, says `succeeded` and has an end. For a PR, it names the commit.
+- `summary.json` names the same run, kind, PR and commit and has a known schema.
+- Every unit is listed once, says whether it is provisional and has a known status that means success, with counts that fit it.
+- Counts have every kind of change and no unknown one. A missing number is never zero. A new kind therefore needs a new schema.
+- The result and the risk are the ones that these units lead to. The risk of an apply only has to be a known one.
 
 Otherwise the run is failed, interrupted, blocked or running if `run.json` says so, and unknown if not. The page says what is wrong
-with an unknown run. A run that says `running` although a newer one has started is shown as not finished. A plan is compared with
-the newest commit of its PR, so the plan of an older commit never stands for the PR.
+with an unknown run. A run that says `running` although a newer one has started is "Not finished", which is a result of its own in
+lists and filters.
+
+A plan is compared with the newest commit of its PR, so the plan of an older commit never stands for the PR. If a newer plan is so
+damaged that it doesn't name its commit, it hides the older ones, because it could be for the same commit. The ID still says which
+PR it was for.
+
+A `status.json` that can't be read, or lacks `polled_at` or `pull_requests`, could have said that applies are blocked. The overview
+then says that nobody knows, whatever the last drift check found. Without the file there is no server, so nothing is missing.
 
 ## 7. GitHub output
 
@@ -560,7 +570,7 @@ Applies post a check on the `main` commit. Failed units never include the error 
 | A website points its own name at a UI on localhost, and reads it through the reader's browser | The UI answers only to `localhost`, IP addresses and the host in `GRUNTLED_PUBLIC_URL` | None known |
 | Someone reaches the UI directly | Published only on localhost, or restricted to the proxy by a NetworkPolicy | The UI has no login of its own, so exposing its port exposes every plan |
 | Plan text contains HTML | All output is escaped and a strict content security policy is set | None known |
-| Plan text hides or reorders something with invisible or right-to-left characters | They are shown as codes, such as `<U+202E>` | Letters that look alike |
+| Plan text hides or reorders something with invisible or right-to-left characters, or with terminal codes | They are shown as codes, such as `<U+202E>`. Only complete colour codes are left out, and never any text | Letters that look alike, and the two variation selectors that follow emoji |
 | A URL or a unit name leads to another file | Run IDs must match a strict pattern, and files are opened only inside the run's own directory | None known |
 | State bucket is exposed | OpenTofu state encryption | Anyone with the passphrase can read the state |
 | The volume is read | Saved plans and plan JSON stay in memory-backed storage | Readable plans are on the volume. So is any `errored.tfstate`, in plain text until phase 3 turns encryption on |
@@ -709,7 +719,7 @@ Pages are rendered on the server from the result files. There are no actions: an
 
 What the pages do where the mocks leave it open, or show something that isn't saved:
 
-- The top of the overview shows, in this order: blocked applies, a last apply that didn't succeed, the last drift check, or the
+- The top of the overview shows, in this order: blocked applies, a server status that can't be read, a last apply that didn't succeed, the last drift check, or the
   last apply if no drift check has run since. If it knows none of these, it says so.
 - Units are grouped by directory. A directory that lies next to units, such as `services/dhcp`, belongs to its parent's group.
 - Failed and unknown units come first, then blocked ones, then destroys and forgets, replacements, updates, and creates.
@@ -717,8 +727,12 @@ What the pages do where the mocks leave it open, or show something that isn't sa
 - A PR with a plan that isn't complete needs attention too, because its risk is high.
 - A run that isn't complete also shows the end of its private log.
 - A provisional unit doesn't name the unit it depends on, and a PR's run doesn't name the commit of `main` it was merged into.
-- One plan or error is shown up to 1 MiB, and a page up to 16 MiB of them. The page says when something is left out.
-- The newest 1,000 runs are listed. Older ones still open from their links.
+- One plan or error is shown up to 1 MiB, and all of them on a page up to 16 MiB of HTML. The page says when something is left out.
+- A slow reader gets the whole page. Only one who reads nothing for 2 minutes is cut off.
+- The history lists the newest 1,000 runs. Older ones still open from their links, and the overview looks through all runs for the
+  last apply, the last drift check and the plans of open PRs.
+- If the server hasn't polled for 20 minutes, or for an hour during a run, the header says that there is no news from it, whatever
+  the last run says. "Applies blocked" comes before what is running.
 - Times are in the time zone that `TZ` names, or UTC.
 
 ### Stack
@@ -730,7 +744,8 @@ What the pages do where the mocks leave it open, or show something that isn't sa
 - Light and dark themes follow the system until the reader picks one. Every page works at phone width.
 
 `internal/ui/build-css.sh` downloads a fixed version of the standalone program, checks its checksum before every use and builds
-the stylesheet. It has checksums for Linux and macOS on both architectures. The stylesheet is committed, so `go build` alone gives
+the stylesheet. Tailwind looks for classes only in the templates and `app.js`, so Go code uses only classes that `app.css` defines,
+and a test checks that every class has a rule. The script has checksums for Linux and macOS on both architectures. The stylesheet is committed, so `go build` alone gives
 a complete binary, and neither the image nor a release build downloads Tailwind. CI builds it again and fails if it differs. From
 the mocks, the standalone program builds exactly the same stylesheet as the Node version.
 

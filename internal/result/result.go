@@ -13,6 +13,7 @@ type Status string
 const (
 	NoChanges Status = "no_changes"
 	Changes   Status = "changes"
+	Applied   Status = "applied"
 	Failed    Status = "failed"
 	Blocked   Status = "blocked"
 	Unknown   Status = "unknown"

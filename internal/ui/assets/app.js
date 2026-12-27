@@ -29,7 +29,7 @@ index.forEach(a => a.addEventListener('click', event => {
   plan.scrollIntoView();
   plan.querySelector('summary').focus({ preventScroll: true });
   history.replaceState(null, '', a.hash);
-  index.forEach(x => x.toggleAttribute('aria-current', x === a));
+  index.forEach(x => x === a ? x.setAttribute('aria-current', 'true') : x.removeAttribute('aria-current'));
 }));
 
 document.querySelectorAll('[data-copy]').forEach(box => {

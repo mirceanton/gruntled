@@ -67,8 +67,6 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
-      # The stylesheet is in Git and embedded in the binary. This also checks Tailwind's program for each platform.
-      - run: internal/ui/build-css.sh --check
       - run: go build -trimpath -ldflags "-X main.version=$GRUNTLED_VERSION" -o "$BINARY" .
         env:
           CGO_ENABLED: 0

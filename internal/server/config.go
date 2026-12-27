@@ -14,6 +14,7 @@ import (
 	"github.com/mirceanton/gruntled/internal/git"
 	"github.com/mirceanton/gruntled/internal/reason"
 	"github.com/mirceanton/gruntled/internal/run"
+	"github.com/mirceanton/gruntled/internal/store"
 )
 
 // config is the server's configuration. The variables and their defaults are in section 10 of docs/design.md.
@@ -26,8 +27,6 @@ type config struct {
 	secretsDir, workDir, cacheDir string
 	run                           run.Config
 }
-
-var repoName = regexp.MustCompile(`^[\w.-]+/[\w.-]+$`)
 
 func configFromEnv(ctx context.Context) (config, error) {
 	c := config{
@@ -45,7 +44,7 @@ func configFromEnv(ctx context.Context) (config, error) {
 		KeyFile:   filepath.Join(c.secretsDir, "app", "private-key.pem"),
 		PublicURL: setting("PUBLIC_URL", ""),
 	}
-	if !repoName.MatchString(repo) {
+	if !store.IsRepo(repo) {
 		return c, errors.New("GRUNTLED_REPO must be owner/name")
 	}
 	if c.github.AppID == "" {

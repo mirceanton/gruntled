@@ -44,13 +44,13 @@ func loadIcons() map[string]string {
 	return loaded
 }
 
-// icon returns an embedded icon. Both arguments come from gruntled's own code, never from a run.
+// icon returns an embedded icon. Classes for it belong in the templates, because Tailwind doesn't look for them here. Both arguments come from gruntled's own code, never from a run.
 func icon(name, class string) template.HTML {
 	svg, found := icons[name]
 	if !found {
 		panic("no icon " + name)
 	}
-	return template.HTML(strings.Replace(svg, "<svg", `<svg aria-hidden="true" class="`+class+` shrink-0"`, 1))
+	return template.HTML(strings.Replace(svg, "<svg", `<svg aria-hidden="true" class="icon `+class+`"`, 1))
 }
 
 type assetFile struct {

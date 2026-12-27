@@ -3,13 +3,13 @@ package store
 import (
 	"encoding/json"
 	"errors"
-	"fmt"
-	"io"
 	"io/fs"
+	"iter"
 	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"time"
 
 	"github.com/mirceanton/gruntled/internal/result"
@@ -21,7 +21,10 @@ import (
 type Outcome string
 
 const (
-	IsRunning      Outcome = "Running"
+	IsRunning Outcome = "Running"
+	// NotFinished means that the run says it is running, but another one has started since. Only one runs at a time, so it
+	// was killed.
+	NotFinished    Outcome = "Not finished"
 	Planned        Outcome = "Planned"
 	Applied        Outcome = "Applied"
 	Clean          Outcome = "Clean"
@@ -33,15 +36,13 @@ const (
 	Unknown Outcome = "Unknown"
 )
 
-// What applies save. Nothing in this package creates one.
-const (
-	kindApply   result.Kind   = "apply"
-	unitApplied result.Status = "applied"
-	runBlocked  Status        = "blocked"
-)
+// Successful reports whether the run is known to have covered every unit.
+func (o Outcome) Successful() bool {
+	return slices.Contains([]Outcome{Planned, Applied, Clean, Drifted}, o)
+}
 
-// maxJSON is the largest JSON file that is read. A summary has a few hundred bytes for each unit.
-const maxJSON = 16 << 20
+// runBlocked is the status of an apply that didn't start. Nothing in this package saves one yet.
+const runBlocked Status = "blocked"
 
 // SavedRun is a run as its files describe it. Everything in it except the ID is untrusted text.
 type SavedRun struct {
@@ -79,70 +80,166 @@ type SavedUnit struct {
 	PlannedCounts *result.Counts `json:"planned_counts"`
 }
 
+// UnmarshalJSON fails if it isn't known whether the unit is provisional.
+func (u *SavedUnit) UnmarshalJSON(data []byte) error {
+	type plain SavedUnit
+	saved := struct {
+		*plain
+		Provisional *bool `json:"provisional"`
+	}{plain: (*plain)(u)}
+	if err := json.Unmarshal(data, &saved); err != nil {
+		return err
+	}
+	if saved.Provisional == nil {
+		return errors.New("a unit doesn't say whether it is provisional")
+	}
+	u.Provisional = *saved.Provisional
+	return nil
+}
+
+// runID is what the name of a run's directory says about it. Start builds these names.
+type runID struct {
+	name      string
+	startedAt time.Time
+	kind      result.Kind
+	pr        int
+}
+
 // runName is stricter than what a file system allows, because IDs also come from URLs.
-var runName = regexp.MustCompile(`^(\d{8}T\d{6}Z)-([a-z]+)(-[a-z0-9]+)*$`)
+var runName = regexp.MustCompile(`^(\d{8}T\d{6}Z)-([a-z]+)(?:-pr([1-9]\d{0,8}))?(-[a-z0-9]+)*$`)
 
-const runTime = "20060102T150405Z"
+func parseID(name string) (id runID, valid bool) {
+	parts := runName.FindStringSubmatch(name)
+	if parts == nil || len(name) > 100 {
+		return id, false
+	}
+	id = runID{name: name, kind: result.Kind(parts[2])}
+	id.startedAt, _ = time.Parse("20060102T150405Z", parts[1])
+	id.pr, _ = strconv.Atoi(parts[3])
+	return id, true
+}
 
-func validID(id string) bool { return len(id) <= 100 && runName.MatchString(id) }
+// newerFirst compares two runs. Those of the same second only differ in their suffix, and -10 comes after -9.
+func newerFirst(a, b runID) int {
+	if order := b.startedAt.Compare(a.startedAt); order != 0 {
+		return order
+	}
+	if len(a.name) != len(b.name) {
+		return len(b.name) - len(a.name)
+	}
+	if a.name > b.name {
+		return -1
+	}
+	return 1
+}
 
-// ListRuns returns the newest runs under root, newest first, and how many there are in all. A run that is deleted
-// meanwhile is left out.
-func ListRuns(root string, most int) (runs []*SavedRun, total int, err error) {
+// Runs is a results directory at one moment. A run is only read when it is asked for, and then stays as it was. One that
+// has been deleted since is left out.
+type Runs struct {
+	root string
+	// ids has the newest run first.
+	ids  []runID
+	read map[string]*SavedRun
+	err  error
+}
+
+// OpenRuns looks up which runs there are under root.
+func OpenRuns(root string) (*Runs, error) {
+	runs := &Runs{root: root, read: make(map[string]*SavedRun)}
 	entries, err := os.ReadDir(filepath.Join(root, "runs"))
 	if errors.Is(err, fs.ErrNotExist) {
 		// Nothing has run yet, unless the results directory itself is missing.
 		_, err = os.Stat(root)
-		return nil, 0, err
+		return runs, err
 	}
 	if err != nil {
-		return nil, 0, err
+		return nil, err
 	}
-	var ids []string
 	for _, entry := range entries {
-		if entry.IsDir() && validID(entry.Name()) {
-			ids = append(ids, entry.Name())
+		if id, valid := parseID(entry.Name()); valid && entry.IsDir() {
+			runs.ids = append(runs.ids, id)
 		}
 	}
-	slices.SortFunc(ids, func(a, b string) int {
-		// Runs of the same second only differ in their suffix, and -10 comes after -9.
-		if a[:len(runTime)] == b[:len(runTime)] && len(a) != len(b) {
-			return len(b) - len(a)
-		}
-		if a > b {
-			return -1
-		}
-		return 1
-	})
-	for _, id := range ids[:min(most, len(ids))] {
-		run, err := ReadRun(root, id)
-		if errors.Is(err, fs.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			return nil, 0, err
-		}
-		runs = append(runs, run)
-	}
-	return runs, len(ids), nil
+	slices.SortFunc(runs.ids, newerFirst)
+	return runs, nil
 }
 
-// ReadRun returns one run. The error is fs.ErrNotExist if there is none with that ID, whatever the ID contains. Files
-// that can't be used aren't an error, see SavedRun.Problem.
-func ReadRun(root, id string) (*SavedRun, error) {
-	if !validID(id) {
+// Len returns how many runs there are.
+func (r *Runs) Len() int { return len(r.ids) }
+
+// Err returns the first error that kept a run from being read, except that it was deleted. Files that can't be used aren't
+// an error, see SavedRun.Problem.
+func (r *Runs) Err() error { return r.err }
+
+// Newest returns the newest runs, newest first.
+func (r *Runs) Newest(most int) []*SavedRun {
+	var newest []*SavedRun
+	for run := range r.Of(0) {
+		if len(newest) == most {
+			break
+		}
+		newest = append(newest, run)
+	}
+	return newest
+}
+
+// Of goes through the runs of some kinds, or of every kind if there are none, newest first. If pr isn't 0, it only goes
+// through the runs of that pull request.
+func (r *Runs) Of(pr int, kinds ...result.Kind) iter.Seq[*SavedRun] {
+	return func(yield func(*SavedRun) bool) {
+		for _, id := range r.ids {
+			if pr != 0 && id.pr != pr || len(kinds) > 0 && !slices.Contains(kinds, id.kind) {
+				continue
+			}
+			run, err := r.get(id)
+			if err != nil {
+				if r.err == nil && !errors.Is(err, fs.ErrNotExist) {
+					r.err = err
+				}
+				continue
+			}
+			if !yield(run) {
+				return
+			}
+		}
+	}
+}
+
+// Get returns one run. The error is fs.ErrNotExist if there is none with that ID, whatever the ID contains.
+func (r *Runs) Get(id string) (*SavedRun, error) {
+	parsed, valid := parseID(id)
+	if !valid {
 		return nil, fs.ErrNotExist
 	}
-	run := &SavedRun{ID: id, dir: filepath.Join(root, "runs", id)}
-	if info, err := os.Lstat(run.dir); err != nil {
+	return r.get(parsed)
+}
+
+func (r *Runs) get(id runID) (*SavedRun, error) {
+	if run := r.read[id.name]; run != nil {
+		return run, nil
+	}
+	run, err := readRun(filepath.Join(r.root, "runs", id.name), id)
+	if err != nil {
+		return nil, err
+	}
+	if run.outcome == IsRunning && len(r.ids) > 0 && newerFirst(r.ids[0], id) < 0 && r.ids[0].name != id.name {
+		run.outcome = NotFinished
+	}
+	r.read[id.name] = run
+	return run, nil
+}
+
+func readRun(dir string, id runID) (*SavedRun, error) {
+	run := &SavedRun{ID: id.name, Kind: id.kind, PR: id.pr, StartedAt: id.startedAt, outcome: Unknown, dir: dir}
+	if info, err := os.Lstat(dir); err != nil {
 		return nil, err
 	} else if !info.IsDir() {
 		return nil, fs.ErrNotExist
 	}
 	// The record comes first, because it says that the run is over only once everything else has been saved.
-	err := run.readRecord()
-	if err == nil && run.outcome != IsRunning {
-		err = run.readSummary()
+	status, err := run.readRecord()
+	if err == nil && status != Running {
+		err = run.readSummary(status == Succeeded)
 	}
 	if err != nil {
 		run.Problem = err.Error()
@@ -160,26 +257,24 @@ func (r *SavedRun) Exists() bool {
 	return err == nil
 }
 
-func (r *SavedRun) readRecord() error {
-	r.outcome = Unknown
-	parts := runName.FindStringSubmatch(r.ID)
-	r.Kind = result.Kind(parts[2])
-	r.StartedAt, _ = time.Parse(runTime, parts[1])
-
+// readRecord reads run.json. The outcome of a run that succeeded stays unknown until readSummary has confirmed it.
+func (r *SavedRun) readRecord() (Status, error) {
 	var saved record
-	if err := r.readJSON("run.json", &saved); err != nil {
-		return err
+	if err := readJSON(r.dir, "run.json", &saved); err != nil {
+		return "", err
 	}
-	if saved.RunID != r.ID {
-		return errors.New("run.json belongs to another run")
+	if saved.Kind != result.KindPlan && saved.Kind != result.KindDrift && saved.Kind != result.KindApply {
+		return "", errors.New("run.json has a kind of run that this version of gruntled doesn't know")
 	}
-	if saved.Kind != result.KindPlan && saved.Kind != result.KindDrift && saved.Kind != kindApply {
-		return errors.New("run.json has a kind of run that this version of gruntled doesn't know")
+	if saved.RunID != r.ID || saved.Kind != r.Kind || saved.PR != r.PR {
+		return "", errors.New("run.json belongs to another run")
 	}
-	r.Kind, r.PR, r.Title, r.Commit, r.Head, r.Attempt = saved.Kind, saved.PR, saved.Title, saved.Commit, saved.Head, saved.Attempt
-	r.EndedAt = saved.EndedAt
+	r.Title, r.Commit, r.Head, r.Attempt, r.EndedAt = saved.Title, saved.Commit, saved.Head, saved.Attempt, saved.EndedAt
 	if !saved.StartedAt.IsZero() {
 		r.StartedAt = saved.StartedAt
+	}
+	if r.PR != 0 && r.Head == "" {
+		return "", errors.New("run.json doesn't say which commit of the pull request was planned")
 	}
 	switch saved.Status {
 	case Running:
@@ -191,24 +286,26 @@ func (r *SavedRun) readRecord() error {
 	case runBlocked:
 		r.outcome = WasBlocked
 	case Succeeded:
-		// readSummary confirms it.
 	default:
-		return errors.New("run.json has a status that this version of gruntled doesn't know")
+		return "", errors.New("run.json has a status that this version of gruntled doesn't know")
 	}
-	return nil
+	return saved.Status, nil
 }
 
-func (r *SavedRun) readSummary() error {
+// readSummary reads summary.json, and confirms that the run succeeded if run.json says so.
+func (r *SavedRun) readSummary(succeeded bool) error {
 	var saved struct {
 		Schema int                 `json:"schema"`
 		RunID  string              `json:"run_id"`
 		Kind   result.Kind         `json:"kind"`
+		PR     int                 `json:"pr"`
+		Commit string              `json:"commit"`
 		Result result.Completion   `json:"result"`
+		Risk   result.Risk         `json:"risk"`
 		Tools  terragrunt.Versions `json:"tools"`
 		Units  []SavedUnit         `json:"units"`
 	}
-	succeeded := r.outcome == Unknown
-	switch err := r.readJSON("summary.json", &saved); {
+	switch err := readJSON(r.dir, "summary.json", &saved); {
 	case errors.Is(err, fs.ErrNotExist) && !succeeded:
 		// It failed before its units were known.
 		return nil
@@ -216,19 +313,23 @@ func (r *SavedRun) readSummary() error {
 		return err
 	case saved.Schema != 1:
 		return errors.New("summary.json was written by another version of gruntled")
-	case saved.RunID != r.ID || saved.Kind != r.Kind:
+	case saved.RunID != r.ID || saved.Kind != r.Kind || saved.PR != r.PR || saved.Commit != r.Commit:
 		return errors.New("summary.json belongs to another run")
 	}
-	complete, changed := len(saved.Units) > 0, false
+	var units []result.Unit
+	names := make(map[string]bool)
 	for _, unit := range saved.Units {
 		if err := unit.check(r.Kind); err != nil {
 			return err
 		}
-		complete = complete && (unit.Status.Planned() || unit.Status == unitApplied)
-		changed = changed || unit.Status == result.Changes
+		if names[unit.Name] {
+			return errContradiction
+		}
+		names[unit.Name] = true
+		units = append(units, unit.result())
 	}
 	r.Tools, r.Units = saved.Tools, saved.Units
-	if r.outcome == WasInterrupted && r.Kind != kindApply {
+	if r.outcome == WasInterrupted && r.Kind != result.KindApply {
 		// Only an apply can have done something before it was interrupted, see section 6 of docs/design.md.
 		r.Units = nil
 	}
@@ -236,49 +337,59 @@ func (r *SavedRun) readSummary() error {
 		return nil
 	}
 
-	want, outcome := result.Complete, Planned
-	switch {
-	case !complete:
-		want = result.Incomplete
-	case r.Kind == kindApply:
+	want := result.Summarise(r.ID, r.Kind, r.PR, r.Commit, r.Tools, units)
+	outcome := map[result.Completion]Outcome{result.Complete: Planned, result.Clean: Clean, result.Drifted: Drifted}[want.Result]
+	risk := saved.Risk == want.Risk
+	if r.Kind == result.KindApply {
 		outcome = Applied
-	case r.Kind == result.KindDrift && changed:
-		want, outcome = result.Drifted, Drifted
-	case r.Kind == result.KindDrift:
-		want, outcome = result.Clean, Clean
+		// It also depends on what the plan before the apply said, which isn't saved.
+		risk = slices.Contains([]result.Risk{result.None, result.Low, result.Medium, result.High}, saved.Risk)
 	}
-	if !complete || saved.Result != want || r.EndedAt == nil {
+	if want.Result == result.Incomplete || saved.Result != want.Result || !risk || r.EndedAt == nil {
 		return errors.New("run.json says that the run succeeded, but summary.json doesn't agree or the run has no end")
 	}
 	r.outcome = outcome
 	return nil
 }
 
+var errContradiction = errors.New("summary.json contradicts itself")
+
 // check returns an error if the unit contradicts itself or has a status that isn't known.
 func (u SavedUnit) check(kind result.Kind) error {
-	counts := u.Counts
-	if kind == kindApply {
-		counts = u.PlannedCounts
-	}
+	apply := kind == result.KindApply
 	valid := u.Name != ""
 	switch u.Status {
-	case result.NoChanges:
-		valid = valid && kind != kindApply && counts != nil && *counts == (result.Counts{})
-	case result.Changes:
-		valid = valid && kind != kindApply && counts != nil && *counts != (result.Counts{})
-	case unitApplied:
-		valid = valid && kind == kindApply
+	case result.NoChanges, result.Changes:
+		valid = valid && !apply && u.Counts != nil && (*u.Counts == (result.Counts{})) == (u.Status == result.NoChanges)
+	case result.Applied:
+		valid = valid && apply
 	case result.Failed, result.Blocked, result.Unknown:
+		valid = valid && u.Counts == nil
 	default:
 		return errors.New("summary.json has a unit status that this version of gruntled doesn't know")
 	}
-	if c := counts; c != nil && min(c.Create, c.Update, c.Replace, c.Destroy, c.Import, c.Forget, c.Move, c.Output) < 0 {
-		valid = false
-	}
-	if !valid {
-		return errors.New("summary.json contradicts itself")
+	// An apply only knows what was planned, and nothing else saves that.
+	if !valid || apply && u.Counts != nil || !apply && u.PlannedCounts != nil {
+		return errContradiction
 	}
 	return nil
+}
+
+func (u SavedUnit) result() result.Unit {
+	unit := result.Unit{Name: u.Name, Status: u.Status, Provisional: u.Provisional}
+	if u.Counts != nil {
+		unit.Counts = *u.Counts
+	}
+	return unit
+}
+
+// Risk works out the risk level of a plan or drift check again, so that it can't disagree with the units.
+func (r *SavedRun) Risk() result.Risk {
+	var units []result.Unit
+	for _, unit := range r.Units {
+		units = append(units, unit.result())
+	}
+	return result.RunRisk(units)
 }
 
 // PlanText returns the readable plan of a unit, up to most bytes, and whether that cut it off.
@@ -296,65 +407,12 @@ func (r *SavedRun) unitText(dir, unit string, most int) (string, bool, error) {
 	if !filepath.IsLocal(unit) || unit != filepath.Clean(unit) {
 		return "", false, fs.ErrNotExist
 	}
-	data, size, err := r.read(dir+"/"+unit+".txt", 0, most)
+	data, size, err := read(r.dir, dir+"/"+unit+".txt", 0, most)
 	return string(data), size > int64(len(data)), err
 }
 
 // LogEnd returns the last bytes of the run's log, up to most, and whether that left something out.
 func (r *SavedRun) LogEnd(most int) (text string, cut bool, err error) {
-	data, size, err := r.read(logName, int64(most), most)
+	data, size, err := read(r.dir, logName, int64(most), most)
 	return string(data), size > int64(len(data)), err
-}
-
-func (r *SavedRun) readJSON(name string, value any) error {
-	data, size, err := r.read(name, 0, maxJSON)
-	switch {
-	case errors.Is(err, fs.ErrNotExist):
-		return missing(name)
-	case err != nil:
-		return fmt.Errorf("%s can't be read", name)
-	case size > int64(len(data)), json.Unmarshal(data, value) != nil:
-		return fmt.Errorf("%s is damaged", name)
-	}
-	return nil
-}
-
-// missing is the error for a file that isn't there. Its text is shown to readers.
-type missing string
-
-func (m missing) Error() string { return string(m) + " is missing" }
-
-func (m missing) Is(target error) bool { return target == fs.ErrNotExist }
-
-// read returns up to most bytes of one of the run's files, and the size of the file. With fromEnd, it starts that many
-// bytes before the end. It never follows a link out of the run's directory, and never waits for a pipe.
-func (r *SavedRun) read(name string, fromEnd int64, most int) (data []byte, size int64, err error) {
-	root, err := os.OpenRoot(r.dir)
-	if err != nil {
-		return nil, 0, err
-	}
-	defer func() { _ = root.Close() }()
-	info, err := root.Lstat(name)
-	if err != nil {
-		return nil, 0, err
-	}
-	if !info.Mode().IsRegular() {
-		return nil, 0, fmt.Errorf("%s isn't a file", name)
-	}
-	file, err := root.Open(name)
-	if err != nil {
-		return nil, 0, err
-	}
-	defer func() { _ = file.Close() }()
-	// The file may have been replaced since, so its size must come from the one that is open.
-	if info, err = file.Stat(); err != nil {
-		return nil, 0, err
-	}
-	if fromEnd > 0 && info.Size() > fromEnd {
-		if _, err := file.Seek(-fromEnd, io.SeekEnd); err != nil {
-			return nil, 0, err
-		}
-	}
-	data, err = io.ReadAll(io.LimitReader(file, int64(most)))
-	return data, info.Size(), err
 }
