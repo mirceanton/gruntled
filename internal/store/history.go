@@ -6,49 +6,76 @@ import (
 	"sync"
 	"time"
 
+	"github.com/mirceanton/gruntled/internal/clock"
 	"github.com/mirceanton/gruntled/internal/result"
 )
 
-// rereadAfter is how long a run that can't be used stays as it was read. Its files may be replaced, or an error may pass, but
-// reading them again each time would cost too much.
-const rereadAfter = 5 * time.Minute
+const (
+	// rereadAfter is how long a run that can't be used stays as it was read. Its files may be replaced, or an error may pass,
+	// but reading them again each time would cost too much.
+	rereadAfter = 5 * time.Minute
+	// abandonedAfter is how long a run must be seen as running without being the one that this server is running. A run is on
+	// disk a moment before the server says so.
+	abandonedAfter = time.Minute
+)
 
 // Digest is what is worth remembering about a run.
 type Digest struct {
 	ID string
 	// Outcome is Unknown if anything about the run can't be used, also when it says that it failed.
 	Outcome Outcome
-	// At is when the run ended, or started if nobody knows when it ended. If that can't be right, it is when the run was
-	// noticed.
-	At time.Time
+	// At is when the run ended, or started if nobody knows when it ended.
+	At clock.Moment
 	// Took is nil if nobody knows.
 	Took *time.Duration
 	// Units has the number of units for each status. It is nil if they aren't known.
 	Units map[result.Status]int
+
+	// undecided says why the run may be fine although it can't be used now. It is empty for any other.
+	undecided string
 }
 
-// History remembers the runs of a results directory that are over, so that each is read only once. It is safe for concurrent
-// use, but everything waits while the directory doesn't answer.
+// History remembers the runs of a results directory that are over, so that each is read only once. It belongs to the server
+// that has the directory for itself. It is safe for concurrent use, but everything waits while the directory doesn't answer.
 type History struct {
-	root string
-	now  func() time.Time
+	root  string
+	clock clock.Clock
 
 	// mu protects known.
 	mu    sync.Mutex
 	known map[string]remembered
+
+	// runningMu protects running, the ID of the run that this server is running. It isn't held while files are read.
+	runningMu sync.Mutex
+	running   string
 }
 
+// remembered also holds runs that are running.
 type remembered struct {
 	Digest
-	read time.Time
+	// read is when the server read it or, if it seems to be running, when that was last certain or first noticed.
+	read time.Duration
 }
 
-// NewHistory returns what there is to know about the runs under root. now returns the current time.
-func NewHistory(root string, now func() time.Time) *History {
-	return &History{root: root, now: now, known: make(map[string]remembered)}
+// NewHistory returns what there is to know about the runs under root.
+func NewHistory(root string, clock clock.Clock) *History {
+	return &History{root: root, clock: clock, known: make(map[string]remembered)}
 }
 
-// Of returns the runs of a kind, newest first, or an error if one of them can't be read.
+// SetRunning says which run this server is running now, or none if id is empty.
+func (h *History) SetRunning(id string) {
+	h.runningMu.Lock()
+	defer h.runningMu.Unlock()
+	h.running = id
+}
+
+func (h *History) isRunning(id string) bool {
+	h.runningMu.Lock()
+	defer h.runningMu.Unlock()
+	return h.running == id
+}
+
+// Of returns the runs of a kind, or an error if one of them can't be read.
 func (h *History) Of(kind result.Kind) ([]Digest, error) {
 	runs, err := h.open()
 	if err != nil {
@@ -72,7 +99,7 @@ func (h *History) Of(kind result.Kind) ([]Digest, error) {
 
 // open lists the runs, and forgets those that were deleted.
 func (h *History) open() (*Runs, error) {
-	runs, err := OpenRuns(h.root, h.now)
+	runs, err := OpenRuns(h.root, h.clock.Now)
 	if errors.Is(err, fs.ErrNotExist) {
 		return &Runs{}, nil
 	}
@@ -96,21 +123,35 @@ func (h *History) open() (*Runs, error) {
 func (h *History) digest(runs *Runs, id runID) (Digest, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	_, now := h.clock()
 	before, found := h.known[id.name]
-	settled := before.Outcome != Unknown && before.Outcome != NotFinished
-	if found && (settled || time.Since(before.read) < rereadAfter) {
-		return before.Digest, nil
+	if found {
+		switch before.Outcome {
+		case IsRunning:
+		case Unknown, NotFinished:
+			if now-before.read < rereadAfter {
+				return before.Digest, nil
+			}
+		default:
+			return before.Digest, nil
+		}
 	}
-	run, err := readRun(runs.dir(id), id, h.now)
+	// This comes before reading, because the run may end meanwhile.
+	own := h.isRunning(id.name)
+	run, err := readRun(runs.dir(id), id, h.clock.Now)
 	if err != nil {
 		return Digest{}, err
 	}
-	runs.checkFinished(run, id)
-	digest := Digest{ID: id.name, Outcome: run.outcome, At: run.StartedAt}
+	digest, read := Digest{ID: id.name, Outcome: run.outcome, undecided: run.undecided}, now
+	at := run.StartedAt
 	if run.EndedAt != nil {
 		// The clock may have been set back in between.
 		took := max(0, run.EndedAt.Sub(run.StartedAt))
-		digest.At, digest.Took = *run.EndedAt, &took
+		at, digest.Took = *run.EndedAt, &took
+	}
+	digest.At = before.At
+	if !found || !at.Equal(before.At.Written()) {
+		digest.At = h.clock.Notice(at)
 	}
 	if len(run.Units) > 0 {
 		digest.Units = make(map[result.Status]int)
@@ -120,15 +161,18 @@ func (h *History) digest(runs *Runs, id runID) (Digest, error) {
 	}
 	if run.Problem != "" {
 		digest.Outcome, digest.Took, digest.Units = Unknown, nil, nil
-		if now := h.now(); InFuture(digest.At, now) {
-			digest.At = now
-			if found {
-				digest.At = before.At
-			}
+	}
+	if run.outcome == IsRunning && !own && found {
+		switch {
+		case before.Outcome != IsRunning:
+			digest.Outcome = NotFinished
+		case now-before.read >= abandonedAfter:
+			// No other server can be running it, so the one that did was killed.
+			digest.Outcome = NotFinished
+		default:
+			read = before.read
 		}
 	}
-	if digest.Outcome != IsRunning {
-		h.known[id.name] = remembered{digest, time.Now()}
-	}
+	h.known[id.name] = remembered{digest, read}
 	return digest, nil
 }

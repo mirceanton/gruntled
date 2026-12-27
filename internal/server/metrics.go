@@ -56,20 +56,29 @@ func (s *server) metrics() ([]byte, error) {
 	}
 
 	var last, duration, units bytes.Buffer
-	now, _ := s.monitor.clock()
+	clock := s.monitor.clock
 	for _, of := range monitored {
 		runs, err := s.history.Of(of.kind)
 		if err != nil {
 			return nil, err
 		}
+		// The names of runs don't say which one is newer if the clock was set back in between.
+		slices.SortStableFunc(runs, func(a, b store.Digest) int {
+			switch {
+			case a.At.After(b.At):
+				return -1
+			case b.At.After(a.At):
+				return 1
+			}
+			return 0
+		})
 		for _, outcome := range of.outcomes {
 			var at time.Time
-			for _, run := range runs {
-				// A time in the future would hide that nothing has run since.
-				if (run.Outcome == outcome || outcome == store.Unknown && !of.has(run.Outcome)) &&
-					run.At.After(at) && !store.InFuture(run.At, now) {
-					at = run.At
-				}
+			newest := slices.IndexFunc(runs, func(run store.Digest) bool {
+				return run.Outcome == outcome || outcome == store.Unknown && !of.has(run.Outcome)
+			})
+			if newest >= 0 {
+				at = clock.Time(runs[newest].At)
 			}
 			sample(&last, "gruntled_last_run_timestamp_seconds", unix(at), "kind", string(of.kind),
 				"result", strings.ReplaceAll(strings.ToLower(string(outcome)), " ", "_"))

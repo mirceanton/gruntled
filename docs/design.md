@@ -146,22 +146,28 @@ on disk until someone deletes it.
 Mount only `/data/results` into the UI container, read-only. Both containers use the same user, because only the owner can read
 the results. If an init container or a volume subpath is used for the mount, `/data/results` must exist before the UI starts.
 
-The server deletes old runs after each poll, once their period in section 10 is over. The period counts from the start of the run,
-and a run is gone for readers all at once. Deleting needs no free space, so it also works on a full volume. These always stay:
+The server deletes old runs after each poll, once their period in section 10 is over. The period counts from the end of the run, or
+from its start if nobody knows when it ended, and a run is gone for readers all at once. Deleting needs no free space, so it also
+works on a full volume. These always stay:
 
 - The last run of each kind with each outcome, such as the last apply that failed and the last one that was applied. So the one that
   is running stays, a damaged run never replaces a good one, and no metric about last runs changes because of a deletion.
+- The run that the server is running, whatever the clock says.
+- A run that can't be read at the moment, or that another version of gruntled wrote, because it may be the last good one. If its
+  period is over, the log says that such runs are kept. A run is damaged, and can be deleted, only if `run.json` or `summary.json`
+  is missing, isn't JSON or contradicts something.
 - For each open PR, its last run and the plan of its newest commit. Without that plan, the commit would be planned again. It is
   also the only one that can still have to be posted, so nothing unposted gets lost while its PR is open.
 - Every run of a PR while GitHub can't list the open ones. Other runs are still deleted then.
 - Every run of an open PR if one that could be the plan of its newest commit can't be read.
 
-A PR counts as closed here only once 3 lists in a row lack it, and a server that has just started waits for 3 lists too. GitHub sends
-long lists in pages, and a PR that closes between two of them can shift another one out of the list.
+A PR counts as closed here only once the lists of the last 3 polls that worked lack it, and a server that has just started waits for
+3 lists too. GitHub sends long lists in pages, and a PR that closes between two of them can shift another one out of the list.
 
 Links are never followed out of the results directory. If `runs` itself is such a link, nothing is deleted, and the log says so after
 the first poll. Files that can't be deleted are tried again after every poll. The log names each of these problems once, and again only
-after it has changed or gone away. The same goes for a damaged plan that keeps a PR from being planned.
+after it has gone away, whatever happens to the others. All files that can't be deleted are one problem, and so are all runs of another
+version. A damaged plan that keeps a PR from being planned is a problem for each PR.
 The CLI never deletes finished runs.
 
 The server stops with an error if the work directory has a `repo.git`, `plan` or `last-problem.txt`, but no `.gruntled`,
@@ -224,6 +230,7 @@ published, without another build. Pull requests run every step except publishing
 | `terragrunt` | Runs commands, reads the report, plan JSON and dependency graph |
 | `process` | Runs commands so that nothing they start outlives them |
 | `disk` | Says how much space is left, and deletes directories even if they are read-only |
+| `clock` | Tells how long ago something was, even if the system's clock is changed |
 | `reason` | Keeps the public reason of an error apart from its private details |
 | `git` | Reads the commit that is checked out, fetches commits and checks out merges |
 | `result` | Classifies units, counts changes, sets the risk level, builds the public summary |
@@ -881,13 +888,19 @@ are left out until it does, because zeros would look as if all were well.
   result ended, or started if its end isn't known.
 - Duration and units are those of the last run that is over, apart from interrupted ones. `status` is a unit status from section 6.
 - `volume` is `work`, `cache`, `scratch` or `results`. A volume counts as full below the 1 MiB from section 5, and also if it can't be asked.
+- A run that says it is running is `not_finished` if the server isn't running it. This shows up to 2 minutes after a restart, and only
+  in the metrics: the UI can't know until another run has started.
 - The queue length is the number of commits that wait for a plan to start. Each counts once, also while its download is under way, while it
   waits for another attempt, and while the server can't plan anything. It is missing until GitHub has listed the PRs. Applies and drift
   checks have to be added to it once they exist.
-- The times and units come from the results directory, so a restart changes none of them. A time is 0 if there is none, which is long
-  enough ago to raise an alert.
-- A time that is more than 5 minutes in the future doesn't count, or an alert on its age couldn't fire until the clock gets there. The
-  last poll stays as long ago as it was if the clock is set back. A run whose own times are in the future is `unknown`, from when the server noticed it.
+- The times and units come from the results directory, so they survive a restart. A time is 0 if there is none, which is long enough ago
+  to raise an alert.
+- One rule keeps every age right if the system's clock is changed, for the times in the metrics and for the periods after which runs are
+  deleted. The server works out how long ago something was when it notices it, and from then on only time that really passes counts. A
+  time in the metrics is now minus that age. Time during which the machine was suspended doesn't count.
+- Something that is dated in the future when it is noticed counts as having just happened. That is only in memory, so after a restart it
+  counts from the restart. This concerns only runs, which are `unknown` if they are more than 5 minutes ahead. A last poll
+  that is so far ahead counts as never.
 - If any of a run's files can't be used, its result is `unknown`, even if it says that it failed. The duration and units are missing then,
   instead of those of an older run. Such a run is read again after 5 minutes at the earliest, and any other only once.
   If the runs can't be read at all, `/metrics` answers 503, so the metrics disappear.

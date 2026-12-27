@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/mirceanton/gruntled/internal/clock"
 	"github.com/mirceanton/gruntled/internal/health"
 	"github.com/mirceanton/gruntled/internal/reason"
 	"github.com/mirceanton/gruntled/internal/store"
@@ -22,30 +23,17 @@ const (
 	scrapeLimit = 10 * time.Second
 )
 
-// clock returns the time that the system says it is, and how long the server has been running. Only the first can be changed.
-type clock func() (now time.Time, running time.Duration)
-
-func systemClock() clock {
-	started := time.Now()
-	return func() (time.Time, time.Duration) {
-		now := time.Now()
-		return now.Round(0), now.Sub(started)
-	}
-}
-
 // monitor remembers what the metrics and the health check need, apart from the runs. It is safe for concurrent use.
 type monitor struct {
-	clock clock
+	clock clock.Clock
 	// longestWait is the longest wait between polls.
 	longestWait time.Duration
 
 	mu sync.Mutex
 	// started is when the last poll started, in the time that the server has been running.
 	started time.Duration
-	// worked is when a poll last listed the pull requests, and workedAfter the same in the time that the server has been
-	// running. worked is zero if none ever did.
-	worked      time.Time
-	workedAfter time.Duration
+	// worked is when a poll last listed the pull requests.
+	worked clock.Moment
 	// scrape is what is being collected for a request, or nil.
 	scrape *scrape
 }
@@ -56,13 +44,13 @@ type scrape struct {
 	err  error
 }
 
-func newMonitor(pollInterval time.Duration, results string, clock clock) *monitor {
+func newMonitor(pollInterval time.Duration, results string, clock clock.Clock) *monitor {
 	m := &monitor{clock: clock, longestWait: max(maxWait, pollInterval)}
 	now, running := clock()
 	m.started = running
 	// A restart must not hide how long ago the last poll was. Without this, or if it can't be right, there never was one.
 	if status, err := store.ReadServerStatus(results); err == nil && status != nil && !store.InFuture(status.PolledAt, now) {
-		m.worked, m.workedAfter = status.PolledAt, running-max(0, now.Sub(status.PolledAt))
+		m.worked = clock.Notice(status.PolledAt)
 	}
 	return m
 }
@@ -76,18 +64,14 @@ func (m *monitor) pollStarts() {
 func (m *monitor) pollWorked() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.worked, m.workedAfter = m.clock()
+	m.worked = m.clock.Notice(m.clock.Now())
 }
 
-// lastPoll returns when a poll last listed the pull requests. It is zero if none ever did. It is never in the future, even if
-// the clock was set back since, because then it would look recent until the clock gets there.
+// lastPoll returns when a poll last listed the pull requests. It is zero if none ever did.
 func (m *monitor) lastPoll() time.Time {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if now, running := m.clock(); m.worked.After(now) {
-		return now.Add(m.workedAfter - running)
-	}
-	return m.worked
+	return m.clock.Time(m.worked)
 }
 
 // healthy reports whether a restart would be pointless. So it says nothing about GitHub, a full volume or runs that fail,

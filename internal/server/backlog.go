@@ -1,6 +1,7 @@
 package server
 
 import (
+	"slices"
 	"sync"
 
 	"github.com/mirceanton/gruntled/internal/store"
@@ -15,34 +16,34 @@ type backlog struct {
 	waiting []store.PullRequest
 	// planning is the commit whose plan has started. It is the zero value if none has.
 	planning store.PullRequest
+	// saved holds commits whose run was saved since the last call of set. The poll that calls it may not have seen that.
+	saved []store.PullRequest
 }
 
 // set replaces what waits with what a poll found. A plan that has started can be part of it.
 func (b *backlog) set(waiting []store.PullRequest) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.known, b.waiting = true, waiting
+	b.known, b.waiting = true, slices.DeleteFunc(waiting, func(pr store.PullRequest) bool { return slices.Contains(b.saved, pr) })
+	b.saved = nil
 }
 
-// start says that the plan of a commit has started. If ended says that nothing was saved, the commit waits again.
-func (b *backlog) start(pr store.PullRequest) (ended func(saved bool)) {
+// start says that the plan of a commit has started.
+func (b *backlog) start(pr store.PullRequest) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.planning = pr
-	return func(saved bool) {
-		b.mu.Lock()
-		defer b.mu.Unlock()
-		b.planning = store.PullRequest{}
-		if !saved {
-			return
-		}
-		var left []store.PullRequest
-		for _, other := range b.waiting {
-			if other != pr {
-				left = append(left, other)
-			}
-		}
-		b.waiting = left
+}
+
+// end says that an attempt to plan a commit is over, whether or not its plan had started. If nothing was saved, the commit
+// waits again.
+func (b *backlog) end(pr store.PullRequest, saved bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.planning = store.PullRequest{}
+	if saved {
+		b.saved = append(b.saved, pr)
+		b.waiting = slices.DeleteFunc(b.waiting, func(other store.PullRequest) bool { return other == pr })
 	}
 }
 

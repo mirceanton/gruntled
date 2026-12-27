@@ -1,28 +1,26 @@
 package server
 
-import "sync"
-
-// problems remembers what was reported, so that something that stays wrong doesn't hide the details of everything else.
-type problems struct {
-	mu   sync.Mutex
-	last map[string]string
+// problem is something that can stay wrong for long.
+type problem struct {
+	// key is the same as long as the problem is the same. It is never shown.
+	key     string
+	message string
+	err     error
+	about   []any
 }
 
-// reportOnce is like report, but says nothing if the last call for the same subject had the same error. Without an error, the
-// next one is reported again. subject is never shown.
-func (s *server) reportOnce(subject, message string, err error, about ...any) {
-	s.problems.mu.Lock()
-	defer s.problems.mu.Unlock()
-	if err == nil {
-		delete(s.problems.last, subject)
-		return
+// known holds the keys of the problems that were there the last time that some work was done. Only one goroutine may use it.
+type known map[string]bool
+
+// report reports those of the current problems that are new, so that one that stays doesn't hide the details of others. A
+// problem that goes away and comes back is new again.
+func (k *known) report(s *server, current []problem) {
+	now := make(known)
+	for _, p := range current {
+		if !(*k)[p.key] && !now[p.key] {
+			s.report(p.message, p.err, p.about...)
+		}
+		now[p.key] = true
 	}
-	if s.problems.last[subject] == err.Error() {
-		return
-	}
-	if s.problems.last == nil {
-		s.problems.last = make(map[string]string)
-	}
-	s.problems.last[subject] = err.Error()
-	s.report(message, err, about...)
+	*k = now
 }

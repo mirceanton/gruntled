@@ -18,6 +18,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/mirceanton/gruntled/internal/clock"
 	"github.com/mirceanton/gruntled/internal/disk"
 	"github.com/mirceanton/gruntled/internal/forge"
 	"github.com/mirceanton/gruntled/internal/result"
@@ -259,50 +260,88 @@ func TestStartedPlanDoesNotWait(t *testing.T) {
 	}
 	waiting.set([]store.PullRequest{a, b})
 	expect(2)
-	ended := waiting.start(a)
+	waiting.start(a)
 	expect(1)
 	// A poll finds no finished run of it yet.
 	waiting.set([]store.PullRequest{a, b})
 	expect(1)
-	ended(false)
+	waiting.end(a, false)
 	expect(2)
-	waiting.start(a)(true)
+	waiting.start(a)
+	waiting.end(a, true)
 	expect(1)
+	// This poll looked for the run before it was saved. The next one didn't.
+	waiting.set([]store.PullRequest{a, b})
+	expect(1)
+	waiting.set([]store.PullRequest{a, b})
+	expect(2)
 }
 
-// steps is a clock that a test can change.
-type steps struct{ now, running time.Duration }
+// changeClock gives the simulated server a clock that is set back by whatever back says.
+func (s *simulation) changeClock(back *time.Duration) {
+	changed := clock.Clock(func() (time.Time, time.Duration) { return time.Now().Add(-*back), time.Since(s.start) })
+	s.monitor = newMonitor(s.config.pollInterval, s.config.run.Results, changed)
+	s.history = store.NewHistory(s.config.run.Results, changed)
+}
 
-var epoch = time.Date(2026, 12, 26, 14, 0, 0, 0, time.UTC)
-
-func (c *steps) clock() (time.Time, time.Duration) { return epoch.Add(c.now), c.running }
-
-func (c *steps) pass(d time.Duration) { c.now, c.running = c.now+d, c.running+d }
-
-// An alert on the time since the last poll must work whatever happens to the clock.
-func TestLastPollWhenTheClockIsSetBack(t *testing.T) {
-	results := t.TempDir()
-	if err := store.SaveServerStatus(results, store.ServerStatus{PolledAt: epoch.Add(-time.Minute)}); err != nil {
-		t.Fatal(err)
-	}
-	for name, poll := range map[string]func(m *monitor, c *steps){
-		"poll":                  func(m *monitor, c *steps) { m.pollWorked(); c.pass(time.Minute) },
-		"poll before a restart": func(*monitor, *steps) {},
-	} {
-		c := &steps{running: time.Second}
-		m := newMonitor(time.Minute, results, c.clock)
-		poll(m, c)
-		c.now -= 24 * time.Hour
-		if !m.healthy() {
-			t.Errorf("%s: not healthy after a clock change", name)
-		}
-		for _, want := range []time.Duration{time.Minute, 21 * time.Minute} {
-			if now, _ := c.clock(); now.Sub(m.lastPoll()) != want {
-				t.Errorf("%s: the last poll was %v ago, want %v", name, now.Sub(m.lastPoll()), want)
+// Alerts on the age of the last poll must work whatever happens to the clock.
+func TestLastPollWhenTheClockIsChanged(t *testing.T) {
+	for _, change := range []time.Duration{time.Hour, 24 * time.Hour, -24 * time.Hour} {
+		simulate(t, func(t *testing.T, s *simulation) {
+			var back time.Duration
+			s.changeClock(&back)
+			s.monitor.pollWorked()
+			back = change
+			for minutes := range 180 {
+				if age := time.Now().Add(-back).Sub(s.monitor.lastPoll()); age != time.Duration(minutes)*time.Minute {
+					t.Fatalf("set back by %v: after %d minutes, the last poll was %v ago", change, minutes, age)
+				}
+				time.Sleep(time.Minute)
 			}
-			c.pass(20 * time.Minute)
-		}
+		})
 	}
+}
+
+// The newest run is the one that ended last, even if its name is older than that of another.
+func TestRunsWhenTheClockIsSetBackInTheMetrics(t *testing.T) {
+	simulate(t, func(t *testing.T, s *simulation) {
+		var back time.Duration
+		s.changeClock(&back)
+		s.save(t, store.Succeeded, result.NoChanges)
+		planned := time.Now()
+		s.expectSeries(t, map[string]string{lastRun("planned"): seconds(planned), units("failed"): "0", duration: "90"})
+		time.Sleep(10 * time.Minute)
+		back = 24 * time.Hour
+		run, err := store.Start(s.config.run.Results, result.KindPlan, "c15c54e", nil, time.Now().Add(-back))
+		if err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Minute)
+		failed := time.Now().Add(-back)
+		if err := errors.Join(run.SaveResults(nil, result.Summarise(run.ID, result.KindPlan, 0, "c15c54e", terragrunt.Versions{},
+			[]result.Unit{{Name: "a", Status: result.Failed}})), run.Finish(store.Failed, failed)); err != nil {
+			t.Fatal(err)
+		}
+		for range 3 {
+			s.expectSeries(t, map[string]string{units("failed"): "1", duration: "60",
+				lastRun("planned"): seconds(planned.Add(-back)), lastRun("failed"): seconds(failed)})
+			time.Sleep(12 * time.Hour)
+		}
+	})
+}
+
+// The lock proves that nothing runs it, so nobody has to wait until another run starts.
+func TestKilledRunInTheMetrics(t *testing.T) {
+	simulate(t, func(t *testing.T, s *simulation) {
+		if _, err := store.Start(s.config.run.Results, result.KindPlan, "", nil, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		started := time.Now()
+		time.Sleep(time.Hour)
+		s.scrape(t)
+		time.Sleep(2 * time.Minute)
+		s.expectSeries(t, map[string]string{lastRun("not_finished"): seconds(started)})
+	})
 }
 
 func TestRunsFromTheFutureInTheMetrics(t *testing.T) {
@@ -322,19 +361,6 @@ func TestRunsFromTheFutureInTheMetrics(t *testing.T) {
 			s.expectSeries(t, map[string]string{lastRun("planned"): want, lastRun("failed"): "0", lastRun("unknown"): noticed, units("failed"): ""})
 			time.Sleep(10 * time.Minute)
 		}
-	})
-}
-
-// A run that was read before the clock was set back must not look recent until the clock gets there again.
-func TestRunBeforeTheClockWasSetBackInTheMetrics(t *testing.T) {
-	simulate(t, func(t *testing.T, s *simulation) {
-		s.save(t, store.Succeeded, result.NoChanges)
-		var back time.Duration
-		s.history = store.NewHistory(s.config.run.Results, func() time.Time { return time.Now().Add(-back) })
-		s.monitor.clock = func() (time.Time, time.Duration) { return time.Now().Add(-back), time.Since(s.start) }
-		s.expectSeries(t, map[string]string{lastRun("planned"): seconds(time.Now())})
-		back = 24 * time.Hour
-		s.expectSeries(t, map[string]string{lastRun("planned"): "0"})
 	})
 }
 
@@ -424,7 +450,7 @@ func TestUnchangedProblemIsReportedOnce(t *testing.T) {
 		damage([]byte("{"))
 		s.runFor(t, 30*time.Minute)
 		sleep(10*time.Minute + time.Second)
-		const kept, notPlanned = "a saved plan is damaged, so no run of its pull request is deleted", "could not update the pull request"
+		const kept, notPlanned = "a saved plan can't be used, so no run of its pull request is deleted", "could not update the pull request"
 		count := func(want int) {
 			t.Helper()
 			for _, text := range []string{kept, notPlanned} {
@@ -442,6 +468,75 @@ func TestUnchangedProblemIsReportedOnce(t *testing.T) {
 		damage([]byte("{"))
 		sleep(5 * time.Minute)
 		count(2)
+	})
+}
+
+// Closing it and opening it again is new to whoever reads the log.
+func TestProblemOfReopenedPullRequestIsReportedAgain(t *testing.T) {
+	simulate(t, func(t *testing.T, s *simulation) {
+		var log bytes.Buffer
+		s.log = slog.New(slog.NewTextHandler(&log, nil))
+		commit := strings.Repeat("a", 40)
+		for number := range 2 {
+			id := s.old(t, 40, number+1, commit)
+			if err := os.WriteFile(filepath.Join(s.config.run.Results, "runs", id, "run.json"), []byte("{"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		both := []forge.PullRequest{{Number: 1, Head: commit, Base: "main"}, {Number: 2, Head: commit, Base: "main"}}
+		s.open = both
+		s.list = func() error {
+			s.open = both
+			if n := len(s.lists); n > 10 && n <= 20 {
+				s.open = both[:1]
+			}
+			return nil
+		}
+		s.runFor(t, time.Hour)
+		sleep(59 * time.Minute)
+		for number, want := range map[int]int{1: 1, 2: 2} {
+			if n := strings.Count(log.String(), fmt.Sprintf(`msg="could not update the pull request" pr=%d `, number)); n != want {
+				t.Errorf("the problem of %d was reported %d times, want %d:\n%s", number, n, want, &log)
+			}
+		}
+		if len(s.pollProblems) != 2 {
+			t.Errorf("%d problems are remembered", len(s.pollProblems))
+		}
+	})
+}
+
+// Polls go on while a cleanup takes long, and it must hear of all of them.
+func TestListsDuringALongCleanup(t *testing.T) {
+	var lists recentLists
+	one := []forge.PullRequest{{Number: 1, Head: "a"}}
+	for i, step := range []struct {
+		open          []forge.PullRequest
+		worked, known bool
+		commits       int
+	}{
+		{nil, true, false, 0}, {one, true, false, 1}, {nil, false, false, 1}, {nil, true, true, 1}, {nil, true, true, 1}, {nil, true, true, 0},
+	} {
+		if got := lists.add(step.open, step.worked); got.Known != step.known || len(got.Commits) != step.commits {
+			t.Errorf("step %d: got %+v", i, got)
+		}
+	}
+	simulate(t, func(t *testing.T, s *simulation) {
+		s.old(t, 1, 2, strings.Repeat("a", 40))
+		s.list = func() error {
+			s.open = nil
+			if len(s.lists) == 4 {
+				s.open = one
+			}
+			return nil
+		}
+		// Nothing takes what the polls found.
+		for range 5 {
+			s.poll(t.Context())
+			replace(s.unposted, nil)
+		}
+		if open := <-s.polled; !open.Known || len(open.Commits) != 1 {
+			t.Errorf("got %+v", open)
+		}
 	})
 }
 

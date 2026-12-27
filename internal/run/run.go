@@ -30,6 +30,8 @@ type Config struct {
 	// Excuse is asked about a run that is about to fail, with its error if there is one. If it returns an error, something
 	// other than the project is to blame, so the run is deleted and that error is returned. It can be nil.
 	Excuse func(error) error
+	// Started is told the ID of the run as soon as it is on disk. It can be nil.
+	Started func(id string)
 }
 
 // start records a new run.
@@ -43,6 +45,9 @@ func start(ctx context.Context, config Config, kind result.Kind) (*store.Run, er
 		commit = git.Commit(ctx, config.Repo)
 	}
 	saved, err := store.Start(config.Results, kind, commit, config.PullRequest, time.Now())
+	if err == nil && config.Started != nil {
+		config.Started(saved.ID)
+	}
 	if err == nil && config.Title != "" {
 		saved.SetTitle(config.Title)
 	}

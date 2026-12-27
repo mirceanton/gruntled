@@ -489,7 +489,18 @@ func TestTimeLimit(t *testing.T) {
 	commit := hub.Push(t)
 	hub.SetPullRequest(1, commit)
 	scratch := t.TempDir()
-	read := serve(t, hub, "GRUNTLED_RUN_TIMEOUT=30s", "GRUNTLED_SCRATCH_DIR="+scratch)
+	read := serve(t, hub, "GRUNTLED_RUN_TIMEOUT=90s", "GRUNTLED_SCRATCH_DIR="+scratch)
+	waitFor(t, "the run to start", func() bool {
+		found, err := os.ReadDir(scratch)
+		return err == nil && len(found) > 0
+	})
+	// After a minute, a run that says it is running although this server doesn't run it counts as killed.
+	for range 13 {
+		if text := metrics(t, "127.0.0.1"); !strings.Contains(text, `result="not_finished"} 0`+"\n") || !strings.Contains(text, "gruntled_queue_length 0\n") {
+			t.Fatalf("the metrics don't know that the plan is running:\n%s", text)
+		}
+		time.Sleep(5 * time.Second)
+	}
 	waitFor(t, "a check", func() bool { return len(hub.Checks(commit)) > 0 })
 	if check := hub.Checks(commit)[0]; check.Conclusion != "failure" || check.Output.Title != "The run failed" {
 		t.Errorf("got check %+v", check)

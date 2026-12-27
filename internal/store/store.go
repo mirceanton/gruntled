@@ -9,7 +9,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"slices"
 	"time"
 
 	"github.com/mirceanton/gruntled/internal/result"
@@ -115,12 +114,18 @@ func (r *Run) Finish(status Status, now time.Time) error {
 // FindPlan returns the newest finished plan of a pull request's commit, or nil if there is none. A plan that was
 // interrupted didn't finish.
 func FindPlan(root string, pr PullRequest) (*Run, error) {
-	// The names start with the time, so the last match is the newest. Others belong to runs that are being created or deleted.
-	dirs, err := filepath.Glob(filepath.Join(root, "runs", fmt.Sprintf("[0-9]*-plan-pr%d*", pr.Number)))
+	runs, err := OpenRuns(root, time.Now)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}
-	for _, dir := range slices.Backward(dirs) {
+	for _, id := range runs.ids {
+		if id.pr != pr.Number || id.kind != result.KindPlan {
+			continue
+		}
+		dir := runs.dir(id)
 		data, err := os.ReadFile(filepath.Join(dir, "run.json"))
 		if errors.Is(err, fs.ErrNotExist) {
 			continue

@@ -1493,13 +1493,51 @@ func (e *environment) metrics(t *testing.T) string {
 	return string(body)
 }
 
+// The commit is done, although its plan never started. Nobody can say so but the server, because polls don't work any more.
+func TestConflictDoesNotWaitWhileGitHubIsAway(t *testing.T) {
+	e := setUp(t)
+	e.github.Checkout(t, "conflict")
+	e.unit(t, "network", create)
+	commit := e.github.Push(t)
+	e.github.Checkout(t, "main")
+	e.unit(t, "network", destroy)
+	e.github.Push(t)
+	shim := fmt.Sprintf("#!/bin/sh\ncase \"$*\" in *merge*) touch %q; while [ -e %q ]; do sleep 0.05; done;; esac\nexec %q \"$@\"\n",
+		filepath.Join(e.calls, "merging"), filepath.Join(e.calls, "hold-merge"), realGit(t))
+	if err := os.WriteFile(filepath.Join(filepath.Dir(e.work), "bin", "git"), []byte(shim), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(e.calls, "hold-merge"), "")
+	e.github.SetPullRequest(1, commit)
+	e.start(t)
+	eventually(t, "a merge", func() bool { return exists(filepath.Join(e.calls, "merging")) })
+	if text := e.metrics(t); !strings.Contains(text, "gruntled_queue_length 1\n") {
+		t.Errorf("got\n%s", text)
+	}
+	e.github.SetDown(true)
+	if err := os.Remove(filepath.Join(e.calls, "hold-merge")); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the failed run", func() bool { runs := e.runs(t); return len(runs) == 1 && runs[0]["status"] == "failed" })
+	eventually(t, "an empty queue", func() bool { return strings.Contains(e.metrics(t), "gruntled_queue_length 0\n") })
+}
+
+func realGit(t *testing.T) string {
+	t.Helper()
+	path, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
 func TestNoRunStartsWhileAVolumeIsFull(t *testing.T) {
 	e := setUp(t)
 	// The failed unit has an error text, which must not reach the metrics.
 	e.unit(t, "network", "")
 	expired := filepath.Join(e.results, "runs", "20200101T000000Z-drift")
-	write(t, filepath.Join(expired, "run.json"), "{}")
-	write(t, filepath.Join(e.results, "runs", "20200102T000000Z-drift", "run.json"), "{}")
+	write(t, filepath.Join(expired, "run.json"), `{"kind": "drift", "run_id": "another"}`)
+	write(t, filepath.Join(e.results, "runs", "20200102T000000Z-drift", "run.json"), `{"kind": "drift", "run_id": "another"}`)
 	fill(t, func(dir string) bool { return strings.HasPrefix(dir, e.results) })
 	commit := e.open(t, 1)
 	e.start(t)

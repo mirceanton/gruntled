@@ -12,46 +12,52 @@ import (
 // long lists in pages, and if a pull request closes between two of them, another one can be missing.
 const enoughLists = 3
 
+// recentLists holds what the last polls that worked found, oldest first.
+type recentLists [][]store.PullRequest
+
+// add adds what a poll found, and returns what the cleanup may believe now. Every poll must be added, also while a cleanup
+// takes long.
+func (r *recentLists) add(open []forge.PullRequest, worked bool) store.OpenPullRequests {
+	if worked {
+		var commits []store.PullRequest
+		for _, pr := range open {
+			commits = append(commits, store.PullRequest{Number: pr.Number, Head: pr.Head})
+		}
+		*r = append(*r, commits)
+		*r = slices.Clone((*r)[max(0, len(*r)-enoughLists):])
+	}
+	// While GitHub is unavailable, runs that belong to no pull request can still be deleted. The volume may be filling up.
+	known := store.OpenPullRequests{Known: worked && len(*r) == enoughLists}
+	for _, pr := range slices.Concat(*r...) {
+		if !slices.Contains(known.Commits, pr) {
+			known.Commits = append(known.Commits, pr)
+		}
+	}
+	return known
+}
+
 // deleteOldRuns deletes runs whose period is over after each poll until ctx is cancelled. The first time there can be many,
 // so polls don't wait for it.
 func (s *server) deleteOldRuns(ctx context.Context) {
-	var lists [][]store.PullRequest
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case poll := <-s.polled:
-			if poll.worked {
-				lists = append(lists, allCommits(poll.open))
-				lists = lists[max(0, len(lists)-enoughLists):]
-			}
-			// While GitHub is unavailable, runs that belong to no pull request can still be deleted. The volume may be filling up.
-			open := store.OpenPullRequests{Known: poll.worked && len(lists) == enoughLists}
-			for _, pr := range slices.Concat(lists...) {
-				if !slices.Contains(open.Commits, pr) {
-					open.Commits = append(open.Commits, pr)
-				}
-			}
-			deleted, err := s.history.Prune(ctx, s.config.retention, open)
+		case open := <-s.polled:
+			deleted, found := s.history.Prune(ctx, s.config.retention, open)
 			if deleted > 0 {
 				s.log.Info("deleted old runs", "runs", deleted)
 			}
-			s.reportOnce("cleanup", "could not delete all old runs", err)
+			if ctx.Err() != nil {
+				return
+			}
+			var current []problem
+			for _, p := range found {
+				current = append(current, problem{key: p.Key, message: "could not delete all old runs", err: p.Err})
+			}
+			s.cleanupProblems.report(s, current)
 		}
 	}
-}
-
-// poll is what a poll found. open means nothing if it didn't work.
-type poll struct {
-	open   []forge.PullRequest
-	worked bool
-}
-
-func allCommits(open []forge.PullRequest) (commits []store.PullRequest) {
-	for _, pr := range open {
-		commits = append(commits, store.PullRequest{Number: pr.Number, Head: pr.Head})
-	}
-	return commits
 }
 
 // replace puts a value into a channel with room for one, in place of an older one that nobody has taken. Only one goroutine
