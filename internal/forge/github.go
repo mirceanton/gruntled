@@ -61,6 +61,7 @@ func (g *GitHub) ListPullRequests(ctx context.Context) ([]PullRequest, error) {
 		}
 		var found []struct {
 			Number     int
+			Title      string
 			Head, Base side
 		}
 		path := fmt.Sprintf("/repos/%s/pulls?state=open&per_page=%d&page=%d", g.config.Repo, perPage, page)
@@ -74,7 +75,7 @@ func (g *GitHub) ListPullRequests(ctx context.Context) ([]PullRequest, error) {
 			}
 			// A fork that has been deleted has no repo.
 			own := pr.Head.Repo != nil && pr.Base.Repo != nil && pr.Head.Repo.ID != 0 && pr.Head.Repo.ID == pr.Base.Repo.ID
-			open = append(open, PullRequest{Number: pr.Number, Head: pr.Head.SHA, Base: pr.Base.Ref, Fork: !own})
+			open = append(open, PullRequest{Number: pr.Number, Title: pr.Title, Head: pr.Head.SHA, Base: pr.Base.Ref, Fork: !own})
 		}
 		if len(found) < perPage {
 			return open, nil

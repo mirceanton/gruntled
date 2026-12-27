@@ -23,6 +23,7 @@ import (
 
 	"github.com/mirceanton/gruntled/internal/disk"
 	"github.com/mirceanton/gruntled/internal/server"
+	"github.com/mirceanton/gruntled/internal/store"
 	"github.com/mirceanton/gruntled/internal/terragrunt"
 	"github.com/mirceanton/gruntled/test/github"
 )
@@ -35,6 +36,44 @@ const (
 	create    = `{"format_version": "1.2", "resource_changes": [{"change": {"actions": ["create"]}}]}`
 	destroy   = `{"format_version": "1.2", "resource_changes": [{"change": {"actions": ["delete"]}}]}`
 )
+
+// The private UI has no access to GitHub, so what it shows of pull requests must be saved.
+func TestPullRequestsAreSaved(t *testing.T) {
+	e := setUp(t)
+	e.github.Checkout(t, "change")
+	e.unit(t, "network", create)
+	head := e.github.Push(t)
+	e.github.SetPullRequest(1, head)
+	e.github.SetForkPullRequest(2, head, false)
+	e.github.SetPullRequestInto("develop", 3, head)
+	before := time.Now().Truncate(time.Second)
+	e.start(t)
+	e.check(t, head)
+	status, err := store.ReadServerStatus(e.results)
+	if err != nil || status == nil {
+		t.Fatalf("got %v, %v", status, err)
+	}
+	want := []store.OpenPullRequest{
+		{Number: 1, Title: github.Title(1), Head: head},
+		{Number: 2, Title: github.Title(2), Head: head, Skipped: "fork"},
+		{Number: 3, Title: github.Title(3), Head: head, Skipped: "other_branch"},
+	}
+	if !slices.Equal(status.PullRequests, want) {
+		t.Errorf("got %+v", status.PullRequests)
+	}
+	if status.Repo != github.Repo || status.Branch != "main" || status.PollInterval != 1 || status.PolledAt.Before(before) {
+		t.Errorf("got %+v", status)
+	}
+	// The run keeps the title after the pull request is closed.
+	saved, err := store.OpenRuns(e.results, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runs := saved.Newest(10)
+	if len(runs) != 1 || runs[0].Title != github.Title(1) || runs[0].Outcome() != store.Planned {
+		t.Errorf("got %+v, %v", runs, err)
+	}
+}
 
 // The stand-in for Terragrunt runs this test in place of OpenTofu, like Terragrunt runs gruntled.
 func TestMain(m *testing.M) {
@@ -161,7 +200,7 @@ func (e *environment) check(t *testing.T, commit string) github.Check {
 // runs returns the content of every run.json.
 func (e *environment) runs(t *testing.T) []map[string]any {
 	t.Helper()
-	files, err := filepath.Glob(filepath.Join(e.results, "runs", "*", "run.json"))
+	files, err := filepath.Glob(filepath.Join(e.results, "runs", "[0-9]*", "run.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -723,6 +762,14 @@ func TestInfraPathsSetting(t *testing.T) {
 		t.Errorf("got check %+v", check)
 	}
 	e.waitForAnswers(t)
+	skipped := func() string {
+		status, err := store.ReadServerStatus(e.results)
+		if err != nil || status == nil || len(status.PullRequests) != 1 {
+			t.Fatalf("got %+v, %v", status, err)
+		}
+		return string(status.PullRequests[0].Skipped)
+	}
+	eventually(t, "the private UI to be told", func() bool { return skipped() == "no_infrastructure_changes" })
 	stop()
 
 	// The old answer isn't valid with another setting.
@@ -731,7 +778,16 @@ func TestInfraPathsSetting(t *testing.T) {
 	e.comment(t, 1, "added-to-main")
 	stop()
 
-	// Neither is a file that can't be read, and that must not stop the server.
+	// Once there is a plan, the first answer doesn't come back with the first setting.
+	t.Setenv("GRUNTLED_INFRA_PATHS", "root.hcl")
+	stop = e.start(t)
+	e.waitForPoll(t)
+	stop()
+	if skipped() != "" {
+		t.Errorf("got %q for a pull request with a plan", skipped())
+	}
+
+	// A file that can't be read must not stop the server either.
 	write(t, filepath.Join(filepath.Dir(e.work), "state", "pull-requests.json"), "{")
 	e.start(t)
 	eventually(t, "the comment to be posted again", func() bool { return strings.Count(e.log.String(), "posted the comment") > 1 })
@@ -1157,7 +1213,7 @@ func TestChecksAreUpdatedInPlace(t *testing.T) {
 
 	// The server stops after posting the check, but before recording that.
 	stop()
-	files, err := filepath.Glob(filepath.Join(e.results, "runs", "*", "run.json"))
+	files, err := filepath.Glob(filepath.Join(e.results, "runs", "[0-9]*", "run.json"))
 	if err != nil || len(files) != 1 {
 		t.Fatalf("got runs %v and error %v", files, err)
 	}

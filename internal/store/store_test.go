@@ -3,6 +3,7 @@ package store
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"io/fs"
 	"os"
@@ -78,6 +79,108 @@ func TestSaveStaysInRunDirectory(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(root, "escaped.txt")); err == nil {
 		t.Error("the file exists")
+	}
+}
+
+// Readers must never find a run without its record, or with only a part of what it saved.
+func TestRunsComeAndGoWhole(t *testing.T) {
+	root := t.TempDir()
+	pr := PullRequest{Number: 7, Head: "abc"}
+	good, err := Start(root, result.KindPlan, "abc", &pr, start)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := good.Finish(Failed, start); err != nil {
+		t.Fatal(err)
+	}
+	stop, watched := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(watched)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			runs, err := OpenRuns(root, func() time.Time { return start })
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			for _, run := range runs.Newest(10) {
+				if run.Problem != "" {
+					t.Errorf("%s looks damaged: %s", run.ID, run.Problem)
+					return
+				}
+			}
+			if found, err := FindPlan(root, pr); err != nil || found == nil || found.ID != good.ID {
+				t.Errorf("found %v, %v", found, err)
+				return
+			}
+		}
+	}()
+	for range 300 {
+		run, err := Start(root, result.KindPlan, "abc", &pr, start)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := errors.Join(run.SaveLog([]byte("log")), run.Discard()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	close(stop)
+	<-watched
+	if entries, err := os.ReadDir(filepath.Join(root, "runs")); err != nil || len(entries) != 1 {
+		t.Errorf("got %v, %v", entries, err)
+	}
+}
+
+// Being killed while creating or deleting a run leaves a directory that nobody takes for a run.
+func TestLeftoversAreIgnoredAndDeleted(t *testing.T) {
+	root := t.TempDir()
+	run := newRun(t, root)
+	leftover, recent := filepath.Join(root, "runs", ".tmp-1"), filepath.Join(root, "runs", ".tmp-2")
+	for _, dir := range []string{leftover, recent} {
+		if err := os.CopyFS(dir, os.DirFS(run.Dir)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chtimes(leftover, time.Time{}, time.Now().Add(-2*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if runs, err := OpenRuns(root, func() time.Time { return start }); err != nil || runs.Len() != 1 {
+		t.Errorf("got %v, %v", runs, err)
+	}
+	newRun(t, root)
+	if _, err := os.Stat(leftover); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("the leftover is still there: %v", err)
+	}
+	// Another process could be using this one.
+	if _, err := os.Stat(recent); err != nil {
+		t.Error(err)
+	}
+}
+
+// The title is only for readers, so nothing may fail because of it.
+func TestTitleIsSavedLaterIfNecessary(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can write anywhere")
+	}
+	run := newRun(t, t.TempDir())
+	if err := os.Chmod(run.Dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(run.Dir, 0o700) })
+	run.SetTitle("A title")
+	if err := os.Chmod(run.Dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := run.Finish(Failed, start); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(run.Dir, "run.json"))
+	if err != nil || !strings.Contains(string(data), `"A title"`) {
+		t.Errorf("got %s, %v", data, err)
 	}
 }
 

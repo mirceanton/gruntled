@@ -25,6 +25,8 @@ type Config struct {
 	PullRequest *store.PullRequest
 	// RemovedUnits names the units that the pull request deletes. They are published.
 	RemovedUnits []string
+	// Title is that of the pull request. It is only for readers of the run.
+	Title string
 	// Env is the whole environment of Terragrunt and OpenTofu. If it is nil, they get the one of this process.
 	Env []string
 	// Excuse is asked about a run that is about to fail, with its error if there is one. If it returns an error, something
@@ -45,6 +47,9 @@ func start(ctx context.Context, config Config, kind result.Kind) (*store.Run, er
 	saved, err := store.Start(config.Results, kind, commit, config.PullRequest, time.Now())
 	if err == nil {
 		saved.SetRemovedUnits(config.RemovedUnits)
+		if config.Title != "" {
+			saved.SetTitle(config.Title)
+		}
 	}
 	return saved, err
 }

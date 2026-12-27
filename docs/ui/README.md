@@ -27,6 +27,8 @@ plans, into Go templates.
 
 ## Changing the mocks
 
+The app doesn't use these files: its templates and styles are in `internal/ui`. To change how the app looks, change those.
+
 Edit `build.py`, `sample.py` or `app.css`. The HTML pages and `gruntled.css` are generated:
 
 ```bash

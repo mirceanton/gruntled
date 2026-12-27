@@ -30,6 +30,8 @@ type Forge interface {
 // PullRequest is an open pull request.
 type PullRequest struct {
 	Number int
+	// Title is untrusted text.
+	Title string
 	// Head is the full hash of the newest commit.
 	Head string
 	// Base is the branch it targets.

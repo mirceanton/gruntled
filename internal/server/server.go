@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -45,11 +46,14 @@ type server struct {
 	reporting sync.Mutex
 }
 
-// pullRequest is the newest commit of an open pull request that gets an answer.
+// pullRequest is the newest commit of an open pull request.
 type pullRequest struct {
 	store.PullRequest
+	title string
 	// fork means that its code must never be fetched or run.
 	fork bool
+	// otherBranch means that it targets a branch that is never applied.
+	otherBranch bool
 }
 
 // part is one of the places on GitHub where an answer is shown.
@@ -167,10 +171,13 @@ func (s *server) report(message string, err error, about ...any) {
 // poll queues a plan for every open pull request that needs one, drops the plans that are outdated and hands over the
 // results that must be posted. It reports whether GitHub was available.
 func (s *server) poll(ctx context.Context) (available bool) {
-	commits, err := s.list(ctx)
+	open, err := s.list(ctx)
 	if err != nil {
 		return !errors.Is(err, forge.ErrUnavailable)
 	}
+	// This comes before the plans are queued, because they take their titles from it.
+	s.saveStatus(open)
+	commits := s.commits(open)
 	isCurrent := func(commit store.PullRequest) bool {
 		return slices.ContainsFunc(commits, func(pr pullRequest) bool { return pr.PullRequest == commit })
 	}
@@ -178,11 +185,11 @@ func (s *server) poll(ctx context.Context) (available bool) {
 	for _, posts := range s.posts {
 		posts.keep(isCurrent)
 	}
-	open := make(map[int]bool)
+	answered := make(map[int]bool)
 	for _, pr := range commits {
-		open[pr.Number] = true
+		answered[pr.Number] = true
 	}
-	if err := s.answers.keep(open); err != nil {
+	if err := s.answers.keep(answered); err != nil {
 		s.report("could not forget closed pull requests", reason.Wrap(stateProblem, err))
 	}
 	var unposted []posting
@@ -214,31 +221,85 @@ func (s *server) poll(ctx context.Context) (available bool) {
 	return true
 }
 
-// list returns the newest commit of each open pull request that gets an answer. It reports an error itself.
+// list returns the open pull requests. It reports an error itself.
 func (s *server) list(ctx context.Context) ([]pullRequest, error) {
 	open, err := s.forge.ListPullRequests(ctx)
-	if err != nil {
-		if ctx.Err() == nil {
-			s.report("could not list pull requests", err)
-		}
-		return nil, err
+	if err != nil && ctx.Err() == nil {
+		s.report("could not list pull requests", err)
 	}
-	// Merging a pull request into another branch changes nothing that is applied. If its target changes, a later poll finds
-	// it.
-	open = slices.DeleteFunc(open, func(pr forge.PullRequest) bool { return pr.Base != s.config.branch })
+	return s.about(open), err
+}
+
+// about returns what decides whether pull requests are planned.
+func (s *server) about(open []forge.PullRequest) (pullRequests []pullRequest) {
+	for _, pr := range open {
+		pullRequests = append(pullRequests, pullRequest{
+			PullRequest: store.PullRequest{Number: pr.Number, Head: pr.Head}, title: pr.Title,
+			fork: pr.Fork, otherBranch: pr.Base != s.config.branch,
+		})
+	}
+	return pullRequests
+}
+
+// commits returns the pull requests that get an answer to their newest commit.
+func (s *server) commits(open []pullRequest) (commits []pullRequest) {
 	planned := make(map[string]bool)
 	for _, pr := range open {
-		planned[pr.Head] = planned[pr.Head] || !pr.Fork
+		planned[pr.Head] = planned[pr.Head] || !pr.fork && !pr.otherBranch
 	}
-	var commits []pullRequest
 	for _, pr := range open {
 		// A check belongs to a commit, not to a pull request. So a fork that opens one with the commit of another could hide
 		// a check that failed behind its own.
-		if !pr.Fork || !planned[pr.Head] {
-			commits = append(commits, pullRequest{store.PullRequest{Number: pr.Number, Head: pr.Head}, pr.Fork})
+		if !pr.otherBranch && (!pr.fork || !planned[pr.Head]) {
+			commits = append(commits, pr)
 		}
 	}
-	return commits, nil
+	return commits
+}
+
+// skipped returns why a pull request isn't planned, or nothing if it is. Nothing else decides this: plans, answers and what
+// the private UI shows all follow from it.
+func (s *server) skipped(pr pullRequest) result.NotPlanned {
+	switch {
+	case pr.otherBranch:
+		// Merging it changes nothing that is applied. If its target changes, a later poll plans it.
+		return result.OtherBranch
+	case pr.fork:
+		// A fork's code must never run here, because it would run with the secrets.
+		return result.Fork
+	case s.config.infraSetting != "" && s.answers.about(pr.Number).Unchanged == unchanged{pr.Head, s.config.infraSetting}:
+		return result.NoInfrastructureChanges
+	}
+	return ""
+}
+
+// saveStatus saves what a poll found, because the private UI has no access to GitHub.
+func (s *server) saveStatus(open []pullRequest) {
+	status := store.ServerStatus{Repo: s.config.github.Repo, Branch: s.config.branch, PolledAt: time.Now(),
+		// Rounded up, so that a short interval doesn't look like an unknown one.
+		PollInterval: int64(math.Ceil(s.config.pollInterval.Seconds()))}
+	for _, pr := range open {
+		status.PullRequests = append(status.PullRequests,
+			store.OpenPullRequest{Number: pr.Number, Title: pr.title, Head: pr.Head, Skipped: s.skipped(pr)})
+	}
+	if err := store.SaveServerStatus(s.config.run.Results, status); err != nil {
+		s.report("could not save the status for the private UI", reason.Wrap("GRUNTLED_RESULTS_DIR can't be written to", err))
+	}
+}
+
+// title returns the title of a pull request that saveStatus saved last. If it couldn't save the last poll, that is an older
+// title or nothing, which is good enough for something that only readers see.
+func (s *server) title(number int) string {
+	status, err := store.ReadServerStatus(s.config.run.Results)
+	if err != nil || status == nil {
+		return ""
+	}
+	for _, pr := range status.PullRequests {
+		if pr.Number == number {
+			return pr.Title
+		}
+	}
+	return ""
 }
 
 // postResults posts what polls find unposted until ctx is cancelled.
@@ -282,11 +343,11 @@ func (s *server) tryPost(ctx context.Context, next posting) bool {
 	// Posting the one before can have taken long, so the pull request may have changed since the last list. What is said
 	// about a fork stays true, and there can be many of them, so no list is spent on those.
 	if !pr.fork {
-		commits, err := s.list(ctx)
+		open, err := s.list(ctx)
 		if err != nil {
 			return false
 		}
-		if !slices.Contains(commits, pr) {
+		if !slices.ContainsFunc(s.commits(open), func(now pullRequest) bool { return now.PullRequest == pr.PullRequest && !now.fork }) {
 			return true
 		}
 	}
@@ -332,8 +393,8 @@ func (a *answer) summary(pr pullRequest) (result.PublicSummary, error) {
 
 // find returns the answer to a pull request's commit, if there is one. Otherwise due says whether to plan it now.
 func (s *server) find(pr pullRequest) (found *answer, due bool, err error) {
-	if pr.fork {
-		return &answer{why: result.Fork}, false, nil
+	if why := s.skipped(pr); why != "" {
+		return &answer{why: why}, false, nil
 	}
 	run, err := store.FindPlan(s.config.run.Results, pr.PullRequest)
 	switch {
@@ -341,8 +402,6 @@ func (s *server) find(pr pullRequest) (found *answer, due bool, err error) {
 		return nil, false, reason.Wrap("the saved runs can't be read", err)
 	case run != nil:
 		return &answer{run: run}, false, nil
-	case s.config.infraSetting != "" && s.answers.about(pr.Number).Unchanged == unchanged{pr.Head, s.config.infraSetting}:
-		return &answer{why: result.NoInfrastructureChanges}, false, nil
 	}
 	return nil, s.retries.due(pr.PullRequest), nil
 }
@@ -480,7 +539,9 @@ func (s *server) plan(ctx context.Context, pr store.PullRequest) error {
 	limited, stop := context.WithTimeout(ctx, s.config.runTimeout)
 	defer stop()
 	config := s.config.run
-	config.PullRequest = &pr
+	config.PullRequest, config.Title = &pr, s.title(pr.Number)
+	// It was for another value of GRUNTLED_INFRA_PATHS, and must not come back once there is a plan.
+	s.remember(pullRequest{PullRequest: pr}, func(known *answered) { known.Unchanged = unchanged{} })
 	var err error
 	config.Env, err = s.config.terragruntEnv()
 	if err == nil {
