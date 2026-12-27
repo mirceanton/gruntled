@@ -108,6 +108,20 @@ func TestOverviewWhenBlocked(t *testing.T) {
 		"Open pull requests")
 }
 
+// A hook can leave a state too, and the server may be unable to read what it knows about a block.
+func TestOverviewWhenBlockedByNobodyKnowsWhat(t *testing.T) {
+	r, _, _ := mocks(t)
+	for since, want := range map[any]string{
+		at(25, 20, 52).UTC():   "Something that ran yesterday at 20:52 may have changed resources without saving their state.",
+		"0001-01-01T00:00:00Z": "It isn’t known which unit it belongs to, or since when.",
+	} {
+		r.serverStatus(t, now, nil, "blocked", map[string]any{"since": since, "units": nil})
+		page := r.get(t, "/", 200)
+		inOrder(t, page, "Applies blocked.", "Applies are blocked: a state may not be saved", want, "Nothing will be applied until the state is recovered.", "How to recover")
+		without(t, page, "not affected", "0001", "a unit ,")
+	}
+}
+
 // Nothing that isn't known may look as if all were well.
 func TestOverviewWithoutData(t *testing.T) {
 	r := newResults(t)

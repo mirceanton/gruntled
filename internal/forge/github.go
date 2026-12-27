@@ -83,6 +83,24 @@ func (g *GitHub) ListPullRequests(ctx context.Context) ([]PullRequest, error) {
 	}
 }
 
+// BranchHead implements Forge.
+func (g *GitHub) BranchHead(ctx context.Context, branch string) (string, error) {
+	var found struct{ Object struct{ SHA string } }
+	parts := strings.Split(branch, "/")
+	for i, part := range parts {
+		parts[i] = url.PathEscape(part)
+	}
+	path := fmt.Sprintf("/repos/%s/git/ref/heads/%s", g.config.Repo, strings.Join(parts, "/"))
+	if err := g.call(ctx, http.MethodGet, path, nil, &found); err != nil {
+		return "", err
+	}
+	// The hash is passed to git, so it must not be anything else.
+	if !commitHash.MatchString(found.Object.SHA) {
+		return "", reason.New("GitHub sent an invalid commit")
+	}
+	return found.Object.SHA, nil
+}
+
 // Fetch implements Forge.
 func (g *GitHub) Fetch(ctx context.Context, dir, branch, commit string) error {
 	return g.fetch(ctx, func(header string) error { return git.Fetch(ctx, dir, g.config.GitURL, header, branch, commit) })
@@ -130,7 +148,7 @@ func (g *GitHub) SetCheck(ctx context.Context, commit string, summary result.Pub
 	if externalID == "" {
 		externalID = fmt.Sprintf("pr%d-%s", summary.PR, summary.NotPlanned)
 	}
-	id, others, err := g.findCheck(ctx, commit, name, externalID)
+	id, others, err := g.findCheck(ctx, commit, name, externalID, summary.Kind == result.KindApply)
 	if err != nil || others && summary.NotPlanned == result.Fork {
 		return false, err
 	}
@@ -219,7 +237,9 @@ func (g *GitHub) findComment(ctx context.Context, pr int, marker string) (int64,
 // findCheck returns the ID of the check that this App posted for a run or another answer, or 0. others reports whether the
 // App posted any other check with this name on the commit, apart from those about forks. GitHub may have created it although no
 // answer arrived, or the server may have stopped before it could record that.
-func (g *GitHub) findCheck(ctx context.Context, commit, name, externalID string) (id int64, others bool, err error) {
+//
+// If single is true, every check of the App with this name counts as the one, whatever it was posted for.
+func (g *GitHub) findCheck(ctx context.Context, commit, name, externalID string, single bool) (id int64, others bool, err error) {
 	const perPage = 100
 	for page := 1; ; page++ {
 		var found struct {
@@ -237,7 +257,7 @@ func (g *GitHub) findCheck(ctx context.Context, commit, name, externalID string)
 		for _, check := range found.Checks {
 			switch {
 			case !g.own(check.App):
-			case check.ExternalID == externalID:
+			case single || check.ExternalID == externalID:
 				id = check.ID
 			case !strings.HasSuffix(check.ExternalID, "-"+string(result.Fork)):
 				others = true

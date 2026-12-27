@@ -7,17 +7,17 @@ import (
 	"strings"
 )
 
-// Changes is what merging a commit would change in a branch.
+// Changes is what differs between two commits, such as a branch and the same branch after a merge.
 type Changes struct {
 	Files []ChangedFile
-	// Links holds the target of each symbolic link in the merged commit, whether it changed or not. The target is empty if
+	// Links holds the target of each symbolic link in the later commit, whether it changed or not. The target is empty if
 	// the link can't be followed.
 	Links map[string]string
 	// Incomplete means that there were too many files to look at, so the others can lack anything.
 	Incomplete bool
 }
 
-// ChangedFile is a file, link or submodule that a merge adds, changes or deletes. A renamed one counts as two.
+// ChangedFile is a file, link or submodule that was added, changed or deleted. A renamed one counts as two.
 type ChangedFile struct {
 	Path    string
 	Deleted bool
@@ -40,14 +40,27 @@ func CompareMerged(ctx context.Context, dir, branch, commit string) (*Changes, e
 	if err != nil {
 		return nil, err
 	}
+	return compareTrees(ctx, dir, branch, tree)
+}
+
+// Compare compares two commits of the bare repo in dir.
+func Compare(ctx context.Context, dir, from, to string) (*Changes, error) {
+	if err := countFiles(ctx, dir, to); err != nil {
+		return unlessTooMuch(&Changes{}, err)
+	}
+	return compareTrees(ctx, dir, from, to)
+}
+
+func compareTrees(ctx context.Context, dir, from, to string) (*Changes, error) {
 	changes := &Changes{}
-	if changes.Links, err = links(ctx, dir, tree); err != nil {
+	var err error
+	if changes.Links, err = links(ctx, dir, to); err != nil {
 		if changes, err = unlessTooMuch(changes, err); err != nil {
 			return nil, err
 		}
 	}
 	// Each file is ":<old mode> <new mode> <old hash> <new hash> <status>" and a path. The repo's .gitmodules must not hide a submodule that changed.
-	cmd := command(ctx, dir, "diff-tree", "-r", "-z", "--no-renames", "--raw", "--ignore-submodules=none", branch, tree)
+	cmd := command(ctx, dir, "diff-tree", "-r", "-z", "--no-renames", "--raw", "--ignore-submodules=none", from, to)
 	var about []string
 	err = eachRecord(cmd, outputLimit, func(record string) error {
 		if about == nil {

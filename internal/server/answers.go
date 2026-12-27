@@ -61,6 +61,8 @@ type shown struct {
 type unchanged struct {
 	Head     string `json:"head"`
 	Settings string `json:"settings"`
+	// AppliedRun is the last successful apply before the comparison. After another one, it has to be compared again too.
+	AppliedRun string `json:"applied_run,omitempty"`
 }
 
 type savedAnswers struct {

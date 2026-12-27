@@ -83,6 +83,7 @@ type Server struct {
 	loseNext  bool
 	onCheck   func(*http.Request) int
 	onComment func(*http.Request) int
+	onBranch  func(*http.Request) int
 	packs     int
 	refused   []string
 	pulls     []pull
@@ -139,6 +140,7 @@ func Start(t testing.TB, address string) *Server {
 	mux.HandleFunc("GET /repos/"+Repo+"/installation", s.asApp(s.getInstallation))
 	mux.HandleFunc(fmt.Sprintf("POST /app/installations/%d/access_tokens", installation), s.asApp(s.createToken))
 	mux.HandleFunc("GET /repos/"+Repo+"/pulls", s.asInstallation(s.listPulls))
+	mux.HandleFunc("GET /repos/"+Repo+"/git/ref/heads/{branch...}", s.asInstallation(s.hooked(&s.onBranch, s.getBranch(bare))))
 	mux.HandleFunc("POST /repos/"+Repo+"/check-runs", s.asInstallation(s.hooked(&s.onCheck, s.createCheck)))
 	mux.HandleFunc("PATCH /repos/"+Repo+"/check-runs/{id}", s.asInstallation(s.hooked(&s.onCheck, s.updateCheck)))
 	mux.HandleFunc("GET /repos/"+Repo+"/commits/{commit}/check-runs", s.asInstallation(s.hooked(&s.onCheck, s.listChecks)))
@@ -227,6 +229,13 @@ func (s *Server) OnComment(hook func(*http.Request) (status int)) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.onComment = hook
+}
+
+// OnBranch is OnCheck for requests about the newest commit of a branch.
+func (s *Server) OnBranch(hook func(*http.Request) (status int)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onBranch = hook
 }
 
 func (s *Server) hooked(on *func(*http.Request) int, next http.HandlerFunc) http.HandlerFunc {
@@ -536,6 +545,18 @@ func (s *Server) withGitCredentials(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+func (s *Server) getBranch(bare string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		name := "refs/heads/" + r.PathValue("branch")
+		commit, err := exec.CommandContext(r.Context(), "git", "-C", bare, "rev-parse", "--verify", "--quiet", name).Output()
+		if err != nil {
+			reply(w, http.StatusNotFound, map[string]string{"message": "Not Found"})
+			return
+		}
+		reply(w, http.StatusOK, map[string]any{"ref": name, "object": map[string]string{"type": "commit", "sha": strings.TrimSpace(string(commit))}})
+	}
 }
 
 func (s *Server) listPulls(w http.ResponseWriter, r *http.Request) {

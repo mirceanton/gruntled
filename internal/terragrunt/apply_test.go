@@ -341,7 +341,7 @@ func TestWhereStateIs(t *testing.T) {
 func TestMayStart(t *testing.T) {
 	free := disk.Free
 	t.Cleanup(func() { disk.Free = free })
-	disk.Free = func(string) (uint64, error) { return reserve, nil }
+	disk.Free = func(string) (uint64, error) { return disk.ForApply, nil }
 	never := func() bool { return false }
 	unit := block.Block{RunID: "b", Unit: "dns", Dir: "/repo"}
 	setUp := func(t *testing.T) applyContext {
@@ -370,8 +370,8 @@ func TestMayStart(t *testing.T) {
 		check(t, project, unit, "couldn't save its state")
 	})
 	t.Run("too little space", func(t *testing.T) {
-		disk.Free = func(string) (uint64, error) { return reserve - 1, nil }
-		defer func() { disk.Free = func(string) (uint64, error) { return reserve, nil } }()
+		disk.Free = func(string) (uint64, error) { return disk.ForApply - 1, nil }
+		defer func() { disk.Free = func(string) (uint64, error) { return disk.ForApply, nil } }()
 		check(t, setUp(t), unit, "too little space")
 	})
 	for _, saved := range []bool{true, false} {

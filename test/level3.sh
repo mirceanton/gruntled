@@ -8,7 +8,7 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 # shellcheck source=test/common.sh
 source "$root/test/common.sh"
-remove_on_exit runner second bound-first bound-second ui level3 crashing crashes rustfs network network2 secrets secrets2 data data2 downloads killed network3 secrets3 data3 filled small network4 secrets4 data4 tight tiny network5 secrets5 data5 image
+remove_on_exit runner second bound-first bound-second ui level3 crashing crashes rustfs network network2 secrets secrets2 data data2 downloads killed network3 secrets3 data3 filled small network4 secrets4 data4 tight tiny network5 secrets5 data5 applies applying applying-ui network6 secrets6 data6 image
 
 start_rustfs &
 docker build --quiet --tag "${prefix}image" "$root" >/dev/null
@@ -24,11 +24,17 @@ start_tests() {
   # The server can start once this file is there.
   wait_for_file "$1" /secrets/ready
 }
-# wait_for_file <name> <path>: waits until the tests in a container have created a file. It fails if they end first.
+# wait_for_file <name> <path> [<server>]: waits until the tests in a container have created a file. It fails if they or the server end first,
+# and then prints both logs.
 wait_for_file() {
   until docker exec "$prefix$1" test -e "$2" 2>/dev/null; do
-    if [[ $(docker inspect --format '{{.State.Running}}' "$prefix$1") != true ]]; then
+    if [[ $(docker inspect --format '{{.State.Running}}' "$prefix$1") != true ||
+      -n ${3:-} && $(docker inspect --format '{{.State.Running}}' "$prefix$3") != true ]]; then
       docker logs "$prefix$1" >&2
+      if [[ -n ${3:-} ]]; then
+        echo "FAIL: the tests '$1' or their server '$3' ended before there was $2. The server's log:" >&2
+        docker logs "$prefix$3" >&2
+      fi
       return 1
     fi
     sleep 1
@@ -222,6 +228,65 @@ docker volume create --opt type=tmpfs --opt device=tmpfs --opt o=size=64m "${pre
 start_tests tight 5 SmallVolume
 start_runner tiny 5 --memory 2g --memory-swap 2g --env GRUNTLED_POLL_INTERVAL=200ms
 expect_tests tight tiny
+
+# Applies: a first start, a push, a state that can't be saved, and everything after that until it is recovered.
+docker network create "${prefix}network6" >/dev/null
+docker network connect --alias rustfs "${prefix}network6" "${prefix}rustfs"
+# It is small, because the tests fill it.
+docker volume create --opt type=tmpfs --opt device=tmpfs --opt o=size=600m "${prefix}data6" >/dev/null
+start_tests applies 6 Applies
+start_runner applying 6 --memory 2g --memory-swap 2g --env GRUNTLED_APPLY_ON_PUSH=true
+docker run --detach --name "${prefix}applying-ui" --memory 512m --network "${prefix}network6" --network-alias ui --read-only --cap-drop ALL \
+  --mount "type=volume,source=${prefix}data6,target=/data/results,volume-subpath=results,readonly" \
+  --env GRUNTLED_PUBLIC_URL=https://gruntled.example.invalid "${prefix}image" ui >/dev/null
+wait_for_file applies /data/unrecovered applying
+if output=$(docker exec "${prefix}applying" gruntled unblock 2>&1) || [[ $output != *"there is still a file with an unsaved state"* ]]; then
+  echo "FAIL: unblock ignored the unsaved state of an apply: $output" >&2
+  exit 1
+fi
+# readme <n>: prints the nth block of commands about recovering a state in the README.
+readme() {
+  awk -v n="$1" '/^### Recovering a state/ { on = 1 } /^#### / { on = 0 } !on { next }
+    /^```sh$/ { block++; next } /^```$/ { next_block = 1 } block == n && !next_block { print } next_block { next_block = 0; if (block == n) exit }' "$root/README.md"
+}
+# The failed apply couldn't release its lock either, so the first push fails and says how to go on.
+# shellcheck disable=SC2016 # The container's shell expands these.
+if ! output=$(docker exec --interactive "${prefix}applying" sh -e 2>&1 <<EOF
+$(readme 1)
+unsaved=\$(find /data/work/apply -name errored.tfstate)
+cd /data/work/apply/infrastructure/database
+$(readme 2 | sed 's|^file=.*|file=\$unsaved|')
+if TG_NO_COLOR=true $(readme 3) 2>"\$dir/error"; then echo "FAIL: the state wasn't locked"; exit 1; fi
+terragrunt force-unlock -force "\$(sed -nE 's/^.* ID: +([0-9a-f-]+)\$/\1/p' "\$dir/error" | head -n 1)"
+$(readme 3)
+# The server deletes the checkout as soon as applies aren't blocked any more.
+touch /data/recovered
+until [ -e /data/compared ]; do sleep 0.1; done
+$(readme 4)
+EOF
+) || [[ $output != *"Applies can start again."*"doesn't apply that commit again"* ]]; then
+  echo "FAIL: the README's recovery doesn't work in the server's container: $output" >&2
+  exit 1
+fi
+wait_for_file applies /data/killable applying
+docker kill "${prefix}applying" >/dev/null
+docker exec "${prefix}applies" touch /data/killed
+wait_for_file applies /data/down
+docker start "${prefix}applying" >/dev/null
+wait_for_log applying "GitHub is unavailable"
+if ! output=$(docker exec "${prefix}applying" gruntled unblock 2>&1); then
+  echo "FAIL: unblock didn't clear the block of an apply that was killed: $output" >&2
+  exit 1
+fi
+docker exec "${prefix}applies" touch /data/unblocked
+expect_tests applies applying
+log=$(docker logs "${prefix}applying" 2>&1)
+for private in FAKE-SENSITIVE-MARKER terraform_data random_ gruntled-test-fake-secret errored.tfstate; do
+  if [[ $log == *"$private"* ]]; then
+    echo "FAIL: the log of a server that applies contains '$private'" >&2
+    exit 1
+  fi
+done
 
 # A server that is killed must not keep the next one from starting.
 docker start "${prefix}runner" >/dev/null

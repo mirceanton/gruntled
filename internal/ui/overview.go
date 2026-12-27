@@ -298,6 +298,17 @@ func firstError(run *store.SavedRun) *code {
 }
 
 func (v *view) blocked(b store.Blocked) statusCard {
+	const rest = "Pull requests are still planned. Nothing will be applied until the state is recovered."
+	if len(b.Units) == 0 {
+		// It can come from a hook, also in a pull request's plan. So nobody knows which units aren't affected either.
+		card := statusCard{Tone: "bad", Icon: "octagon-x", Title: "Applies are blocked: a state may not be saved"}
+		card.Text = "It isn’t known which unit it belongs to, or since when. " + rest
+		if !b.Since.IsZero() {
+			card.Text = "Something that ran " + v.moment(b.Since).sentence() + " may have changed resources without saving their state. " +
+				"It isn’t known which unit it was. " + rest
+		}
+		return card
+	}
 	marked := make(map[string]bool)
 	var shown []string
 	for _, unit := range b.Units {
@@ -318,10 +329,9 @@ func (v *view) blocked(b store.Blocked) statusCard {
 	slices.Sort(units)
 	return statusCard{
 		Tone: "bad", Icon: "octagon-x", Title: "Applies are blocked: state wasn’t saved",
-		Text: "The apply " + v.moment(b.Since).sentence() + " changed", Code: cmp.Or(join(shown), "a unit"),
-		TextAfter: ", but its state couldn’t be written to storage. Pull requests are still planned. " +
-			"Nothing will be applied until the state is recovered.",
-		Map: newUnitMap(units, marked, "bad", "octagon-x", "state not saved", "not affected"),
+		Text: "The apply " + v.moment(b.Since).sentence() + " changed", Code: join(shown),
+		TextAfter: ", but its state couldn’t be written to storage. " + rest,
+		Map:       newUnitMap(units, marked, "bad", "octagon-x", "state not saved", "not affected"),
 	}
 }
 
@@ -334,17 +344,18 @@ func commands(lines ...string) (split [][]string) {
 
 // recovery is what section 9 of docs/design.md says about a blocked state.
 var recovery = []recoveryStep{
-	{1, "Open a shell in the runner container and find the saved file. If there are several, do steps 2 and 3 for each. Go to the unit’s " +
+	{1, "Open a shell in the runner container. It lacks the secrets that Terragrunt needs, so load them first. Then find the saved file. If there are several, do steps 2 and 3 for each. Go to the unit’s " +
 		"directory in the same checkout. If the file is empty or missing, OpenTofu may have printed the state into a .stderr file " +
 		"instead, which the second command finds. Then copy its line that starts with { to a new file in /scratch, and use that. " +
 		"Delete nothing before you have looked there. An about.txt next to the file says where a pull request’s plan left it. Then use " +
 		"a checkout of that pull request. If it says that files weren’t kept, compare the real resources with the stored state.",
-		commands("find /data/work -name errored.tfstate", "grep -l '^{' /data/state/blocked/*.stderr", `file="<path of the file>"`)},
+		commands(`for secret in /secrets/terragrunt/*; do export "${secret##*/}=$(cat "$secret")"; done`, "find /data/work -name errored.tfstate", "grep -l '^{' /data/state/blocked/*.stderr", `file="<path of the file>"`)},
 	{2, "Decrypt a copy in memory, and compare it with the stored state. Continue only if the copy’s serial is higher and the lineage " +
 		"is the same. Only after a unit’s first apply is another lineage fine.",
 		commands("dir=$(mktemp -d -p /scratch)", `cp "$file" "$dir/terraform.tfstate"`, `(cd "$dir" && TF_WORKSPACE= tofu state pull >recovered.tfstate)`,
 			`grep -oE '"(serial|lineage)": *[^,]*' "$dir/recovered.tfstate"`, `terragrunt state pull | grep -oE '"(serial|lineage)": *[^,]*'`)},
 	{3, "Push the copy, then delete it and the saved file. If the failed apply left its lock behind, remove that first with terragrunt force-unlock.",
 		commands(`terragrunt state push "$dir/recovered.tfstate"`, `rm -r "$dir" "$file"`)},
-	{4, "Allow applies again. This refuses if a file with an unsaved state is still there. If the state was in a .stderr file, delete that first.", commands("gruntled unblock")},
+	{4, "Allow applies again. This refuses if a file with an unsaved state is still there. If the state was in a .stderr file, delete that first. " +
+		"The commit that lost the state isn’t applied again, so push a new one, which can be empty.", commands("gruntled unblock")},
 }

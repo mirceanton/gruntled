@@ -48,6 +48,43 @@ func TestCheckText(t *testing.T) {
 	}
 }
 
+func TestCheckOfAnApply(t *testing.T) {
+	link := "https://example.invalid/runs/1"
+	units := []result.PublicUnit{
+		{Name: "app", Status: result.Applied, PlannedCounts: &result.Counts{Create: 1, Destroy: 2}},
+		{Name: "dns", Status: result.Applied},
+		{Name: "network", Status: result.Applied, PlannedCounts: &result.Counts{}},
+	}
+	failed := append([]result.PublicUnit{{Name: "a", Status: result.Failed, PlannedCounts: &result.Counts{}}}, units...)
+	const intro = "The numbers are from the plan just before the apply.\n\n" +
+		"| Unit | Status | Create | Update | Replace | Destroy | Other |\n|---|---|--:|--:|--:|--:|---|\n"
+	const rows = "| `app` | applied | 1 | 0 | 0 | 2 |  |\n| `dns` | applied | - | - | - | - |  |\n"
+	for name, test := range map[string]struct {
+		summary                 result.PublicSummary
+		conclusion, title, text string
+	}{
+		"applied": {result.PublicSummary{Result: result.Complete, Risk: result.High, Units: units},
+			"success", "Applied to 3 units", intro + rows + "\n1 unit had no changes.\n\nDetails: " + link + "\n"},
+		"failed": {result.PublicSummary{Result: result.Incomplete, Risk: result.High, Units: failed},
+			"failure", "Not every unit was applied", intro + "| `a` | failed | 0 | 0 | 0 | 0 |  |\n" + rows + "\n1 unit had no changes.\n\nDetails: " + link + "\n"},
+		"without units": {result.PublicSummary{Result: result.Incomplete, Risk: result.High},
+			"failure", "The apply failed", "Nothing is known about its units.\n\nDetails: " + link + "\n"},
+		"blocked": {result.PublicSummary{Result: result.Incomplete, Risk: result.High, NotPlanned: result.AppliesBlocked},
+			"failure", "Applies are blocked", whyUnplanned[result.AppliesBlocked].text + "\n\nDetails: " + link + "\n"},
+	} {
+		test.summary.Kind = result.KindApply
+		if got := conclusion(test.summary); got != test.conclusion {
+			t.Errorf("%s: got conclusion %s", name, got)
+		}
+		if got := title(test.summary); got != test.title {
+			t.Errorf("%s: got title %s", name, got)
+		}
+		if got := text(test.summary, link); got != test.text {
+			t.Errorf("%s: got text\n%s\nwant\n%s", name, got, test.text)
+		}
+	}
+}
+
 func TestLongCheckTextIsShortened(t *testing.T) {
 	summary := result.PublicSummary{Result: result.Incomplete, Risk: result.High}
 	for range 2000 {

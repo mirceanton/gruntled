@@ -25,8 +25,9 @@ type config struct {
 	// branch is what pull requests are merged into before they are planned.
 	branch       string
 	pollInterval time.Duration
-	// runTimeout limits one attempt to plan a pull request, from fetching it to saving the results. What the server does for
-	// itself before and after that has the same limit once more for each step: cleaning up, and checking itself.
+	// runTimeout limits one attempt to plan a pull request, to check for drift or to apply, from fetching the commit to the end of
+	// Terragrunt. What the server does for itself before and after that has the same limit once more for each step: cleaning up, and
+	// checking itself.
 	runTimeout time.Duration
 	// retention says how long runs are kept.
 	retention store.Retention
@@ -35,6 +36,9 @@ type config struct {
 	// secretsDir holds one directory of secrets for Terragrunt and one for the server itself.
 	secretsDir, workDir, cacheDir, stateDir string
 	run                                     run.Config
+	// applyOnPush means that new commits on the branch are applied, and retry says how often.
+	applyOnPush bool
+	retry       run.Retry
 	// infraPaths holds the patterns of the files that plans read, and infraSetting is what they were made from.
 	infraPaths   []string
 	infraSetting string
@@ -95,6 +99,16 @@ func configFromEnv(ctx context.Context) (config, error) {
 		return c, err
 	}
 	c.run.State, c.run.WorkDir = c.stateDir, c.workDir
+	switch setting("APPLY_ON_PUSH", "false") {
+	case "true":
+		c.applyOnPush = true
+	case "false":
+	default:
+		return c, errors.New("GRUNTLED_APPLY_ON_PUSH must be true or false")
+	}
+	if c.retry, err = run.RetryFromEnv(); err != nil {
+		return c, err
+	}
 	c.infraSetting = setting("INFRA_PATHS", defaultInfraPaths)
 	c.infraPaths, err = parseInfraPaths(c.infraSetting, c.run.WorkingDir)
 	return c, err

@@ -18,7 +18,7 @@ func TestLatePostKeepsNewerAnswer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	newer, late := unchanged{"b", "root.hcl"}, shown{"a", "run"}
+	newer, late := unchanged{"b", "root.hcl", ""}, shown{"a", "run"}
 	for _, change := range []func(*record){
 		func(a *record) { a.Unchanged = newer },
 		func(a *record) { a.Comment = late },

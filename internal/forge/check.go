@@ -45,6 +45,11 @@ var whyUnplanned = map[result.NotPlanned]unplanned{
 		conclusion: "failure", title: "Gave up", hasRun: true,
 		text: fmt.Sprintf("gruntled gave up after %d attempts, so nothing was planned. Push a new commit to try again.", result.MaxAttempts),
 	},
+	result.AppliesBlocked: {
+		conclusion: "failure", title: "Applies are blocked", hasRun: true,
+		text: "An earlier run may have changed resources without saving their state, so this commit wasn't applied. " +
+			"Nothing is applied until an operator has recovered the state.",
+	},
 	// This only replaces a comment that is there from before the pull request got another target.
 	result.OtherBranch: {
 		conclusion: "neutral", title: "Not planned", quiet: true,
@@ -60,6 +65,9 @@ func explain(summary result.PublicSummary) *unplanned {
 	if summary.NotPlanned == "" && len(summary.Units) > 0 {
 		return nil
 	}
+	if summary.Kind == result.KindApply {
+		return &unplanned{conclusion: "failure", title: "The apply failed", text: "Nothing is known about its units.", hasRun: true}
+	}
 	return &unplanned{conclusion: "failure", title: "The run failed", text: "No unit was planned.", hasRun: true}
 }
 
@@ -70,6 +78,10 @@ func conclusion(summary result.PublicSummary) string {
 	}
 	if summary.Result != result.Complete {
 		return "failure"
+	}
+	if summary.Kind == result.KindApply {
+		// What it was going to destroy is destroyed, so there is nothing left to look at first.
+		return "success"
 	}
 	switch summary.Risk {
 	case result.None, result.Low, result.Medium:
@@ -87,6 +99,10 @@ func title(summary result.PublicSummary) string {
 		return why.title
 	}
 	switch {
+	case summary.Kind == result.KindApply && summary.Result != result.Complete:
+		return "Not every unit was applied"
+	case summary.Kind == result.KindApply:
+		return "Applied to " + plural(len(summary.Units), "unit")
 	case summary.Result != result.Complete:
 		return "Not every unit was planned"
 	case summary.Risk == result.None:
@@ -111,13 +127,18 @@ func text(summary result.PublicSummary, link string) string {
 	const most = 50000
 	var table strings.Builder
 	unchanged, left := 0, 0
+	apply := summary.Kind == result.KindApply
 	for _, unit := range summary.Units {
-		if unit.Status == result.NoChanges {
+		planned := unit.Counts
+		if apply {
+			planned = unit.PlannedCounts
+		}
+		if unit.Status == result.NoChanges || unit.Status == result.Applied && planned != nil && *planned == (result.Counts{}) {
 			unchanged++
 			continue
 		}
 		counts := "- | - | - | - | "
-		if c := unit.Counts; c != nil {
+		if c := planned; c != nil {
 			counts = fmt.Sprintf("%d | %d | %d | %d | %s", c.Create, c.Update, c.Replace, c.Destroy, other(*c))
 		}
 		row := fmt.Sprintf("| %s | %s | %s |\n", code(unit.Name), unit.Status, counts)
@@ -128,6 +149,9 @@ func text(summary result.PublicSummary, link string) string {
 		table.WriteString(row)
 	}
 	var b strings.Builder
+	if apply && table.Len() > 0 {
+		b.WriteString("The numbers are from the plan just before the apply.\n\n")
+	}
 	if table.Len() > 0 {
 		b.WriteString("| Unit | Status | Create | Update | Replace | Destroy | Other |\n|---|---|--:|--:|--:|--:|---|\n")
 		b.WriteString(table.String() + "\n")
@@ -141,7 +165,13 @@ func text(summary result.PublicSummary, link string) string {
 		if unchanged == 1 {
 			verb = "has"
 		}
+		if apply {
+			verb = "had"
+		}
 		b.WriteString(plural(unchanged, "unit") + " " + verb + " no changes.\n\n")
+	}
+	if apply {
+		return b.String() + "Details: " + link + "\n"
 	}
 	return b.String() + "Full plan: " + link + "\n"
 }

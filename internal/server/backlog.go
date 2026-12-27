@@ -7,14 +7,14 @@ import (
 	"github.com/mirceanton/gruntled/internal/store"
 )
 
-// backlog knows which commits wait for a plan. The queue doesn't: a plan that can't start leaves it, and a later poll adds it
-// again. It is safe for concurrent use.
+// backlog knows which commits wait for a plan, an apply or a drift check, see toApply and toCheck. The queue doesn't: work that can't
+// start leaves it, and a later poll adds it again. It is safe for concurrent use.
 type backlog struct {
 	mu sync.Mutex
 	// known is false until a poll has listed the pull requests.
 	known   bool
 	waiting []store.PullRequest
-	// planning is the commit whose plan has started. It is the zero value if none has.
+	// planning is the commit whose plan, apply or drift check has started. It is the zero value if none has.
 	planning store.PullRequest
 	// saved holds commits whose run was saved since the last call of set. The poll that calls it may not have seen that.
 	saved []store.PullRequest
@@ -28,14 +28,14 @@ func (b *backlog) set(waiting []store.PullRequest) {
 	b.saved = nil
 }
 
-// start says that the plan of a commit has started.
+// start says that the plan, apply or drift check of a commit has started.
 func (b *backlog) start(pr store.PullRequest) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.planning = pr
 }
 
-// end says that an attempt to plan a commit is over, whether or not its plan had started. If nothing was saved, the commit
+// end says that an attempt is over, whether or not Terragrunt had started. If nothing was saved, the commit
 // waits again.
 func (b *backlog) end(pr store.PullRequest, saved bool) {
 	b.mu.Lock()

@@ -30,8 +30,10 @@ case $1 in
       # shellcheck source=/dev/null
       . "@CALLS@/broken"
     fi
+    command=plan
     while [ $# -gt 0 ]; do
       case $1 in
+        apply) command=apply ;;
         --json-out-dir) json=$2 ;;
         --out-dir) plans=$2 ;;
         --tf-path) tofu=$2 ;;
@@ -40,6 +42,32 @@ case $1 in
       esac
       shift
     done
+    if [ $command = apply ]; then
+      # A unit fails if it has a file called apply-fails.
+      cat ./*/plan.json >>"@CALLS@/applied"
+      touch "@CALLS@/started-apply"
+      while [ -e "@CALLS@/hold-apply" ]; do sleep 0.05; done
+      if [ -e "@CALLS@/broken-apply" ]; then
+        # shellcheck source=/dev/null
+        . "@CALLS@/broken-apply"
+      fi
+      separator=
+      printf '[' >"$report"
+      for file in */plan.json; do
+        unit=${file%/plan.json}
+        result=failed
+        if ! [ -e "$unit/apply-fails" ]; then
+          result=succeeded
+          mkdir -p "$plans/$unit"
+          printf ok >"$plans/$unit/tfplan.tfplan.apply"
+        fi
+        printf '%s{"Name": "%s", "Result": "%s", "Cause": "FAKE-SENSITIVE-MARKER-DO-NOT-PUBLISH"}' \
+          "$separator" "$unit" "$result" >>"$report"
+        separator=,
+      done
+      printf ']' >>"$report"
+      exit
+    fi
     # A module can have directories that are read-only.
     mkdir -p "$downloads/module"
     touch "$downloads/module/file"

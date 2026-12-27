@@ -1,0 +1,507 @@
+package server
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"time"
+
+	"github.com/mirceanton/gruntled/internal/block"
+	"github.com/mirceanton/gruntled/internal/disk"
+	"github.com/mirceanton/gruntled/internal/git"
+	"github.com/mirceanton/gruntled/internal/queue"
+	"github.com/mirceanton/gruntled/internal/reason"
+	"github.com/mirceanton/gruntled/internal/result"
+	"github.com/mirceanton/gruntled/internal/run"
+	"github.com/mirceanton/gruntled/internal/store"
+	"github.com/mirceanton/gruntled/internal/terragrunt"
+)
+
+var fullHash = regexp.MustCompile(`^[0-9a-f]{40}([0-9a-f]{24})?$`)
+
+// The backlog and the waits of posts are about pull requests. These numbers, which no pull request has, stand for the branch.
+const (
+	applyNumber = 0
+	driftNumber = -1
+)
+
+func toApply(head string) store.PullRequest {
+	return store.PullRequest{Number: applyNumber, Head: head}
+}
+
+func toCheck(commit string) store.PullRequest {
+	return store.PullRequest{Number: driftNumber, Head: commit}
+}
+
+// blockedApplies returns why nothing can be applied, or nil if it can. After a failure to read that, applies are blocked, but
+// nobody knows since when. An apply looks for unsaved states everywhere, but that takes too long here. It records what it finds.
+func (s *server) blockedApplies() *store.Blocked {
+	blocks, err := block.List(s.config.stateDir)
+	if err != nil {
+		return &store.Blocked{}
+	}
+	var blocked *store.Blocked
+	for _, b := range blocks {
+		// One that is running can still save its state.
+		if b.Running {
+			continue
+		}
+		if blocked == nil {
+			blocked = &store.Blocked{Since: b.Since}
+		}
+		if b.Since.Before(blocked.Since) {
+			blocked.Since = b.Since
+		}
+		if b.Unit != "" && !slices.Contains(blocked.Units, b.Unit) {
+			blocked.Units = append(blocked.Units, b.Unit)
+		}
+	}
+	if blocked != nil {
+		slices.Sort(blocked.Units)
+		return blocked
+	}
+	if files, err := terragrunt.UnsavedState(filepath.Join(s.config.workDir, unsavedDir)); len(files) > 0 || err != nil && !errors.Is(err, os.ErrNotExist) {
+		return &store.Blocked{}
+	}
+	return nil
+}
+
+// mayHaveLostState reports whether anything says that a state may be lost. Unlike for blockedApplies, an apply that is still running
+// counts, because it goes on after the server that started it was killed. This can take long.
+func (s *server) mayHaveLostState() bool {
+	if blocks, err := block.List(s.config.stateDir); err != nil || len(blocks) > 0 {
+		return true
+	}
+	files, err := terragrunt.UnsavedState(s.config.workDir)
+	return len(files) > 0 || err != nil && !errors.Is(err, os.ErrNotExist)
+}
+
+// loadApplies reads what was applied, and saves what couldn't be saved before. It needs no GitHub, so that nobody can recover a
+// state and clear the block before the server knows whose it was.
+func (s *server) loadApplies() (problems []problem) {
+	if s.applies == nil {
+		return nil
+	}
+	fail := func(message, why string, err error) {
+		problems = append(problems, problem{message + why, message, reason.Wrap(why, err), nil})
+	}
+	const forgotten = "what was applied may be forgotten after a restart"
+	crashed, err := s.applies.load(s.mayHaveLostState)
+	switch {
+	case errors.Is(err, errDamaged):
+		s.report("nobody knows what was applied last, so the server starts again at the newest commit",
+			reason.Wrap(appliedFile+" in GRUNTLED_STATE_DIR can't be used. It was renamed to "+appliedFile+damagedSuffix, err))
+	case err != nil && crashed == "":
+		fail("nothing is applied", appliedFile+" in GRUNTLED_STATE_DIR can't be read or written", err)
+	}
+	if crashed != "" {
+		next := "it is tried again"
+		if known, _ := s.applies.about(); known.of(crashed).GaveUp {
+			next = "it isn't applied again, only the next push"
+		}
+		s.log.Warn("the server stopped while it applied this", "commit", crashed, "next", next)
+	}
+	stateErr, runErr := s.applies.saveRest()
+	if stateErr != nil {
+		fail(forgotten, stateProblem, stateErr)
+	}
+	if runErr != nil {
+		fail("the result of an apply can't be saved yet, so it isn't posted", "GRUNTLED_RESULTS_DIR can't be written to", runErr)
+	}
+	return problems
+}
+
+// pollBranch queues what the newest commit of the branch needs. It returns what waits for that, the results that must be posted
+// and what is wrong.
+func (s *server) pollBranch(ctx context.Context, blocked bool) (waiting []store.PullRequest, unposted []posting, problems []problem) {
+	if s.applies == nil || !s.applies.loaded() {
+		return nil, nil, nil
+	}
+	fail := func(message, why string, err error) {
+		if ctx.Err() == nil {
+			if why != "" {
+				err = reason.Wrap(why, err)
+			}
+			problems = append(problems, problem{message + reason.Of(err), message, err, nil})
+		}
+	}
+	// If this fails, attempts that wait can still go on with the last commit that was found.
+	if found, err := s.forge.BranchHead(ctx, s.config.branch); err != nil {
+		fail("could not look for new commits to apply", "", err)
+	} else if first, err := s.applies.see(found); err != nil {
+		fail("nothing is applied", stateProblem, err)
+	} else if first {
+		s.log.Info("nobody knows what was applied before, so nothing is applied until the next change. Checking for drift instead", "commit", found)
+	}
+	head, wanted, due := s.applies.next(s.config.comparison(), blocked)
+	if wanted {
+		waiting = append(waiting, toApply(head))
+	}
+	if due {
+		s.queue.Add(queue.Item{Kind: queue.Apply, Commit: head})
+	}
+	if known, _ := s.applies.about(); known.Drift.Pending {
+		waiting = append(waiting, toCheck(known.Commit))
+		if known.Drift.due() {
+			s.queue.Add(queue.Item{Kind: queue.Drift, Commit: known.Commit})
+		}
+	}
+
+	runs, err := store.LastApplies(s.config.run.Results)
+	if err != nil {
+		fail("could not post the results of all applies", "the saved runs can't be read", err)
+	}
+	for _, run := range runs {
+		if !run.Posted() {
+			unposted = append(unposted, posting{pr: pullRequest{PullRequest: toApply(run.Head())}, part: checkPart, apply: run})
+		}
+	}
+	return waiting, unposted, problems
+}
+
+// postApply posts the check of an apply on its commit.
+func (s *server) postApply(ctx context.Context, apply *store.Run) error {
+	// The poll that found it can have been before the last post.
+	if err := apply.Refresh(); errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return reason.Wrap("the saved result can't be read", err)
+	}
+	if apply.Posted() {
+		return nil
+	}
+	summary, err := apply.Summary()
+	if err != nil {
+		return reason.Wrap("the saved result can't be read", err)
+	}
+	if _, err := s.forge.SetCheck(ctx, apply.Head(), summary); err != nil {
+		return err
+	}
+	s.log.Info("posted the check", "run", apply.ID, "result", summary.Result)
+	if err := s.applies.markPosted(apply, summary); err != nil {
+		return reason.Wrap("the run can't be marked as posted", err)
+	}
+	return nil
+}
+
+// remembered reports that something about applies couldn't be saved.
+func (s *server) remembered(err error) {
+	if err != nil {
+		s.report("what was applied may be forgotten after a restart", reason.Wrap(stateProblem, err))
+	}
+}
+
+// applyCommit makes one attempt to apply the newest commit of the branch. The waits between attempts are up to the polls, so that
+// something else can run meanwhile.
+func (s *server) applyCommit(ctx context.Context, item queue.Item) {
+	// A poll can queue it just after an attempt ended.
+	head, _, due := s.applies.next(s.config.comparison(), s.blockedApplies() != nil)
+	if head != item.Commit || !due {
+		return
+	}
+	id, err := s.apply(ctx, head)
+	s.history.SetRunning("")
+	known, _ := s.applies.about()
+	// What wasn't recorded any other way was stopped before it was over.
+	if known.of(head).Running {
+		s.remembered(s.applies.cancel(head))
+	}
+	_, wanted, _ := s.applies.next(s.config.comparison(), false)
+	s.backlog.end(toApply(head), !wanted)
+	switch {
+	case ctx.Err() != nil:
+		s.log.Info("the apply was cancelled", "commit", head)
+		return
+	case err != nil:
+		s.report("could not apply", err, "commit", head)
+	}
+	if id != "" || err == nil {
+		// There is a result to post, or pull requests have to be planned again.
+		s.pollNow()
+	}
+}
+
+// apply returns the ID of the run, if there is one. The attempt has ended when it returns, unless ctx was cancelled.
+func (s *server) apply(ctx context.Context, head string) (id string, err error) {
+	config := s.config.run
+	config.Repo, config.Commit = s.applyDir(), head
+	config.Started = func(started string) {
+		id = started
+		s.history.SetRunning(started)
+	}
+	postpone := func(err error) (string, error) {
+		if ctx.Err() == nil {
+			s.remembered(s.applies.postpone(head))
+		}
+		return id, err
+	}
+	// Until the attempt begins, only the server can be to blame.
+	if config.Env, err = s.prepare(ctx); err != nil {
+		return postpone(err)
+	}
+	number, err := s.applies.begin(head)
+	if err != nil {
+		return id, reason.Wrap("GRUNTLED_STATE_DIR can't be written to, so no apply can start", err)
+	}
+	limited, space, stop := s.limit(ctx)
+	defer stop()
+
+	wanted, err := s.fetchApply(limited, head)
+	if err != nil {
+		return postpone(err)
+	}
+	if !wanted {
+		s.log.Info("the new commits change no infrastructure files, so nothing is applied", "commit", head)
+		s.remembered(s.applies.skip(head, s.config.comparison()))
+		return id, nil
+	}
+	// This comes before the last apply's checkout is touched, because someone may need it to recover a state. But it comes after the
+	// comparison, or a commit that needs no apply would get a check that fails, and nothing would ever replace that.
+	switch blocked, err := run.Blocked(ctx, config); {
+	case err != nil:
+		return postpone(reason.Wrap("nobody knows whether applies are blocked", err))
+	case blocked:
+		s.remembered(s.applies.block(head))
+		return id, reason.Wrap("applies are blocked. Recover the state, then run gruntled unblock", run.ErrBlocked)
+	}
+	config.Attempt = number
+	if err := s.deleteApply(limited); err != nil {
+		return postpone(reason.Wrap("the checkout of the last apply can't be deleted", err))
+	}
+	err = git.CheckOut(limited, s.clone(), config.Repo, head)
+	if unusable := new(git.UnusableError); errors.As(err, &unusable) {
+		s.remembered(s.applies.fail(head, true))
+		return id, errors.Join(reason.Wrap(unusable.Reason, err), run.Fail(context.WithoutCancel(ctx), config, result.KindApply, "", err.Error()))
+	}
+	if err != nil {
+		return postpone(reason.Wrap("GRUNTLED_BRANCH can't be checked out", err))
+	}
+
+	if err := s.spaceForApply(limited); err != nil {
+		return postpone(err)
+	}
+
+	s.log.Info("applying", "commit", head, "attempt", number)
+	config.Applying = func() error {
+		if err := s.applies.started(head); err != nil {
+			return reason.Wrap("GRUNTLED_STATE_DIR can't be written to, so nothing was applied", err)
+		}
+		return nil
+	}
+	config.MakeSpace = func() {
+		if space.problem() != nil {
+			s.ranOut = true
+			deleting, stop := context.WithTimeout(ctx, s.config.runTimeout)
+			defer stop()
+			if err := s.deletePlans(deleting); err != nil && ctx.Err() == nil {
+				s.report("a volume ran out of space during an apply and stays full for now", reason.Wrap("what earlier plans left can't be deleted", err))
+			}
+			return
+		}
+		// The end of the apply can still need more than there is. If it does, a later poll saves it.
+		_ = s.spaceForApply(ctx)
+	}
+	config.Unsaved = s.applies.keep
+	s.backlog.start(toApply(head))
+	outcome, err := run.Execute(limited, config, result.KindApply)
+	switch {
+	case outcome != nil && outcome.Unsaved.Possible || errors.Is(err, terragrunt.ErrUnsavedByHook):
+		// This attempt must not be repeated, even if the server is stopping.
+		s.remembered(s.applies.fail(head, true))
+		return id, reason.Wrap("a state may not have been saved, so applies are blocked. Recover it, then run gruntled unblock", errors.Join(run.ErrBlocked, err))
+	case err == nil && outcome.Status == store.Succeeded:
+		s.log.Info("applied", "commit", head, "run", id)
+		s.remembered(s.applies.succeed(head, id))
+		return id, nil
+	case ctx.Err() != nil:
+		return id, err
+	case errors.Is(err, run.ErrBlocked):
+		s.remembered(s.applies.block(head))
+		return id, reason.Wrap("applies are blocked. Recover the state, then run gruntled unblock", err)
+	}
+	s.remembered(s.applies.fail(head, !run.MayBeTemporary(outcome, err)))
+	known, _ := s.applies.about()
+	next := "It is tried again"
+	if known.of(head).GaveUp {
+		next = "It isn't tried again until the branch changes"
+	}
+	why := "a unit wasn't applied"
+	switch {
+	case errors.Is(err, run.ErrTimeLimit):
+		why = "it took longer than GRUNTLED_RUN_TIMEOUT"
+	case err != nil:
+		why = "the apply failed"
+	}
+	return id, reason.Wrap(why+". "+next, errors.Join(errors.New("see run "+id), err))
+}
+
+// plentyForApply is how much space applies should have. Terragrunt applies many units at once, and block reserves 8 MiB for each.
+const plentyForApply = 256 << 20
+
+// spaceForApply returns an error if there is too little space to apply anything. If space is short, it deletes the clone first, which
+// the checkout doesn't need any more. The next fetch creates it again.
+func (s *server) spaceForApply(ctx context.Context) error {
+	// These are the volumes where the stand-in for OpenTofu looks.
+	volumes := []volume{{"GRUNTLED_WORK_DIR", s.config.workDir}, {"GRUNTLED_STATE_DIR", s.config.stateDir}, {"GRUNTLED_SCRATCH_DIR", s.config.run.Scratch}}
+	below := func(least uint64) *volume {
+		for _, volume := range volumes {
+			if free, err := disk.Free(volume.dir); err == nil && free < least {
+				return &volume
+			}
+		}
+		return nil
+	}
+	if below(plentyForApply) == nil {
+		return nil
+	}
+	if err := disk.RemoveAll(ctx, s.clone(), nil); err != nil {
+		return reason.Wrap("the clone can't be deleted to make space", err)
+	}
+	if full := below(disk.ForApply); full != nil {
+		return reason.New(full.setting + " has too little space for an apply, which needs 16 MiB")
+	}
+	return nil
+}
+
+// fetchApply fetches the newest commit of the branch, and reports whether it has to be applied. An error says nothing about the
+// commit.
+func (s *server) fetchApply(ctx context.Context, head string) (wanted bool, err error) {
+	known, _ := s.applies.about()
+	err = s.forge.Fetch(ctx, s.clone(), s.config.branch, known.Commit)
+	lost := errors.Is(err, git.ErrMissing)
+	if lost {
+		// Someone has replaced the branch's history, and nobody can tell what has changed since.
+		err = s.forge.FetchBranch(ctx, s.clone(), s.config.branch)
+	}
+	if err != nil {
+		return false, err
+	}
+	newest, err := git.Head(ctx, s.clone(), s.config.branch)
+	if err != nil {
+		return false, reason.Wrap("git can't read GRUNTLED_BRANCH in the server's clone", err)
+	}
+	if newest != head {
+		return false, reason.Wrap("there is a newer commit already, which the next poll finds", errors.New(newest))
+	}
+	if known.Partial || lost {
+		return true, nil
+	}
+	changes, err := git.Compare(ctx, s.clone(), known.Commit, head)
+	if err != nil {
+		return false, reason.Wrap("what has changed since the last apply could not be worked out", err)
+	}
+	return changesInfrastructure(ctx, s.config.infraPaths, changes), nil
+}
+
+func (s *server) applyDir() string { return filepath.Join(s.config.workDir, applyDir) }
+
+// deleteApply deletes the checkout of the last apply, unless someone may need it: to recover a state, or because something from a
+// server that was killed is still applying in it. Then it returns an error.
+func (s *server) deleteApply(ctx context.Context) error {
+	dir := s.applyDir()
+	if _, err := os.Lstat(dir); errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	blocks, err := block.List(s.config.stateDir)
+	if err != nil {
+		return err
+	}
+	if len(blocks) > 0 {
+		return errApplyNeeded
+	}
+	// This comes first, because after a part is deleted, the rest is of less use.
+	if files, err := terragrunt.UnsavedState(dir); err != nil || len(files) > 0 {
+		return errors.Join(errUnsavedApply, err)
+	}
+	return disk.RemoveAll(ctx, dir, func(file string) error {
+		if filepath.Base(file) == block.StateFile {
+			return errUnsavedApply
+		}
+		return nil
+	})
+}
+
+// errApplyNeeded means that a state in the checkout of the last apply may not be saved, or that something is still applying in it.
+var errApplyNeeded = errors.New("the checkout of the last apply is still needed")
+
+// errUnsavedApply means that the checkout of the last apply has a state that nothing may delete.
+var errUnsavedApply = errors.New("there is an " + block.StateFile + " in the checkout of the last apply, or it can't be searched for one")
+
+// checkFirstDrift checks what was there when the server started for the first time, because it can't know who applied it.
+func (s *server) checkFirstDrift(ctx context.Context, item queue.Item) {
+	known, _ := s.applies.about()
+	if !known.Drift.Pending || known.Commit != item.Commit || !known.Drift.due() {
+		return
+	}
+	s.remembered(s.applies.update(func(known *applied) { known.Drift.Running = true }))
+	err := s.checkDrift(ctx, item.Commit)
+	s.history.SetRunning("")
+	done := err == nil
+	s.remembered(s.applies.update(func(known *applied) {
+		known.Drift.Running = false
+		switch {
+		case done:
+			known.Drift = firstDriftCheck{}
+		case ctx.Err() == nil:
+			known.Drift.postpone(s.config.pollInterval)
+		}
+	}))
+	s.backlog.end(toCheck(item.Commit), done)
+	switch {
+	case ctx.Err() != nil:
+		s.log.Info("the drift check was cancelled")
+	case err != nil:
+		s.report("could not check for drift, and will try again", err)
+	}
+}
+
+// checkDrift returns an error only if there is no result, and the server is to blame.
+func (s *server) checkDrift(ctx context.Context, commit string) (err error) {
+	config := s.config.run
+	config.Commit = commit
+	id := ""
+	config.Started = func(started string) {
+		id = started
+		s.history.SetRunning(started)
+	}
+	if config.Env, err = s.prepare(ctx); err != nil {
+		return err
+	}
+	limited, space, stop := s.limit(ctx)
+	defer stop()
+	if err := s.forge.Fetch(limited, s.clone(), s.config.branch, commit); err != nil {
+		return err
+	}
+	s.rememberCheckout(driftOwner)
+	err = git.CheckOut(limited, s.clone(), config.Repo, commit)
+	if unusable := new(git.UnusableError); errors.As(err, &unusable) {
+		return run.Fail(context.WithoutCancel(ctx), config, result.KindDrift, "", err.Error())
+	}
+	if err != nil {
+		return reason.Wrap("GRUNTLED_BRANCH can't be checked out", err)
+	}
+	config.Excuse = func(failure error) error { return s.excuse(ctx, config.Env, space, failure) }
+	s.log.Info("checking for drift", "commit", commit)
+	s.backlog.start(toCheck(commit))
+	outcome, err := run.Execute(limited, config, result.KindDrift)
+	switch {
+	case ctx.Err() != nil:
+		return errors.Join(ctx.Err(), err)
+	case err == nil:
+		s.log.Info("checked for drift", "run", outcome.Summary.RunID, "result", outcome.Summary.Result)
+		return nil
+	}
+	// The run is there unless it could not be saved or was excused. Another attempt would only find the same.
+	runs, findErr := store.OpenRuns(s.config.run.Results, time.Now)
+	if findErr != nil {
+		return errors.Join(err, findErr)
+	}
+	if saved, findErr := runs.Get(id); findErr == nil && saved.Outcome() == store.DidFail {
+		s.report("the drift check failed", err, "run", id)
+		return nil
+	}
+	return err
+}
