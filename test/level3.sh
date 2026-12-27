@@ -34,10 +34,11 @@ wait_for_file() {
     sleep 1
   done
 }
-start_tests level3 "" 'Serve|FullVolume|TimeLimit'
+start_tests level3 "" 'Serve|FullVolume|FullResults|TimeLimit'
 # start_runner <name> [<number> <option>...]: starts a server for the tests with that number, with more options for Docker.
 start_runner() {
-  docker run --detach --name "$prefix$1" --network "${prefix}network${2:-}" --tmpfs /scratch \
+  docker run --detach --name "$prefix$1" --network "${prefix}network${2:-}" --network-alias runner --tmpfs /scratch \
+    --health-cmd "gruntled health serve" --health-interval 2s \
     --volume "${prefix}secrets${2:-}:/secrets:ro" --volume "${prefix}data${2:-}:/data" \
     --env GRUNTLED_REPO=example/infrastructure --env GRUNTLED_GITHUB_APP_ID=12345 \
     --env GRUNTLED_GITHUB_API_URL=http://github:8080 --env GRUNTLED_GIT_URL=http://github:8080/git/example/infrastructure.git \
@@ -59,8 +60,24 @@ wait_for_log() {
   docker logs "$prefix$1" >&2
   return 1
 }
+# wait_until_healthy <name>: waits until Docker's own health check of a container passes.
+wait_until_healthy() {
+  for _ in {1..60}; do
+    if [[ $(docker inspect --format '{{.State.Health.Status}}' "$prefix$1") == healthy ]]; then
+      return
+    fi
+    sleep 0.5
+  done
+  echo "FAIL: '$1' isn't healthy: $(docker inspect --format '{{json .State.Health}}' "$prefix$1")" >&2
+  return 1
+}
 start_runner runner
 wait_for_log runner "watching pull requests"
+wait_until_healthy runner
+if docker exec "${prefix}runner" gruntled health ui 2>/dev/null; then
+  echo "FAIL: a UI that doesn't run is healthy" >&2
+  exit 1
+fi
 
 # Another container can't see the first one's processes, but it must notice that the volume is in use.
 start_runner second
@@ -72,11 +89,15 @@ fi
 
 # It gets the results read-only and nothing else: no secrets, no capabilities and no other directory it could write to.
 docker run --detach --name "${prefix}ui" --network "${prefix}network" --network-alias ui --read-only --cap-drop ALL \
+  --health-cmd "gruntled health ui" --health-interval 2s \
   --mount "type=volume,source=${prefix}data,target=/data/results,volume-subpath=results,readonly" \
   --env GRUNTLED_PUBLIC_URL=https://gruntled.example.invalid "${prefix}image" ui >/dev/null
+wait_until_healthy ui
 
 docker logs --follow "${prefix}level3" 2>&1
 failed=$(docker wait "${prefix}level3")
+wait_until_healthy runner || failed=1
+wait_until_healthy ui || failed=1
 # The variables are for the shell in the container.
 # shellcheck disable=SC2016
 if ! docker exec "${prefix}ui" sh -c '[ ! -e /secrets ] && [ "$(ls /data)" = results ] && [ -e /data/results/status.json ] &&
@@ -91,7 +112,8 @@ if [[ $(docker inspect --format '{{.State.ExitCode}}' "${prefix}ui") != 0 || $ui
   echo "FAIL: the UI didn't run and stop normally: $ui_log" >&2
   failed=1
 fi
-processes=$(docker top "${prefix}runner" | tail -n +2)
+# Docker may be running the health check right now.
+processes=$(docker top "${prefix}runner" | tail -n +2 | grep --invert-match "gruntled health serve")
 if [[ $(wc -l <<<"$processes") -ne 1 ]]; then
   echo "FAIL: plans left processes behind: $processes" >&2
   failed=1
@@ -125,7 +147,7 @@ fi
 docker network create "${prefix}network2" >/dev/null
 docker network connect --alias rustfs "${prefix}network2" "${prefix}rustfs"
 start_tests crashes 2 Attempts
-start_runner crashing 2 --memory 2g --memory-swap 2g
+start_runner crashing 2 --memory 2g --memory-swap 2g --env 'GRUNTLED_INFRA_PATHS=root.hcl,modules/**,shared/**'
 for attempt in {1..5}; do
   wait_for_file crashes "/data/kill-$attempt"
   docker kill --signal KILL "${prefix}crashing" >/dev/null

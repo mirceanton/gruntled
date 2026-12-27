@@ -152,6 +152,36 @@ its PR plans. But on a laptop the plan JSON stays on disk until someone deletes 
 Mount only `/data/results` into the UI container, read-only. Both containers use the same user, because only the owner can read
 the results. If an init container or a volume subpath is used for the mount, `/data/results` must exist before the UI starts.
 
+The server deletes old runs after each poll, once their period in section 10 is over. The period counts from the end of the run, or
+from its start if nobody knows when it ended, and a run is gone for readers all at once. Deleting needs no free space, so it also
+works on a full volume. These always stay:
+
+- The last run of each kind with each outcome, such as the last apply that failed and the last one that was applied. So the one that
+  is running stays, a damaged run never replaces a good one, and no metric about last runs changes because of a deletion.
+- The run that the server is running, whatever the clock says.
+- An apply that never said how it ended. `gruntled apply` may be running it on the same results directory, and it doesn't take the
+  server's lock. If its period is over, the log says that such applies are kept. Once crash recovery exists, it gives killed ones
+  an end.
+- A run that can't be read at the moment, or that another version of gruntled wrote, because it may be the last good one. If its
+  period is over, the log says that such runs are kept. A run is damaged, and can be deleted, only if `run.json` or `summary.json`
+  is missing, isn't JSON or contradicts something.
+- For each open PR, its last run and the plan of its newest commit. Without that plan, the commit would be planned again. It is
+  also the only one that can still have to be posted, so nothing unposted gets lost while its PR is open. The plan that the PR's
+  comment links to stays too, which is an older one until the newest commit has a result. A run that only says that gruntled gave
+  up counts as a plan here.
+- Every run of a PR while GitHub can't list the open ones. Other runs are still deleted then.
+- Every run of an open PR if one that could be the plan of its newest commit can't be read.
+
+A PR counts as closed here only once the lists of the last 3 polls that worked lack it, and a server that has just started waits for
+3 lists too. GitHub sends long lists in pages, and a PR that closes between two of them can shift another one out of the list.
+
+Links are never followed out of the results directory. If `runs` itself is such a link, nothing is deleted, and the log says so after
+the first poll. Files that can't be deleted are tried again after every poll. The log names each of these problems once, and again only
+after it has gone away, whatever happens to the others. While GitHub or the directory is unavailable, a problem that can't be checked
+doesn't count as gone. All files that can't be deleted are one problem, and so are all runs of another
+version. A damaged plan that keeps a PR from being planned is a problem for each PR.
+The CLI never deletes finished runs.
+
 The server stops with an error if the work directory has a `repo.git`, `plan` or `last-problem.txt`, but no `.gruntled`,
 because it would delete someone else's files.
 
@@ -167,6 +197,7 @@ The app needs environment variables, a secrets directory, a persistent volume an
 | Secrets | Read-only directory mount | ExternalSecret mounted as a directory |
 | Single instance | Fixed container name | One replica, `Recreate` |
 | Time to shut down | `stop_grace_period: 15m` | `terminationGracePeriodSeconds: 900` |
+| Health checks | `gruntled health serve` and `gruntled health ui` as `--health-cmd` or `healthcheck` | HTTP probes of `/healthz` |
 | UI access | Published on `127.0.0.1`, or behind a proxy with login | OIDC at the ingress, plus a NetworkPolicy |
 
 The runner also takes an exclusive lock on the file `runner.lock` in `/data/state` at startup, before it touches anything
@@ -189,6 +220,10 @@ overwrite each other's files or take each other's results for their own. So give
 In a container of its own, a runner that is killed takes the tools it started with it. If it shares a PID namespace with
 other containers, or runs outside one, Terragrunt and OpenTofu can go on after SIGKILL while the next runner already starts.
 
+The image has no health check of its own, because the CLI uses it too, and a run on its own answers no requests. `gruntled health`
+needs no other program in the image. It asks the server or UI in its own container, at the address in `GRUNTLED_METRICS_ADDRESS` or
+`GRUNTLED_UI_ADDRESS`. What the answers mean is in section 11.
+
 ### Releases
 
 Pushing a tag such as `v0.1.0` publishes the items below. Only tags of the form `vX.Y.Z` publish anything.
@@ -207,6 +242,7 @@ published, without another build. Pull requests run every step except publishing
 | `terragrunt` | Runs commands, reads the report, plan JSON and dependency graph |
 | `process` | Runs commands so that nothing they start outlives them |
 | `disk` | Says how much space is left, and deletes directories even if they are read-only |
+| `clock` | Tells how long ago something was, even if the system's clock is changed |
 | `reason` | Keeps the public reason of an error apart from its private details |
 | `git` | Reads the commit that is checked out, fetches commits and checks out merges |
 | `result` | Classifies units, counts changes, sets the risk level, builds the public summary |
@@ -214,7 +250,8 @@ published, without another build. Pull requests run every step except publishing
 | `run` | Carries out a run: scratch files, Terragrunt, classification, saving and the run's status |
 | `forge` | Interface plus the GitHub implementation |
 | `queue` | Ordering, replacement, cancelling and shutdown |
-| `server`, `ui` | Polling, schedules, retries and the volume's lock; read-only web pages |
+| `server`, `ui` | Polling, schedules, retries, metrics and the volume's lock; read-only web pages |
+| `health` | Asks a server or UI on the same machine whether it is healthy |
 
 All GitHub access goes through the `forge` package, including git fetches, because they need the App's token. It accepts results only as the `PublicSummary` type. That type has no field for error text, resource names or plan contents, so private data can't be passed to GitHub by mistake.
 
@@ -407,7 +444,7 @@ It stops when the plan is cancelled, and goes on later where it stopped.
 | Its commits in the clone | The clone is deleted if its volume has less than 1 MiB left or an attempt ran out of space. The next fetch creates it again |
 | Scratch files of a server that was killed | Deleted if the run is in this server's results. Others can use the same directory |
 | Providers in `/data/cache` | Kept, because all plans share them. The operator has to delete them if they fill the volume, which is safe while nothing runs |
-| Saved runs in `/data/results` | Kept. The operator has to give the volume enough space for them |
+| Saved runs in `/data/results` | Deleted only once their period is over, see section 4. The operator has to give the volume enough space for them |
 | Files that a hook writes anywhere else | Not known to gruntled, so they are the operator's job |
 
 A plan saves no state, but a hook can apply something. So before an `errored.tfstate` in the plan checkout is deleted, it is
@@ -750,6 +787,8 @@ when it lists the PRs again before a post:
   "branch": "main",
   "polled_at": "2026-12-26T14:06:00Z",
   "poll_interval": 60,
+  "retain_applies": 7776000,
+  "retain_runs": 2592000,
   "pull_requests": [
     { "number": 189, "title": "Add a rule", "head": "c15c54e..." },
     { "number": 190, "title": "From a fork", "head": "7be10d2...", "skipped": "fork" }
@@ -761,6 +800,7 @@ when it lists the PRs again before a post:
 
 - `pull_requests` is there even if it is empty, because readers must be able to tell none from unknown.
 - `poll_interval` is `GRUNTLED_POLL_INTERVAL` in seconds, rounded up. The UI needs it to tell a slow server from a silent one.
+- `retain_applies` and `retain_runs` are the periods from section 10 in seconds. The UI says how long runs are kept only if it knows both.
 - `skipped` says why a PR isn't planned: `fork`, `other_branch` or `no_infrastructure_changes`. The last one is only about `head`.
   A merge conflict isn't one of them, because it has a run.
 - `blocked` is there only while applies are blocked, and `next_drift_check` only with a drift schedule. The UI shows both, but
@@ -857,6 +897,7 @@ Applies post a check on the `main` commit. Failed units never include the error 
 | Plan text contains HTML | All output is escaped and a strict content security policy is set | None known |
 | Plan text hides or reorders something with invisible or right-to-left characters, or with terminal codes | They are shown as codes, such as `<U+202E>`. Only complete colour codes are left out, and never any text | Letters that look alike, and the two variation selectors that follow emoji |
 | A URL or a unit name leads to another file | Run IDs must match a strict pattern, and files are opened only inside the run's own directory | None known |
+| Someone reaches the server's port | It serves only `/metrics` and `/healthz`. The metrics are numbers with labels from a fixed list, without any names, titles or texts | It has no login, so whoever reaches it learns how many units, failures and queued runs there are |
 | State bucket is exposed | OpenTofu state encryption | Anyone with the passphrase can read the state |
 | The volume is read | Saved plans and plan JSON stay in memory-backed storage | Readable plans are on the volume. So is any `errored.tfstate`, in plain text until phase 3 turns encryption on |
 
@@ -887,9 +928,8 @@ Applies post a check on the `main` commit. Failed units never include the error 
 | All apply attempts fail | Alert once. The next push or schedule tries again |
 | State can't be saved | No retry. Write `blocked.json`, keep the checkout, alert |
 | Lock held by someone else | Counts as a failed attempt, so it retries |
-| GitHub unavailable | Keep the result on disk and post it later, unless the PR has been closed or has a new commit. If PRs can't be listed, polling backs off, up to 15 minutes, until a list works again. A download or post that fails is tried again with growing waits of its own, see section 5, and slows down neither polling nor other PRs. If a commit can't be downloaded and `main` can't either, its PR isn't blamed. If only the commit can't, the attempt counts, see "Plan" in section 5 |
-| A PR crashes the server | The commit is tried 5 times, behind all other PRs, and then fails. See "Attempts" in section 5 |
-| Volume full | Delete what earlier plans left, see "Cleaning up" in section 5. If that isn't enough, start no new runs, and alert. Section 5 says what happens to a plan that was running |
+- `skipped` says why a PR isn't planned: `fork`, `other_branch` or `no_infrastructure_changes`. The last one is only about `head`.
+  A merge conflict isn't one of them, because it has a run.
 
 Default retries are 3 attempts, waiting 1 minute and then 2, doubling up to 15 minutes. A newer push replaces a waiting retry.
 
@@ -961,6 +1001,7 @@ All variables use the `GRUNTLED_` prefix.
 | `POLL_INTERVAL` | `1m` | GitHub polling |
 | `PUBLIC_URL` | required by `serve` | Base URL for links. `ui` answers to this host too, see section 8, and doesn't work under a path |
 | `UI_ADDRESS` | `127.0.0.1:8080`, or `:8080` in the image | Where `gruntled ui` listens |
+| `METRICS_ADDRESS` | `127.0.0.1:8081`, or `:8081` in the image | Where `gruntled serve` answers for metrics and health |
 | `APPLY_ON_PUSH` | `false` | Apply when `main` changes |
 | `APPLY_SCHEDULE` | empty | Cron schedule for full applies |
 | `DRIFT_SCHEDULE` | empty | Cron schedule for drift checks |
@@ -982,7 +1023,8 @@ All variables use the `GRUNTLED_` prefix.
 | `GITHUB_API_URL` | `https://api.github.com` | Lets tests use a fake GitHub |
 | `GIT_URL` | from `REPO` | Lets tests use a local git remote |
 
-The latest run for each open PR is always kept.
+Periods are a number of days, such as `90d`, or a duration such as `12h`. The latest run for each open PR is always kept, and so are
+the other runs listed in section 4.
 
 ### Per repo
 
@@ -1000,6 +1042,7 @@ The latest run for each open PR is always kept.
 | `gruntled apply` | 0 when every unit applied, 1 otherwise |
 | `gruntled drift` | 0 clean, 2 drifted, 1 incomplete |
 | `gruntled ui` | 0 when stopped by a signal, 1 if it can't start |
+| `gruntled health serve`, `gruntled health ui` | 0 if it is healthy, 1 otherwise |
 | `gruntled version` | 0 when gruntled, Terragrunt and OpenTofu all gave a version, 1 otherwise |
 
 `apply` takes no confirmation, like the server.
@@ -1051,6 +1094,7 @@ What the pages do where the mocks leave it open, or show something that isn't sa
 - A connection that takes no more data for 2 minutes is cut off, so a slow reader gets the whole page. Operating systems accept data in
   large steps, though: macOS on both ends took none for 133 seconds from a reader of 2 kB/s. Below about 5 kB/s, a reader can be cut off.
 - Only 2 pages are built at once, and others wait, because building one takes much more memory than sending it.
+- The history says how long runs are kept only if a server has saved that, because nothing else deletes them.
 - The history lists the newest 1,000 runs. Older ones still open from their links, and the overview looks through all runs for the
   last apply, the last drift check and the plans of open PRs.
 - If the last poll was more than the poll interval plus 20 minutes ago, the header says that there is no news from it, whatever
@@ -1082,17 +1126,56 @@ Terragrunt's `run --all` can't see a removed unit, so its resources stay live. W
 
 ### Metrics
 
+The server answers `/metrics` in Prometheus' text format, and `/healthz`. All metrics are gauges.
+
 | Metric | Use |
 |---|---|
 | `gruntled_last_successful_poll_timestamp_seconds` | App has stopped working |
 | `gruntled_last_run_timestamp_seconds{kind,result}` | Schedules have stopped running |
 | `gruntled_run_duration_seconds{kind}` | Slow runs |
 | `gruntled_units{kind,status}` | Failed or blocked units |
+| `gruntled_volume_full{volume}` | No new runs start |
 | `gruntled_drift_state{state}` | Drifted or incomplete |
 | `gruntled_apply_blocked` | Manual recovery needed |
 | `gruntled_queue_length` | Work is piling up |
 
-Alert when applies are blocked, all attempts fail, drift is found, a drift check is incomplete, no poll succeeds for 15 minutes, or the metrics disappear. Alerts follow the existing Alertmanager route to Pushover.
+The server doesn't apply or check for drift yet. So `gruntled_drift_state`, `gruntled_apply_blocked` and the kinds `apply` and `drift`
+are left out until it does, because zeros would look as if all were well.
+
+- `result` is `planned`, `failed`, `interrupted`, `not_finished` or `unknown` for a plan. The time is when the last saved run with that
+  result ended, or started if its end isn't known.
+- Duration and units are those of the last run that is over, apart from interrupted ones. `status` is a unit status from section 6.
+- `volume` is `work`, `cache`, `scratch` or `results`. A volume counts as full below the 1 MiB from section 5, and also if it can't be asked.
+- A run that says it is running is `not_finished` if the server isn't running it. This shows up to 2 minutes after a restart, and only
+  in the metrics: the UI can't know until another run has started. A run that someone starts with the CLI on the same results
+  directory shows the same way until 5 minutes after it has ended.
+- The queue length is the number of commits that wait for a plan to start. Each counts once, also while its download is under way, while it
+  waits for another attempt, and while the server can't plan anything. A commit that gruntled gave up on, that changes no
+  infrastructure files or that is never planned doesn't count, even if saving or posting that has failed so far. It is missing until GitHub has listed the PRs. Applies and drift
+  checks have to be added to it once they exist.
+- The times and units come from the results directory, so they survive a restart. A time is 0 if there is none, which is long enough ago
+  to raise an alert.
+- One rule covers all ages, for the times in the metrics and for the periods after which runs are deleted. They stay right if the
+  system's clock is changed after the server has noticed something. The server works out how long ago something was when it notices it, and from then on only time that really passes counts. A
+  time in the metrics is now minus that age. Time during which the machine was suspended doesn't count.
+- Runs that ended in the same second are ordered by their ID, and the newer one counts as the last.
+- If the clock is ahead when the server starts, or when it notices a run, everything looks older than it is, and nothing can detect
+  that. Runs can then be deleted although their period isn't over, apart from those that always stay.
+- Something that is dated in the future when it is noticed counts as having just happened. For a run, the server works out the age
+  again once that time has come, because the clock may have been behind. It never counts as younger than the time since the server
+  noticed it. That is only in memory, so after a restart it
+  counts from the restart. This concerns only runs, which are `unknown` if they are more than 5 minutes ahead. A last poll
+  that is so far ahead counts as never.
+- If any of a run's files can't be used, its result is `unknown`, even if it says that it failed. The duration and units are missing then,
+  instead of those of an older run. Such a run is read again after 5 minutes at the earliest, and any other only once.
+  If the runs can't be read at all, `/metrics` answers 503, so the metrics disappear.
+- Requests at the same time share one answer. If that takes more than 10 seconds, for example because a volume hangs, they get 503 too.
+
+`/healthz` on the server answers 200 as long as it keeps polling, whether or not GitHub answers. It answers 503 if no poll has
+started for the longest wait between polls plus 20 minutes. GitHub being unavailable, a full volume and failed runs don't change it, because a
+restart wouldn't help and could cut off a run.
+
+Alert when applies are blocked, all attempts fail, drift is found, a drift check is incomplete, no poll succeeds for 15 minutes, a volume is full, or the metrics disappear. Alerts follow the existing Alertmanager route to Pushover.
 
 Monitoring on the same host can't report that host's outage. `HEARTBEAT_URL` lets an outside service do that.
 
@@ -1235,6 +1318,7 @@ They also run in CI. Level 3 must cover:
 - A PR that fills the volume, while others still get their plans.
 - A failed state save, then `unblock`.
 - A credential replaced while the server is running.
+- A results volume without any space, and old runs that expire with and without GitHub.
 - A lock held by someone else.
 - A failed drift check while a drift issue is open.
 - A sensitive marker value in the fixtures, which must never reach the fake GitHub API, container logs or public summary.

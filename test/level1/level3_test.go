@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
 	"testing"
@@ -178,6 +179,8 @@ func TestServe(t *testing.T) {
 	}
 
 	checkUI(t, hub, first, commit)
+	checkMetrics(t)
+	checkOldRuns(t, hub)
 
 	t.Log("a new commit while the last one is planned, and a pull request that is closed")
 	hub.Checkout(t, "outdated")
@@ -363,6 +366,199 @@ func checkUI(t *testing.T, hub *github.Server, commits ...string) {
 	}
 }
 
+// metrics returns what a server's port has for Prometheus.
+func metrics(t *testing.T, host string) string {
+	t.Helper()
+	code, body := get(t, "http://"+host+":8081/metrics")
+	if code != http.StatusOK {
+		t.Fatalf("got %d %s", code, body)
+	}
+	return body
+}
+
+func get(t *testing.T, url string) (code int, body string) {
+	t.Helper()
+	response, err := http.Get(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = response.Body.Close() }()
+	data, err := io.ReadAll(response.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return response.StatusCode, string(data)
+}
+
+// checkMetrics looks at the metrics of the server in the other container, after plans that worked and plans that failed.
+func checkMetrics(t *testing.T) {
+	t.Helper()
+	t.Log("the metrics")
+	text := metrics(t, "runner")
+	series := regexp.MustCompile(`^gruntled_[a-z_]+(\{[a-z]+="[a-z_]+"(,[a-z]+="[a-z_]+")*\})? [0-9.e+]+$`)
+	values := make(map[string]string)
+	for line := range strings.Lines(text) {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "# HELP gruntled_") || strings.HasPrefix(line, "# TYPE gruntled_") {
+			continue
+		}
+		if !series.MatchString(line) {
+			t.Errorf("this can't be a metric: %q", line)
+		}
+		name, value, _ := strings.Cut(line, " ")
+		values[name] = value
+	}
+	for name, zero := range map[string]bool{
+		"gruntled_last_successful_poll_timestamp_seconds":                   false,
+		`gruntled_last_run_timestamp_seconds{kind="plan",result="planned"}`: false,
+		`gruntled_last_run_timestamp_seconds{kind="plan",result="failed"}`:  false,
+		`gruntled_last_run_timestamp_seconds{kind="plan",result="unknown"}`: true,
+		`gruntled_run_duration_seconds{kind="plan"}`:                        false,
+		`gruntled_units{kind="plan",status="no_changes"}`:                   false,
+		`gruntled_units{kind="plan",status="failed"}`:                       true,
+		`gruntled_volume_full{volume="results"}`:                            true,
+		"gruntled_queue_length":                                             true,
+	} {
+		if value, found := values[name]; !found || (value == "0") != zero {
+			t.Errorf("%s is %q in:\n%s", name, value, text)
+		}
+	}
+	for _, private := range []string{marker, "purpose", "network", "database", "terraform", github.Title(1), github.Repo} {
+		if strings.Contains(text, private) {
+			t.Errorf("the metrics contain %q", private)
+		}
+	}
+	for _, path := range []string{"/", "/runs", "/status.json", "/runs/" + filepath.Base(runs(t, "pr2")[0])} {
+		if code, body := get(t, "http://runner:8081"+path); code != http.StatusNotFound {
+			t.Errorf("%s: got %d %s", path, code, body)
+		}
+	}
+}
+
+// saveRun saves a run that ended some days ago as section 6 of docs/design.md describes it, and returns its directory.
+func saveRun(t *testing.T, results, kind string, days, pr int, head string) string {
+	t.Helper()
+	at := time.Now().UTC().Truncate(time.Second).AddDate(0, 0, -days)
+	id := at.Format("20060102T150405Z") + "-" + kind
+	run := map[string]any{"kind": kind, "attempt": 1, "status": "failed", "started_at": at, "ended_at": at}
+	if pr != 0 {
+		id += fmt.Sprintf("-pr%d", pr)
+		run["pr"], run["head"], run["commit"], run["posted_at"] = pr, head, head[:7], at
+	}
+	run["run_id"] = id
+	data, err := json.Marshal(run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The server may look at any time, so the run must appear whole.
+	dir, temporary := filepath.Join(results, "runs", id), filepath.Join(results, "runs", ".tmp-"+id)
+	if err := errors.Join(os.MkdirAll(temporary, 0o700), os.WriteFile(filepath.Join(temporary, "run.json"), data, 0o600),
+		os.Rename(temporary, dir)); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+// checkOldRuns saves old runs on the server's volume, with GitHub unavailable at first.
+func checkOldRuns(t *testing.T, hub *github.Server) {
+	t.Helper()
+	t.Log("old runs")
+	const results = "/data/results"
+	hub.SetDown(true)
+	hub.Checkout(t, "old")
+	commit := hub.Push(t)
+	kept := []string{
+		// The last ones, and one whose period isn't over.
+		saveRun(t, results, "apply", 80, 0, ""), saveRun(t, results, "drift", 40, 0, ""), saveRun(t, results, "plan", 29, 98, commit),
+		// The only plan of a pull request that is open again.
+		saveRun(t, results, "plan", 50, 77, commit),
+	}
+	closed := saveRun(t, results, "plan", 60, 99, commit)
+	apply, drift := saveRun(t, results, "apply", 91, 0, ""), saveRun(t, results, "drift", 41, 0, "")
+	hub.SetPullRequest(77, commit)
+	waitFor(t, "the old apply and drift check to go", func() bool { return !exists(apply) && !exists(drift) })
+	if !exists(closed) {
+		t.Error("a pull request's run was deleted although nobody knew which ones are open")
+	}
+	hub.SetDown(false)
+	waitFor(t, "the closed pull request's run to go", func() bool { return !exists(closed) })
+	for _, dir := range kept {
+		if !exists(dir) {
+			t.Errorf("%s was deleted", filepath.Base(dir))
+		}
+	}
+	for dir, want := range map[string]int{closed: http.StatusNotFound, kept[3]: http.StatusOK} {
+		request, err := http.NewRequest(http.MethodGet, "http://ui:8080/runs/"+filepath.Base(dir), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		request.Host = "localhost"
+		response, err := http.DefaultClient.Do(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _ = response.Body.Close(); response.StatusCode != want {
+			t.Errorf("the UI answers %d for %s, want %d", response.StatusCode, filepath.Base(dir), want)
+		}
+	}
+	if len(runs(t, "pr77")) != 1 || len(hub.Checks(commit)) > 0 {
+		t.Error("the commit with an old plan was planned again")
+	}
+	hub.ClosePullRequest(77)
+}
+
+// TestFullResults runs a server of its own, whose results are on a volume without any space.
+func TestFullResults(t *testing.T) {
+	hub := github.Start(t, "127.0.0.1:0")
+	if err := os.CopyFS(hub.Work, os.DirFS(appliedProject(t))); err != nil {
+		t.Fatal(err)
+	}
+	hub.Push(t)
+	hub.Checkout(t, "change")
+	touch(t, hub)
+	commit := hub.Push(t)
+	hub.SetPullRequest(1, commit)
+	// What TestFullVolume left.
+	if err := os.RemoveAll("/small/work"); err != nil {
+		t.Fatal(err)
+	}
+	const results, filler = "/small/results", "/small/filler"
+	expired := saveRun(t, results, "drift", 40, 0, "")
+	saveRun(t, results, "drift", 31, 0, "")
+	if err := os.WriteFile(filepath.Join(expired, "log.txt"), make([]byte, 500<<10), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filler, make([]byte, 30<<20), 0o600); !errors.Is(err, syscall.ENOSPC) {
+		t.Fatalf("the volume isn't full: %v", err)
+	}
+
+	read := serve(t, hub, "GRUNTLED_RESULTS_DIR="+results)
+	waitFor(t, "a refused plan", func() bool { return strings.Contains(read(), "GRUNTLED_RESULTS_DIR is full") })
+	waitFor(t, "the old run to go", func() bool { return !exists(expired) })
+	if text := metrics(t, "127.0.0.1"); !strings.Contains(text, `gruntled_volume_full{volume="results"} 1`) ||
+		!strings.Contains(text, `gruntled_volume_full{volume="work"} 0`) || !strings.Contains(text, "gruntled_queue_length 1\n") {
+		t.Errorf("got metrics\n%s", text)
+	}
+	// A restart wouldn't make any room.
+	if out, err := exec.Command("gruntled", "health", "serve").CombinedOutput(); err != nil {
+		t.Errorf("not healthy: %v %s", err, out)
+	}
+	if found, err := filepath.Glob(results + "/runs/*-pr1"); err != nil || len(found) > 0 || len(hub.Checks(commit)) > 0 {
+		t.Errorf("a run started: %v %v", found, err)
+	}
+	if err := os.Remove(filler); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "a check", func() bool { return len(hub.Checks(commit)) > 0 })
+	if check := hub.Checks(commit)[0]; check.Conclusion != "success" {
+		t.Errorf("got check %+v", check)
+	}
+	if text := metrics(t, "127.0.0.1"); !strings.Contains(text, `gruntled_volume_full{volume="results"} 0`) ||
+		!strings.Contains(text, "gruntled_queue_length 0\n") {
+		t.Errorf("got metrics\n%s", text)
+	}
+}
+
 // TestFullVolume runs a server of its own, whose work directory is on a volume of 20 MB. main always fits.
 func TestFullVolume(t *testing.T) {
 	hub := github.Start(t, "127.0.0.1:0")
@@ -412,7 +608,18 @@ func TestTimeLimit(t *testing.T) {
 	commit := hub.Push(t)
 	hub.SetPullRequest(1, commit)
 	scratch := t.TempDir()
-	read := serve(t, hub, "GRUNTLED_RUN_TIMEOUT=30s", "GRUNTLED_SCRATCH_DIR="+scratch)
+	read := serve(t, hub, "GRUNTLED_RUN_TIMEOUT=90s", "GRUNTLED_SCRATCH_DIR="+scratch)
+	waitFor(t, "the run to start", func() bool {
+		found, err := os.ReadDir(scratch)
+		return err == nil && len(found) > 0
+	})
+	// After a minute, a run that says it is running although this server doesn't run it counts as killed.
+	for range 13 {
+		if text := metrics(t, "127.0.0.1"); !strings.Contains(text, `result="not_finished"} 0`+"\n") || !strings.Contains(text, "gruntled_queue_length 0\n") {
+			t.Fatalf("the metrics don't know that the plan is running:\n%s", text)
+		}
+		time.Sleep(5 * time.Second)
+	}
 	waitFor(t, "a check", func() bool { return len(hub.Checks(commit)) > 0 })
 	if check := hub.Checks(commit)[0]; check.Conclusion != "failure" || check.Output.Title != "The run failed" {
 		t.Errorf("got check %+v", check)
@@ -601,8 +808,9 @@ func TestAttempts(t *testing.T) {
 	t.Log("many links through many directories")
 	hub.Checkout(t, "deep-links")
 	target := strings.Repeat("a/", 2000) + "b"
+	// No unit uses this directory, but test/level3.sh names it in GRUNTLED_INFRA_PATHS.
 	for n := range 40_000 {
-		dir := filepath.Join(hub.Work, "infrastructure", "zz", fmt.Sprint(n))
+		dir := filepath.Join(hub.Work, "shared", fmt.Sprint(n))
 		if err := errors.Join(os.MkdirAll(dir, 0o700), os.Symlink(target, filepath.Join(dir, "x"))); err != nil {
 			t.Fatal(err)
 		}
@@ -610,7 +818,10 @@ func TestAttempts(t *testing.T) {
 	deep := hub.Push(t)
 	hub.SetPullRequest(13, deep)
 	if check := check("the deep links", deep); check.Conclusion != "success" {
-		t.Errorf("got check %+v", check)
+		t.Errorf("got check %q", check.Output.Title)
+	}
+	if found := runs(t, "pr13"); len(found) != 1 {
+		t.Errorf("got runs %v", found)
 	}
 	if check := check("a pull request after them", push(12, "")); check.Conclusion != "success" {
 		t.Errorf("got check %+v", check)

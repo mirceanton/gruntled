@@ -298,6 +298,34 @@ func TestKeptStateIsLimited(t *testing.T) {
 	}
 }
 
+// Everything that deletes something goes on at once here: runs expire right away, and each plan leaves something.
+func TestCleanupsDoNotDisturbPlans(t *testing.T) {
+	e := setUp(t)
+	t.Setenv("GRUNTLED_RETAIN_RUNS", "1ns")
+	t.Setenv("GRUNTLED_POLL_INTERVAL", "5ms")
+	write(t, filepath.Join(e.calls, "broken"), "mkdir -p network/junk/a; touch network/junk/a/b; sleep 0.2")
+	e.start(t)
+	for round := range 4 {
+		var commits []string
+		for number := range 3 {
+			commits = append(commits, e.open(t, number+1))
+		}
+		for _, commit := range commits {
+			if check := e.check(t, commit); check.Conclusion != "success" {
+				t.Errorf("round %d: got check %+v", round, check)
+			}
+		}
+	}
+	// Only the last plan of each pull request is left.
+	eventually(t, "the old runs to go", func() bool {
+		runs, err := filepath.Glob(filepath.Join(e.results, "runs", "*"))
+		return err == nil && len(runs) == 3
+	})
+	if text := e.log.String(); strings.Contains(text, "level=ERROR") {
+		t.Error("something failed")
+	}
+}
+
 // Deleting what one pull request left can take longer than any limit. That isn't the next one's fault.
 func TestSlowCleanupIsNobodysFault(t *testing.T) {
 	e := setUp(t)

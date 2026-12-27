@@ -327,13 +327,13 @@ func TestServerStatus(t *testing.T) {
 	if status, err := store.ReadServerStatus(root); status != nil || err != nil {
 		t.Errorf("without a server: %v, %v", status, err)
 	}
-	want := store.ServerStatus{Repo: "example/infrastructure", Branch: "main", PolledAt: start, PollInterval: 90,
+	want := store.ServerStatus{Repo: "example/infrastructure", Branch: "main", PolledAt: start, PollInterval: 90, RetainApplies: 7776000, RetainRuns: 3600,
 		PullRequests: []store.OpenPullRequest{{Number: 7, Title: "Add <b>", Head: "abc"}, {Number: 8, Title: "Fork", Head: "def", Skipped: "fork"}}}
 	if err := store.SaveServerStatus(root, want); err != nil {
 		t.Fatal(err)
 	}
 	got, err := store.ReadServerStatus(root)
-	if err != nil || got.Repo != want.Repo || !got.PolledAt.Equal(start) || got.PollInterval != 90 || len(got.PullRequests) != 2 || got.PullRequests[0] != want.PullRequests[0] {
+	if err != nil || got.Repo != want.Repo || !got.PolledAt.Equal(start) || got.PollInterval != 90 || got.RetainApplies != 7776000 || got.RetainRuns != 3600 || len(got.PullRequests) != 2 || got.PullRequests[0] != want.PullRequests[0] {
 		t.Errorf("got %+v, %v", got, err)
 	}
 	for _, damaged := range []string{"{", `{"schema": 2}`, `{"schema": 1, "polled_at": "2026-12-26T14:03:12Z"}`, `{"schema": 1, "pull_requests": []}`,
@@ -342,7 +342,9 @@ func TestServerStatus(t *testing.T) {
 		`{"schema": 1, "polled_at": "2026-12-26T14:03:12Z", "pull_requests": [null]}`,
 		`{"schema": 1, "polled_at": "2026-12-26T14:03:12Z", "pull_requests": [{"number": -7, "head": "abc"}]}`,
 		`{"schema": 1, "polled_at": "2026-12-26T14:03:12Z", "pull_requests": [{"number": 7}]}`,
-		`{"schema": 1, "polled_at": "2026-12-26T14:03:12Z", "pull_requests": [], "poll_interval": -1}`} {
+		`{"schema": 1, "polled_at": "2026-12-26T14:03:12Z", "pull_requests": [], "poll_interval": -1}`,
+		`{"schema": 1, "polled_at": "2026-12-26T14:03:12Z", "pull_requests": [], "retain_applies": -1}`,
+		`{"schema": 1, "polled_at": "2026-12-26T14:03:12Z", "pull_requests": [], "retain_runs": 9223372036854775807}`} {
 		if err := os.WriteFile(filepath.Join(root, "status.json"), []byte(damaged), 0o600); err != nil {
 			t.Fatal(err)
 		}

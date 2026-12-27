@@ -38,6 +38,8 @@ type Config struct {
 	// LastAttempt means that a plan isn't tried again, so what Excuse returns doesn't delete it. The run then says that
 	// gruntled gave up. It doesn't matter for other kinds of run.
 	LastAttempt bool
+	// Started is told the ID of the run as soon as it is on disk. It can be nil.
+	Started func(id string)
 	// Applying is called when the plan is done and an apply is about to start. It can be nil.
 	Applying func()
 }
@@ -57,6 +59,9 @@ func start(ctx context.Context, config *Config, kind result.Kind) (*store.Run, e
 		commit = git.Commit(ctx, config.Repo)
 	}
 	saved, err := store.Start(config.Results, kind, commit, config.PullRequest, time.Now())
+	if err == nil && config.Started != nil {
+		config.Started(saved.ID)
+	}
 	if err == nil {
 		saved.SetRemovedUnits(config.RemovedUnits)
 		if config.Title != "" {

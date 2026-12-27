@@ -36,8 +36,8 @@ RUN apk add --no-cache 'git=~2.56'
 COPY --from=tofu /usr/local/bin/tofu /usr/local/bin/tofu
 COPY --from=terragrunt /usr/local/bin/terragrunt /usr/local/bin/terragrunt
 COPY --from=build /out/gruntled /usr/local/bin/gruntled
-# Only a container's own network can reach the UI at this address, until someone publishes the port.
-ENV GRUNTLED_RESULTS_DIR=/data/results GRUNTLED_SCRATCH_DIR=/scratch GRUNTLED_UI_ADDRESS=:8080
+# Only a container's own network can reach the UI and the metrics at these addresses, until someone publishes the ports.
+ENV GRUNTLED_RESULTS_DIR=/data/results GRUNTLED_SCRATCH_DIR=/scratch GRUNTLED_UI_ADDRESS=:8080 GRUNTLED_METRICS_ADDRESS=:8081
 WORKDIR /repo
 ENTRYPOINT ["gruntled"]
 

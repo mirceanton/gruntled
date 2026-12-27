@@ -5,6 +5,7 @@ package level1
 import (
 	"encoding/json"
 	"errors"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,6 +15,9 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/mirceanton/gruntled/internal/result"
+	"github.com/mirceanton/gruntled/internal/store"
 )
 
 // apply runs gruntled apply without a terminal, and checks its exit code and what every such run must do.
@@ -427,6 +431,57 @@ func TestInterruptedApply(t *testing.T) {
 			edit(t, filepath.Join(project, "infrastructure/database/main.tf"), "sleep 60", "true")
 			apply(t, project, 0)
 		})
+	}
+}
+
+// The server's cleanup can't see that the CLI is running an apply on the same results directory.
+func TestRunningApplyIsNotCleanedUp(t *testing.T) {
+	t.Parallel()
+	project := appliedProject(t)
+	applyScenario(t, "slow-apply", project)
+	run := startSlowApply(t, project)
+	dir := run.dir(t)
+
+	const day = 24 * time.Hour
+	later := 100 * day
+	history := store.NewHistory(run.results, func() (time.Time, time.Duration) { return time.Now().Add(later), later })
+	clean := func() int {
+		t.Helper()
+		deleted, _, _ := history.Prune(t.Context(), store.Retention{Applies: 90 * day, Others: day}, store.OpenPullRequests{})
+		return deleted
+	}
+	// It is newer, so it is the last one that isn't finished.
+	killed, err := store.Start(run.results, result.KindApply, "", nil, time.Now().Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		if deleted := clean(); deleted > 0 {
+			t.Errorf("%d applies were deleted", deleted)
+		}
+		later += day
+	}
+	if err := killed.Discard(); err != nil {
+		t.Fatal(err)
+	}
+	run.interruptApply(t, syscall.SIGINT)
+	run.checkSaved(t, "apply", "incomplete", "interrupted")
+
+	newer, err := store.Start(run.results, result.KindApply, "", nil, time.Now().Add(time.Minute))
+	if err == nil {
+		err = newer.Finish(store.Interrupted, time.Now().Add(2*time.Minute))
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	history, later = store.NewHistory(run.results, func() (time.Time, time.Duration) { return time.Now().Add(later), later }), 89*day
+	if deleted := clean(); deleted > 0 {
+		t.Error("the apply was deleted too early")
+	}
+	later = 91 * day
+	deleted := clean()
+	if _, err := os.Stat(dir); deleted != 1 || !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("%d applies were deleted, want the old one", deleted)
 	}
 }
 

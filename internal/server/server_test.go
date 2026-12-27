@@ -7,11 +7,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -61,7 +63,7 @@ func TestPullRequestsAreSaved(t *testing.T) {
 	if !slices.Equal(status.PullRequests, want) {
 		t.Errorf("got %+v", status.PullRequests)
 	}
-	if status.Repo != github.Repo || status.Branch != "main" || status.PollInterval != 1 || status.PolledAt.Before(before) {
+	if status.Repo != github.Repo || status.Branch != "main" || status.PollInterval != 1 || status.RetainApplies != 90*24*60*60 || status.RetainRuns != 30*24*60*60 || status.PolledAt.Before(before) {
 		t.Errorf("got %+v", status)
 	}
 	// The run keeps the title after the pull request is closed.
@@ -135,6 +137,7 @@ func setUp(t *testing.T) *environment {
 		"GRUNTLED_WORK_DIR":        e.work,
 		"GRUNTLED_CACHE_DIR":       filepath.Join(dir, "cache"),
 		"GRUNTLED_STATE_DIR":       filepath.Join(dir, "state"),
+		"GRUNTLED_METRICS_ADDRESS": "127.0.0.1:0",
 		"UNRELATED_SERVER_SETTING": "must-not-reach-terragrunt",
 	} {
 		t.Setenv(name, value)
@@ -1976,8 +1979,9 @@ func TestInvalidConfiguration(t *testing.T) {
 	setUp(t)
 	for name, value := range map[string]string{
 		"GRUNTLED_REPO": "", "GRUNTLED_GITHUB_APP_ID": "", "GRUNTLED_PUBLIC_URL": "gruntled.example.invalid", "GRUNTLED_POLL_INTERVAL": "0s",
-		"GRUNTLED_RUN_TIMEOUT": "30",
-		"GRUNTLED_BRANCH":      "not a branch",
+		"GRUNTLED_RUN_TIMEOUT":    "30",
+		"GRUNTLED_BRANCH":         "not a branch",
+		"GRUNTLED_RETAIN_APPLIES": "d", "GRUNTLED_RETAIN_RUNS": "0d",
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Setenv(name, value)
@@ -1985,6 +1989,103 @@ func TestInvalidConfiguration(t *testing.T) {
 				t.Errorf("got error %v", err)
 			}
 		})
+	}
+}
+
+// metrics asks the server that was started last.
+func (e *environment) metrics(t *testing.T) string {
+	t.Helper()
+	var address string
+	eventually(t, "the metrics", func() bool {
+		found := regexp.MustCompile(`msg="serving metrics" address=(\S+)`).FindAllStringSubmatch(e.log.String(), -1)
+		if found != nil {
+			address = found[len(found)-1][1]
+		}
+		return found != nil
+	})
+	response, err := http.Get("http://" + address + "/metrics")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = response.Body.Close() }()
+	body, err := io.ReadAll(response.Body)
+	if err != nil || response.StatusCode != http.StatusOK {
+		t.Fatalf("got %d %s, %v", response.StatusCode, body, err)
+	}
+	for _, private := range []string{marker, "network", "infrastructure", github.Title(1), filepath.Dir(e.work)} {
+		if strings.Contains(string(body), private) {
+			t.Errorf("the metrics contain %q:\n%s", private, body)
+		}
+	}
+	return string(body)
+}
+
+// The commit is done, although its plan never started. Nobody can say so but the server, because polls don't work any more.
+func TestConflictDoesNotWaitWhileGitHubIsAway(t *testing.T) {
+	e := setUp(t)
+	e.github.Checkout(t, "conflict")
+	e.unit(t, "network", create)
+	commit := e.github.Push(t)
+	e.github.Checkout(t, "main")
+	e.unit(t, "network", destroy)
+	e.github.Push(t)
+	shim := fmt.Sprintf("#!/bin/sh\ncase \"$*\" in *merge*) touch %q; while [ -e %q ]; do sleep 0.05; done;; esac\nexec %q \"$@\"\n",
+		filepath.Join(e.calls, "merging"), filepath.Join(e.calls, "hold-merge"), realGit(t))
+	if err := os.WriteFile(filepath.Join(filepath.Dir(e.work), "bin", "git"), []byte(shim), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(e.calls, "hold-merge"), "")
+	e.github.SetPullRequest(1, commit)
+	e.start(t)
+	eventually(t, "a merge", func() bool { return exists(filepath.Join(e.calls, "merging")) })
+	if text := e.metrics(t); !strings.Contains(text, "gruntled_queue_length 1\n") {
+		t.Errorf("got\n%s", text)
+	}
+	e.github.SetDown(true)
+	if err := os.Remove(filepath.Join(e.calls, "hold-merge")); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the failed run", func() bool { runs := e.runs(t); return len(runs) == 1 && runs[0]["status"] == "failed" })
+	eventually(t, "an empty queue", func() bool { return strings.Contains(e.metrics(t), "gruntled_queue_length 0\n") })
+}
+
+func realGit(t *testing.T) string {
+	t.Helper()
+	path, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestNoRunStartsWhileAVolumeIsFull(t *testing.T) {
+	e := setUp(t)
+	// The failed unit has an error text, which must not reach the metrics.
+	e.unit(t, "network", "")
+	expired := filepath.Join(e.results, "runs", "20200101T000000Z-drift")
+	write(t, filepath.Join(expired, "run.json"), `{"kind": "drift", "run_id": "another"}`)
+	write(t, filepath.Join(e.results, "runs", "20200102T000000Z-drift", "run.json"), `{"kind": "drift", "run_id": "another"}`)
+	fill(t, func(dir string) bool { return strings.HasPrefix(dir, e.results) })
+	commit := e.open(t, 1)
+	e.start(t)
+	eventually(t, "a refused plan", func() bool { return strings.Contains(e.log.String(), "GRUNTLED_RESULTS_DIR is full") })
+	e.waitForPoll(t)
+	if exists(filepath.Join(e.calls, "started")) || len(e.runs(t)) > 2 {
+		t.Error("a run started although the volume was full")
+	}
+	if text := e.metrics(t); !strings.Contains(text, "gruntled_volume_full{volume=\"results\"} 1\n") ||
+		!strings.Contains(text, "gruntled_volume_full{volume=\"work\"} 0\n") {
+		t.Errorf("got\n%s", text)
+	}
+	// This may be all it takes to make room.
+	eventually(t, "old runs to be deleted", func() bool { return !exists(expired) })
+
+	full.Store(nil)
+	e.check(t, commit)
+	text := e.metrics(t)
+	if !strings.Contains(text, "gruntled_volume_full{volume=\"results\"} 0\n") ||
+		strings.Contains(text, "kind=\"plan\",result=\"failed\"} 0\n") || !strings.Contains(text, "result=\"failed\"") {
+		t.Errorf("got\n%s", text)
 	}
 }
 

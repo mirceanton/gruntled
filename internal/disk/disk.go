@@ -117,3 +117,17 @@ func missingIsFine(err error) error {
 	}
 	return err
 }
+
+// RemoveAllIn is like RemoveAll for something in root, but it doesn't stop early. It never follows a link out of root.
+func RemoveAllIn(root *os.Root, name string) error {
+	if root.RemoveAll(name) == nil {
+		return nil
+	}
+	_ = fs.WalkDir(root.FS(), name, func(path string, entry fs.DirEntry, _ error) error {
+		if entry != nil && entry.IsDir() {
+			_ = root.Chmod(path, 0o700)
+		}
+		return nil
+	})
+	return root.RemoveAll(name)
+}
