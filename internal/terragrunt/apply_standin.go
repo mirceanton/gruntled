@@ -196,6 +196,8 @@ func runApply(scratch, tofu string, args []string) error {
 type printed struct {
 	file, reader *os.File
 	to           io.Writer
+	// lost is true if Terragrunt didn't take everything.
+	lost bool
 }
 
 const outputPrefix = "output-"
@@ -210,20 +212,18 @@ func newOutput(applies string, to io.Writer) (*printed, error) {
 }
 
 // forward copies what is new. Nobody has to read it.
-func (o *printed) forward() { _, _ = io.Copy(forgivingWriter{o.to}, o.reader) }
-
-// finish forwards the rest and deletes the file.
-func (o *printed) finish() {
-	o.forward()
-	_ = os.Remove(o.file.Name())
+func (o *printed) forward() {
+	if _, err := io.Copy(o.to, o.reader); err != nil {
+		o.lost = true
+	}
 }
 
-// forgivingWriter pretends that everything can be written.
-type forgivingWriter struct{ io.Writer }
-
-func (w forgivingWriter) Write(data []byte) (int, error) {
-	_, _ = w.Writer.Write(data)
-	return len(data), nil
+// finish forwards the rest and deletes the file, unless Terragrunt is gone. saveLostOutput needs it then.
+func (o *printed) finish() {
+	o.forward()
+	if !o.lost {
+		_ = os.Remove(o.file.Name())
+	}
 }
 
 // checkApply returns an error if a unit must not be applied. It runs in the directory that OpenTofu runs in, and saves that

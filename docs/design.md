@@ -431,14 +431,19 @@ unit is refused as well. `TG_NO_DEPENDENCY_FETCH_OUTPUT_FROM_STATE` is set for t
 render, because its port can be fixed and the apply already uses it.
 
 The render needs the environment that Terragrunt was started with, but the stand-in's has the inputs and credentials of its
-unit. So Terragrunt gets a second copy of each variable, called `GRUNTLED_APPLY_ENV_<n>`. OpenTofu doesn't get the copies.
+unit. So Terragrunt gets a second copy of each variable, called `GRUNTLED_APPLY_ENV_<n>`. OpenTofu that Terragrunt runs for a
+unit doesn't get the copies. Hooks do, and so does OpenTofu that a hook runs, with its providers and provisioners. The copies
+double the size of the environment, so one that is just small enough for a plan can be too large for an apply, which then fails
+before it changes anything. On Linux, a variable and its value must stay about 30 bytes below 128 KiB, and by default all of them
+together below about 1 MiB. On macOS it is about half of that.
 
-Blocks that the unit's `locals` read with `read_terragrunt_config` are already evaluated, for the command `render`. If they merge
-mocks but not for `render`, the stand-in works out what a merge would add. If they did merge, it refuses the unit if any
-output equals its mock.
+Blocks that the unit's `locals` read with `read_terragrunt_config` are checked in the same way. They are already evaluated, but for
+the command `render`, and their outputs don't say which of them are mocks. If their `config_path` is relative, nothing says to
+which file. So the stand-in gets the files that the unit reads from `terragrunt find --reading` and evaluates the block relative
+to each of them. Those whose outputs aren't the ones that Terragrunt found don't count. If none is left, the unit is refused.
 
 A project keeps working if its real outputs exist, even if it never sets `mock_outputs_allowed_terraform_commands`. Leaving
-`apply` out of that list avoids the refusal, except for a block with `enabled = false`, where Terragrunt ignores the list. The check
+`apply` out of that list avoids the refusal, except for a block with `enabled = false`, where Terragrunt ignores the list. Such a block must be enabled or lose its mocks. The check
 looks at what Terragrunt fills in, not at what the unit does with it, so it also refuses these:
 
 - A unit that never uses the mock that was filled in, for example of a disabled dependency.
@@ -772,7 +777,8 @@ Default retries are 3 attempts, waiting 1 minute and then 2, doubling up to 15 m
    after an interrupt.
 
 If Terragrunt ends by itself while something is still being applied, for example because the system killed it, steps 1 and 2 are
-the same. So a stand-in that Terragrunt had just started can't begin an apply after `gruntled` has stopped waiting.
+the same. So a stand-in that Terragrunt had just started can't begin an apply after `gruntled` has stopped waiting. The private
+log says that this happened, and has what OpenTofu printed.
 
 Two things aren't covered:
 

@@ -116,7 +116,11 @@ func ApplyAll(ctx context.Context, dir string, env []string, scratch string, mis
 	started, err := runApplies(ctx, cmd, scratch, log)
 	if !started {
 		if ctx.Err() == nil {
-			err = private(errors.New("can't start Terragrunt"), err)
+			public := errors.New("can't start Terragrunt")
+			if errors.Is(err, syscall.E2BIG) {
+				public = errors.New("can't start Terragrunt, because the environment is too large: an apply needs twice the space of a plan")
+			}
+			err = private(public, err)
 		}
 		return Applied{}, errors.Join(err, removeDownloads())
 	}
@@ -376,6 +380,9 @@ func runApplies(ctx context.Context, cmd *exec.Cmd, scratch string, log io.Write
 	select {
 	case err = <-exited:
 		// Something may have killed it while OpenTofu was still busy, or while a stand-in was about to start it.
+		if errors.Is(flock(int(running.Fd()), syscall.LOCK_EX|syscall.LOCK_NB), syscall.EWOULDBLOCK) {
+			fmt.Fprintln(log, "Terragrunt ended while something was still being applied, so gruntled interrupts that and waits for it.")
+		}
 		waitForApplies(running, scratch, log)
 	case <-ctx.Done():
 		waitForApplies(running, scratch, log)
@@ -428,14 +435,14 @@ var flock = syscall.Flock
 
 const pollInterval = 100 * time.Millisecond
 
-// saveLostOutput adds to the log what OpenTofu printed after something killed its stand-in.
+// saveLostOutput adds to the log what OpenTofu printed when something had killed Terragrunt or the stand-in.
 func saveLostOutput(applies string, log io.Writer) {
 	_ = filepath.WalkDir(applies, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil || !strings.HasPrefix(entry.Name(), outputPrefix) {
 			return nil
 		}
 		if text, err := os.ReadFile(path); err == nil && len(text) > 0 {
-			fmt.Fprintf(log, "OpenTofu went on after gruntled's part of an apply was killed. It printed:\n%s\n", text)
+			fmt.Fprintf(log, "Terragrunt or gruntled's part of an apply ended before OpenTofu did. OpenTofu printed all of this:\n%s\n", text)
 		}
 		return nil
 	})

@@ -148,7 +148,7 @@ which applies the rest. The counts are labelled "planned", because they come fro
 - **Mock values:** a unit is refused if Terragrunt would fill in any of its `mock_outputs` during the apply, because a real output
   is missing, or because of `skip_outputs` or `enabled = false`. That is so even if the unit doesn't use the value. If it needs
   none, leave `apply` out of `mock_outputs_allowed_terraform_commands` or remove the mocks, for example with
-  `try(dependency.x.outputs.y, null)`. With `enabled = false` only removing them helps, because Terragrunt then ignores the list. Mocks aren't allowed at all for an apply in a `dependency` with an `expansion` block.
+  `try(dependency.x.outputs.y, null)`. With `enabled = false` Terragrunt ignores that list, so enable the block or remove its mocks. Mocks aren't allowed at all for an apply in a `dependency` with an `expansion` block.
 
 ## Private UI
 

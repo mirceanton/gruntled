@@ -4,6 +4,7 @@ package level1
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -575,21 +576,35 @@ func TestMockValuesAreNotApplied(t *testing.T) {
 		return [2]string{"dependency \"a\" {\nconfig_path = \"../" + dependency + "\"\n" + attributes +
 			"}\ninputs = { v = dependency.a.outputs.v }\n", resource}
 	}
-	// readsMerge returns a unit that reads the block from another file, so Terragrunt evaluates it before gruntled sees it.
-	readsMerge := func(dependency, strategy string) [2]string {
-		block := "dependency \"a\" {\nconfig_path = \"" + filepath.Join(project, "infrastructure", dependency) + "\"\n" + mocks + strategy +
-			"mock_outputs_allowed_terraform_commands = [\"plan\", \"apply\"]\n}\n"
-		file := filepath.Join(t.TempDir(), "read.hcl")
-		if err := os.WriteFile(file, []byte(block), 0o600); err != nil {
+	// reads returns a unit that reads the block from another file, so Terragrunt evaluates it before gruntled sees it. The
+	// file is in a directory of its own, and output is what the unit uses.
+	reads := func(dependency, attributes, output string) [2]string {
+		dir := filepath.Join(t.TempDir(), "read")
+		target, err := filepath.Rel(dir, filepath.Join(project, "infrastructure", dependency))
+		if err != nil {
 			t.Fatal(err)
 		}
-		return [2]string{"locals {\n  other = read_terragrunt_config(\"" + file + "\")\n}\n" +
+		block := "dependency \"a\" {\nconfig_path = \"" + target + "\"\n" + attributes + "}\n"
+		if err := errors.Join(os.Mkdir(dir, 0o700), os.WriteFile(filepath.Join(dir, "read.hcl"), []byte(block), 0o600)); err != nil {
+			t.Fatal(err)
+		}
+		return [2]string{"locals {\n  other = read_terragrunt_config(\"" + dir + "/read.hcl\")\n}\n" +
 			"dependencies {\n  paths = [\"../" + dependency + "\"]\n}\n" +
-			"inputs = { v = local.other.dependency.a.outputs.v }\n", resource}
+			"inputs = { v = local.other.dependency.a.outputs" + output + " }\n", resource}
 	}
+	absolute := func(unit [2]string, dependency string) [2]string {
+		file := regexp.MustCompile(`"(/.*read\.hcl)"`).FindStringSubmatch(unit[0])[1]
+		edit(t, file, regexp.MustCompile(`config_path = ".*"`).FindString(readFile(t, file)),
+			"config_path = \""+filepath.Join(project, "infrastructure", dependency)+"\"")
+		return unit
+	}
+	const onlyPlanAndApply = "mock_outputs_allowed_terraform_commands = [\"plan\", \"apply\"]\n"
+	const deep = "mock_outputs_merge_strategy_with_state = \"deep_map_only\"\n"
+	newWith := func(value string) string { return "mock_outputs = { new = \"MOCK\", tags = " + value + " }\n" }
 	units := map[string][2]string{
 		"a-empty":    {"", "resource \"terraform_data\" \"a\" {}\n"},
 		"a-renamed":  {"", "output \"new\" {\n  value = \"real\"\n}\n"},
+		"a-map":      {"", "output \"m\" {\n  value = { a = \"real\" }\n}\n"},
 		"a-full":     {"", "output \"v\" {\n  value = \"real\"\n}\n"},
 		"a-excluded": {"exclude {\n  if      = true\n  actions = [\"apply\"]\n}\n", "output \"v\" {\n  value = \"real\"\n}\n"},
 		"a-ignored": {"errors {\n  ignore \"all\" {\n    ignorable_errors = [\".*\"]\n  }\n}\n",
@@ -606,9 +621,21 @@ func TestMockValuesAreNotApplied(t *testing.T) {
 		"bad-excluded":   uses("a-excluded", mocks),
 		"bad-ignored":    uses("a-ignored", mocks),
 		// These merge during an apply, but not during the check, which runs another command.
-		"bad-read-merge":  readsMerge("a-renamed", shallow),
-		"bad-read-deep":   readsMerge("a-renamed", "mock_outputs_merge_strategy_with_state = \"deep_map_only\"\n"),
-		"good-read-merge": readsMerge("a-full", shallow),
+		"bad-read-merge":  reads("a-renamed", mocks+shallow+onlyPlanAndApply, ".v"),
+		"bad-read-deep":   reads("a-renamed", mocks+deep+onlyPlanAndApply, ".v"),
+		"good-read-merge": reads("a-full", mocks+shallow+onlyPlanAndApply, ".v"),
+		// These have already merged, and the unit gets something that looks harmless.
+		"bad-read-empty":     reads("a-renamed", newWith("{}")+shallow, ""),
+		"bad-read-absolute":  absolute(reads("a-renamed", newWith("{}")+shallow, ""), "a-renamed"),
+		"bad-read-list":      reads("a-renamed", newWith("[]")+shallow, ""),
+		"bad-read-null":      reads("a-renamed", newWith("null")+shallow, ""),
+		"bad-read-nested":    reads("a-map", "mock_outputs = { m = { a = \"MOCK\", tags = {} } }\n"+deep, ".m"),
+		"bad-read-expansion": reads("a-full", "expansion {\n  for_each = toset([\"x\"])\n}\n"+mocks, ""),
+		// These only look like that.
+		"good-read-other-keys": reads("a-map", "mock_outputs = { m = { b = \"MOCK\" } }\n"+shallow, ".m.a"),
+		"good-read-equal":      reads("a-full", "mock_outputs = { v = \"real\" }\n", ".v"),
+		"good-read-deprecated": reads("a-renamed", "mock_outputs = { new = \"real\", v = \"MOCK\" }\nmock_outputs_merge_strategy_with_state = \"no_merge\"\n"+
+			"mock_outputs_merge_with_state = true\n", ".new"),
 		"bad-expansion": {"dependency \"a\" {\nexpansion {\n  for_each = toset([\"a-empty\"])\n}\nconfig_path = \"../${each.key}\"\n" + mocks +
 			"}\ninputs = { v = dependency.a[\"a-empty\"].outputs.v }\n", resource},
 		"bad-read": {"locals {\n  other = read_terragrunt_config(\"../bad-empty/terragrunt.hcl\")\n}\n" +
@@ -624,6 +651,14 @@ func TestMockValuesAreNotApplied(t *testing.T) {
 			"dependencies {\n  paths = [\"../a-full\"]\n}\n" +
 			"inputs = { v = local.other.inputs.v }\n", resource},
 	}
+	// The name of the local doesn't matter.
+	kept := reads("a-renamed", newWith("{}")+shallow, "")
+	kept[0] = strings.Replace(strings.Replace(kept[0], `read.hcl")`, `read.hcl").dependency`, 1), "other.dependency", "other", 1)
+	units["bad-read-kept"] = kept
+	// Terragrunt can't even evaluate the outputs of this one.
+	expansion := units["bad-read-expansion"]
+	expansion[0] = strings.Replace(expansion[0], "a.outputs", "a.config_path", 1)
+	units["bad-read-expansion"] = expansion
 	const stackMocks = "mock_outputs = { full = { v = \"MOCK\" }, empty = { v = \"MOCK\" } }\n"
 	for name, unit := range map[string]string{"good-stack": "full", "bad-stack": "empty"} {
 		units[name] = uses("a-stack", stackMocks)
@@ -656,6 +691,7 @@ func TestMockValuesAreNotApplied(t *testing.T) {
 		}
 	}
 	run.checkStatuses(t, want)
+	run.checkError(t, "bad-read-empty", "because these outputs are missing: tags.")
 	run.checkError(t, "bad-renamed", "because these outputs are missing: v.")
 	// Only changing the commands wouldn't help here.
 	run.checkError(t, "bad-disabled", `Enable the block "a", or remove its mock_outputs`)
@@ -775,7 +811,7 @@ func TestApplyWithPrintingConfiguration(t *testing.T) {
 	run := apply(t, project, 1)
 	// network has no dependencies, and database has one with mocks.
 	run.checkStatuses(t, map[string]string{"network": "applied", "database": "applied", "dns": "applied", "empty": "applied", "mocked": "failed"})
-	run.checkError(t, "mocked", "it would use mock_outputs of its dependency \"a\", because these outputs are missing: v.")
+	run.checkError(t, "mocked", "the dependency \"a\" would give it mock_outputs, because these outputs are missing: v.")
 }
 
 // Terragrunt already uses the port when gruntled runs it again to look for mock values.
@@ -830,6 +866,39 @@ func TestUnsavedStateIsAlwaysReported(t *testing.T) {
 		_ = write.Close()
 		if got := run.stderr.String(); !strings.Contains(got, "gruntled: a state couldn't be saved") {
 			t.Errorf("printed %q with arguments %q", got, arguments)
+		}
+	}
+}
+
+func readFile(t *testing.T, file string) string {
+	t.Helper()
+	text, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(text)
+}
+
+// OpenTofu goes on when Terragrunt is killed, and nobody else can say what it did.
+func TestKilledTerragrunt(t *testing.T) {
+	t.Parallel()
+	project := appliedProject(t)
+	applyScenario(t, "slow-apply", project)
+	run := startSlowApply(t, project)
+	shell(t, project, `for file in /proc/[0-9]*/cmdline; do
+		if tr '\0' ' ' <"$file" 2>/dev/null | grep -q "^[^ ]*terragrunt run .*--report-file $SCRATCH/.* apply "; then
+			kill -9 "$(basename "$(dirname "$file")")"
+		fi
+	done`, "SCRATCH="+run.scratch)
+	_ = run.cmd.Wait()
+	if exit := run.cmd.ProcessState.ExitCode(); exit != 1 {
+		t.Errorf("exit code %d, want 1", exit)
+	}
+	run.checkApplied(t, false)
+	log := run.read(t, "private/log.txt")
+	for _, want := range []string{"Terragrunt ended while something was still being applied, so gruntled interrupts that", "OpenTofu printed all of this:", "Interrupt received."} {
+		if !strings.Contains(log, want) {
+			t.Errorf("%q is missing from the log:\n%s", want, log)
 		}
 	}
 }

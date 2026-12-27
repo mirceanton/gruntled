@@ -352,25 +352,25 @@ func TestNoApplyAfterTerragrunt(t *testing.T) {
 	}
 }
 
-func TestFillsIn(t *testing.T) {
-	for _, test := range []struct {
-		outputs, mocks string
-		deep, want     bool
-	}{
-		{`{"a": 1}`, `{"a": 1}`, false, false},
-		{`{"a": 1}`, `{"a": 2, "b": 1}`, false, true},
-		{`null`, `{"a": 1}`, false, true},
-		{`{"a": {"b": 1}}`, `{"a": {"c": 1}}`, false, false},
-		{`{"a": {"b": 1}}`, `{"a": {"c": 1}}`, true, true},
-		{`{"a": {"b": 1}}`, `{"a": {"b": 2}}`, true, false},
-		{`{"a": "text"}`, `{"a": {"c": 1}}`, true, false},
-	} {
-		var outputs, mocks any
-		if err := errors.Join(json.Unmarshal([]byte(test.outputs), &outputs), json.Unmarshal([]byte(test.mocks), &mocks)); err != nil {
-			t.Fatal(err)
-		}
-		if got := fillsIn(outputs, mocks, test.deep); got != test.want {
-			t.Errorf("%s with mocks %s, deep %t: got %t", test.outputs, test.mocks, test.deep, got)
-		}
+// The copies need space too, so a plan can still work with an environment that is too large for an apply.
+func TestApplyWithLargeEnvironment(t *testing.T) {
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "terragrunt"), []byte("#!/bin/sh\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
+	log, err := os.Create(filepath.Join(t.TempDir(), "log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = log.Close() }()
+	// Linux limits each variable and macOS all of them together.
+	env := []string{"PATH=" + bin}
+	for _, name := range []string{"A", "B", "C", "D", "E"} {
+		env = append(env, name+"="+strings.Repeat("x", 131_060))
+	}
+	applied, err := ApplyAll(t.Context(), t.TempDir(), env, t.TempDir(), nil, []Unit{{Name: "a"}}, log)
+	if applied.Started || err == nil || !strings.Contains(err.Error(), "the environment is too large") {
+		t.Errorf("got %+v and error %v", applied, err)
 	}
 }

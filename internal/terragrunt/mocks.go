@@ -54,44 +54,6 @@ func (d *dependencyBlock) mayUseMocks() bool {
 	})
 }
 
-func (d *dependencyBlock) merges() bool {
-	return d.Merge != nil && *d.Merge || d.MergeStrategy != nil && *d.MergeStrategy != "no_merge"
-}
-
-// evaluatedWithMocks reports whether Terragrunt would fill in mocks during an apply. The block's outputs are those that
-// Terragrunt found for terragrunt render. If there were none, they are the mocks, whichever commands allow them.
-func (d *dependencyBlock) evaluatedWithMocks() bool {
-	if reflect.DeepEqual(d.Outputs, d.Mocks) {
-		return true
-	}
-	if !d.merges() {
-		return false
-	}
-	if allowed, _ := d.Allowed.([]any); len(allowed) > 0 && !slices.Contains(allowed, any("render")) {
-		// It hasn't merged anything yet, so the outputs are real.
-		return fillsIn(d.Outputs, d.Mocks, d.MergeStrategy != nil && *d.MergeStrategy != "shallow")
-	}
-	return sharesValue(d.Outputs, d.Mocks)
-}
-
-// fillsIn reports whether merging mocks into real outputs adds any. Only a deep merge looks into objects.
-func fillsIn(outputs, mocks any, deep bool) bool {
-	objectOutputs, isObject := outputs.(map[string]any)
-	if !isObject && outputs != nil {
-		return false
-	}
-	objectMocks, isObject := mocks.(map[string]any)
-	if !isObject {
-		return false
-	}
-	for name, mock := range objectMocks {
-		if output, found := objectOutputs[name]; !found || deep && output != nil && fillsIn(output, mock, true) {
-			return true
-		}
-	}
-	return false
-}
-
 func isEmpty(outputs any) bool {
 	object, isObject := outputs.(map[string]any)
 	return outputs == nil || isObject && len(object) == 0
@@ -100,14 +62,6 @@ func isEmpty(outputs any) bool {
 // checkMocks returns an error if a unit would be applied with a mock value, or if that can't be ruled out. scratch is that
 // of the apply.
 func checkMocks(ctx context.Context, scratch, unit string) error {
-	refused := func(block dependencyBlock, name, why string) error {
-		advice := "Apply the dependency first, or change the block %q so that it doesn't allow mock_outputs for an apply"
-		if block.Enabled != nil && !*block.Enabled {
-			// Terragrunt then ignores mock_outputs_allowed_terraform_commands.
-			advice = "Enable the block %q, or remove its mock_outputs"
-		}
-		return fmt.Errorf("gruntled refused to apply this unit: %s. "+advice, why, name)
-	}
 	var project applyContext
 	data, err := os.ReadFile(filepath.Join(scratch, contextFile))
 	if err == nil {
@@ -124,34 +78,39 @@ func checkMocks(ctx context.Context, scratch, unit string) error {
 	if err := project.render(ctx, scratch, dir, &config); err != nil {
 		return err
 	}
-	// Terragrunt has evaluated the blocks in configurations that were read with read_terragrunt_config.
-	for _, block := range findBlocks(config.Locals) {
-		if block.mayUseMocks() && block.evaluatedWithMocks() {
-			return refused(block, block.Name, fmt.Sprintf("a configuration that it reads uses mock_outputs of its dependency %q", block.Name))
+	var checks []mockCheck
+	for _, name := range slices.Sorted(maps.Keys(config.Dependency)) {
+		checks = append(checks, mockCheck{name: name, block: config.Dependency[name], paths: []string{dir}})
+	}
+	var readFrom []string
+	read, err := findBlocks(config.Locals)
+	if err != nil {
+		return fmt.Errorf("gruntled refused to apply this unit, because it can't tell whether a configuration that it reads uses mock_outputs: %w", err)
+	}
+	for _, block := range read {
+		check := mockCheck{name: block.Name, block: block, read: true}
+		if block.mayUseMocks() && !filepath.IsAbs(block.ConfigPath) && readFrom == nil {
+			if readFrom, err = project.readFrom(ctx, dir); err != nil {
+				return err
+			}
 		}
+		check.paths = readFrom
+		checks = append(checks, check)
 	}
 
-	var names []string
-	for _, name := range slices.Sorted(maps.Keys(config.Dependency)) {
-		block := config.Dependency[name]
-		if !block.mayUseMocks() {
-			continue
+	checks = slices.DeleteFunc(checks, func(check mockCheck) bool { return !check.block.mayUseMocks() })
+	var blocks []dependencyBlock
+	for i := range checks {
+		check := &checks[i]
+		if expansion := check.block.Expansion; len(expansion) > 0 && string(expansion) != "null" {
+			return check.refused("has an expansion block, so gruntled can't tell whether its mock_outputs are used")
 		}
-		if len(block.Expansion) > 0 && string(block.Expansion) != "null" {
-			return refused(block, name, fmt.Sprintf("the dependency %q has an expansion block, so gruntled can't tell whether its mock_outputs are used", name))
-		}
-		if !filepath.IsAbs(block.ConfigPath) {
-			block.ConfigPath = filepath.Join(dir, block.ConfigPath)
-		}
-		config.Dependency[name] = block
-		names = append(names, name)
+		check.first = len(blocks)
+		blocks = append(blocks, check.candidates()...)
+		check.end = len(blocks)
 	}
-	if len(names) == 0 {
+	if len(checks) == 0 {
 		return nil
-	}
-	blocks := make([]dependencyBlock, len(names))
-	for i, name := range names {
-		blocks[i] = config.Dependency[name]
 	}
 	mocked, err := project.outputs(ctx, scratch, blocks)
 	if err != nil {
@@ -164,14 +123,122 @@ func checkMocks(ctx context.Context, scratch, unit string) error {
 	if err != nil {
 		return err
 	}
-	for i, name := range names {
-		if isEmpty(mocked[i]) && isEmpty(real[i]) || reflect.DeepEqual(mocked[i], real[i]) {
-			continue
+	for _, check := range checks {
+		if err := check.result(mocked[check.first:check.end], real[check.first:check.end]); err != nil {
+			return err
 		}
-		return refused(config.Dependency[name], name, fmt.Sprintf("it would use mock_outputs of its dependency %q, because these outputs are missing: %s",
-			name, strings.Join(missingOutputs("", real[i], mocked[i]), ", ")))
 	}
 	return nil
+}
+
+// mockCheck is a dependency block that has to be checked for mocks.
+type mockCheck struct {
+	name  string
+	block dependencyBlock
+	// read is true for a block of a configuration that the unit reads. Terragrunt has evaluated it for terragrunt render.
+	read bool
+	// paths holds the directories that the block's config_path can be relative to. For a block that was read, nothing says
+	// which file it is from.
+	paths []string
+	// first and end say which of the evaluated blocks belong to this one.
+	first, end int
+}
+
+func (c *mockCheck) refused(why string) error {
+	advice := "Apply the dependency first, or change the block %q so that it doesn't allow mock_outputs for an apply"
+	if c.block.Enabled != nil && !*c.block.Enabled {
+		// Terragrunt then ignores mock_outputs_allowed_terraform_commands.
+		advice = "Enable the block %q, or remove its mock_outputs"
+	}
+	subject := "the dependency %q "
+	if c.read {
+		subject = "the dependency %q of a configuration that it reads "
+	}
+	return fmt.Errorf("gruntled refused to apply this unit: "+subject+"%s. "+advice, c.name, why, c.name)
+}
+
+// candidates returns the block with each absolute config_path that it can have.
+func (c *mockCheck) candidates() []dependencyBlock {
+	block := c.block
+	// They can be sensitive, and nothing needs them to evaluate the block again.
+	block.Outputs = nil
+	if filepath.IsAbs(block.ConfigPath) {
+		return []dependencyBlock{block}
+	}
+	var blocks []dependencyBlock
+	for _, dir := range c.paths {
+		candidate := block
+		candidate.ConfigPath = filepath.Join(dir, block.ConfigPath)
+		known := slices.ContainsFunc(blocks, func(b dependencyBlock) bool { return b.ConfigPath == candidate.ConfigPath })
+		if !known && (!c.read || hasConfig(candidate.ConfigPath)) {
+			blocks = append(blocks, candidate)
+		}
+	}
+	return blocks
+}
+
+// hasConfig reports whether a config_path leads to a unit or a stack.
+func hasConfig(path string) bool {
+	info, err := os.Stat(path)
+	if err != nil || !info.IsDir() {
+		return err == nil
+	}
+	return slices.ContainsFunc([]string{unitFile, unitFile + ".json", stackFile}, func(name string) bool {
+		_, err := os.Stat(filepath.Join(path, name))
+		return err == nil
+	})
+}
+
+// result returns an error if the outputs of the candidates differ with and without mocks.
+func (c *mockCheck) result(mocked, real []any) error {
+	same := func(a, b any) bool { return isEmpty(a) && isEmpty(b) || reflect.DeepEqual(a, b) }
+	possible := false
+	for i := range mocked {
+		// Terragrunt found the outputs of the right candidate too, with mocks or without.
+		if c.read && !same(c.block.Outputs, mocked[i]) && !same(c.block.Outputs, real[i]) {
+			continue
+		}
+		possible = true
+		if !same(mocked[i], real[i]) {
+			return c.refused("would give it mock_outputs, because these outputs are missing: " +
+				strings.Join(missingOutputs("", real[i], mocked[i]), ", "))
+		}
+	}
+	if !possible {
+		return c.refused("can't be evaluated again, so gruntled can't tell whether its mock_outputs are used")
+	}
+	return nil
+}
+
+// readFrom returns the directories of the files that the unit in dir reads.
+func (c *applyContext) readFrom(ctx context.Context, dir string) ([]string, error) {
+	var stderr bytes.Buffer
+	text, err := output(ctx, dir, withoutRenderSettings(takeOver(os.Environ())), &stderr, c.Terragrunt, "find", "--json", "--reading",
+		"--no-filters-file")
+	var found []struct {
+		Path    string
+		Reading []string
+	}
+	if err == nil {
+		err = json.Unmarshal(text, &found)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("gruntled refused to apply this unit, because it can't tell whether it would use mock_outputs: "+
+			"terragrunt find: %w\n%s", err, &stderr)
+	}
+	dirs := []string{dir}
+	for _, unit := range found {
+		if unit.Path != "." {
+			continue
+		}
+		for _, file := range unit.Reading {
+			if !filepath.IsAbs(file) {
+				file = filepath.Join(dir, file)
+			}
+			dirs = append(dirs, filepath.Dir(file))
+		}
+	}
+	return dirs, nil
 }
 
 // outputs returns the outputs that Terragrunt gives a unit with these dependency blocks.
@@ -271,40 +338,31 @@ func withoutRenderSettings(environment []string) []string {
 }
 
 // findBlocks returns the dependency blocks in configurations that are part of a value.
-func findBlocks(value any) (blocks []dependencyBlock) {
+func findBlocks(value any) (blocks []dependencyBlock, err error) {
 	switch value := value.(type) {
 	case []any:
 		for _, element := range value {
-			blocks = append(blocks, findBlocks(element)...)
+			found, foundErr := findBlocks(element)
+			blocks, err = append(blocks, found...), errors.Join(err, foundErr)
 		}
 	case map[string]any:
-		for key, element := range value {
-			blocks = append(blocks, findBlocks(element)...)
-			if key != "dependency" {
-				continue
+		_, hasPath := value["config_path"]
+		_, hasMocks := value["mock_outputs"]
+		if hasPath && hasMocks {
+			data, err := json.Marshal(value)
+			if err != nil {
+				return nil, err
 			}
-			var found map[string]dependencyBlock
-			if data, err := json.Marshal(element); err == nil && json.Unmarshal(data, &found) == nil {
-				blocks = slices.AppendSeq(blocks, maps.Values(found))
-			}
+			var block dependencyBlock
+			err = json.Unmarshal(data, &block)
+			return []dependencyBlock{block}, err
+		}
+		for _, key := range slices.Sorted(maps.Keys(value)) {
+			found, foundErr := findBlocks(value[key])
+			blocks, err = append(blocks, found...), errors.Join(err, foundErr)
 		}
 	}
-	return blocks
-}
-
-// sharesValue reports whether two values have the same leaf in the same place.
-func sharesValue(a, b any) bool {
-	objectA, isObjectA := a.(map[string]any)
-	objectB, isObjectB := b.(map[string]any)
-	if !isObjectA || !isObjectB {
-		return reflect.DeepEqual(a, b)
-	}
-	for key, value := range objectA {
-		if other, found := objectB[key]; found && sharesValue(value, other) {
-			return true
-		}
-	}
-	return false
+	return blocks, err
 }
 
 // missingOutputs returns the names of the outputs that differ. A value may be sensitive, but a name isn't.
