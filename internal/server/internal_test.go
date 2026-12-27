@@ -79,7 +79,8 @@ type simulation struct {
 
 func simulate(t *testing.T, test func(t *testing.T, s *simulation)) {
 	t.Helper()
-	config := config{branch: "main", pollInterval: time.Minute, workDir: t.TempDir()}
+	config := config{branch: "main", pollInterval: time.Minute, workDir: t.TempDir(),
+		retention: store.Retention{Applies: 90 * 24 * time.Hour, Others: 30 * 24 * time.Hour}}
 	config.run.Results = t.TempDir()
 	synctest.Test(t, func(t *testing.T) {
 		s := &simulation{start: time.Now(), posts: map[string][]time.Duration{}}

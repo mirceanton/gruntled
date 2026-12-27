@@ -65,6 +65,10 @@ type SavedRun struct {
 	// Problem says why the files can't be relied on. It is empty if they can.
 	Problem string
 
+	// undecided is Problem if the run may be fine although it can't be used now, or by this version.
+	undecided string
+	// unsaved is true if a state may not have been saved, even if there is a Problem with the rest.
+	unsaved bool
 	outcome Outcome
 	dir     string
 }
@@ -229,7 +233,7 @@ func (r *Runs) get(id runID) (*SavedRun, error) {
 	if run := r.read[id.name]; run != nil {
 		return run, nil
 	}
-	run, err := readRun(filepath.Join(r.root, "runs", id.name), id, r.now)
+	run, err := readRun(r.dir(id), id, r.now)
 	if err != nil {
 		return nil, err
 	}
@@ -239,6 +243,8 @@ func (r *Runs) get(id runID) (*SavedRun, error) {
 	r.read[id.name] = run
 	return run, nil
 }
+
+func (r *Runs) dir(id runID) string { return filepath.Join(r.root, "runs", id.name) }
 
 func readRun(dir string, id runID, now func() time.Time) (*SavedRun, error) {
 	run := &SavedRun{ID: id.name, Kind: id.kind, PR: id.pr, StartedAt: id.startedAt, outcome: Unknown, dir: dir}
@@ -254,6 +260,9 @@ func readRun(dir string, id runID, now func() time.Time) (*SavedRun, error) {
 	}
 	if err != nil {
 		run.Problem = err.Error()
+		if _, maybe := errors.AsType[undecided](err); maybe {
+			run.undecided = run.Problem
+		}
 	}
 	if !run.Exists() {
 		return nil, fs.ErrNotExist
@@ -264,8 +273,8 @@ func readRun(dir string, id runID, now func() time.Time) (*SavedRun, error) {
 // Exists reports whether the run hasn't been deleted since it was read. Without this, files that have just been deleted
 // would look as if they had never been saved.
 func (r *SavedRun) Exists() bool {
-	_, err := os.Stat(r.dir)
-	return err == nil
+	_, err := os.Lstat(r.dir)
+	return !errors.Is(err, fs.ErrNotExist)
 }
 
 // readRecord reads run.json. The outcome of a run that succeeded stays unknown until readSummary has confirmed it.
@@ -274,8 +283,9 @@ func (r *SavedRun) readRecord(now time.Time) (Status, error) {
 	if err := readJSON(r.dir, "run.json", &saved); err != nil {
 		return "", err
 	}
+	r.unsaved = saved.StateUnsaved
 	if saved.Kind != result.KindPlan && saved.Kind != result.KindDrift && saved.Kind != result.KindApply {
-		return "", errors.New("run.json has a kind of run that this version of gruntled doesn't know")
+		return "", undecided("run.json has a kind of run that this version of gruntled doesn't know")
 	}
 	if saved.RunID != r.ID || saved.Kind != r.Kind || saved.PR != r.PR {
 		return "", errors.New("run.json belongs to another run")
@@ -302,7 +312,7 @@ func (r *SavedRun) readRecord(now time.Time) (Status, error) {
 		r.outcome = WasBlocked
 	case Succeeded:
 	default:
-		return "", errors.New("run.json has a status that this version of gruntled doesn't know")
+		return "", undecided("run.json has a status that this version of gruntled doesn't know")
 	}
 	return saved.Status, nil
 }
@@ -327,7 +337,7 @@ func (r *SavedRun) readSummary(succeeded bool) error {
 	case err != nil:
 		return err
 	case saved.Schema != 1:
-		return errors.New("summary.json was written by another version of gruntled")
+		return undecided("summary.json was written by another version of gruntled")
 	case saved.RunID != r.ID || saved.Kind != r.Kind || saved.PR != r.PR || saved.Commit != r.Commit:
 		return errors.New("summary.json belongs to another run")
 	}
@@ -383,7 +393,7 @@ func (u SavedUnit) check(kind result.Kind) error {
 	case result.Failed, result.Blocked, result.Unknown:
 		valid = valid && u.Counts == nil
 	default:
-		return errors.New("summary.json has a unit status that this version of gruntled doesn't know")
+		return undecided("summary.json has a unit status that this version of gruntled doesn't know")
 	}
 	// An apply only knows what was planned, and nothing else saves that.
 	if !valid || apply && u.Counts != nil || !apply && u.PlannedCounts != nil {

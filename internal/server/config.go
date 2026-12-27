@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/mirceanton/gruntled/internal/forge"
@@ -26,6 +28,10 @@ type config struct {
 	// runTimeout limits one attempt to plan a pull request, from reading the secrets to saving the results. If the attempt
 	// fails, it also limits the check whether the server is to blame.
 	runTimeout time.Duration
+	// retention says how long runs are kept.
+	retention store.Retention
+	// metricsAddress is where the metrics and the health check are served.
+	metricsAddress string
 	// secretsDir holds one directory of secrets for Terragrunt and one for the server itself.
 	secretsDir, workDir, cacheDir, stateDir string
 	run                                     run.Config
@@ -33,11 +39,12 @@ type config struct {
 
 func configFromEnv(ctx context.Context) (config, error) {
 	c := config{
-		branch:     setting("BRANCH", "main"),
-		secretsDir: setting("SECRETS_DIR", "/secrets"),
-		workDir:    setting("WORK_DIR", "/data/work"),
-		cacheDir:   setting("CACHE_DIR", "/data/cache"),
-		stateDir:   setting("STATE_DIR", run.ServerState),
+		branch:         setting("BRANCH", "main"),
+		metricsAddress: metricsAddress(),
+		secretsDir:     setting("SECRETS_DIR", "/secrets"),
+		workDir:        setting("WORK_DIR", "/data/work"),
+		cacheDir:       setting("CACHE_DIR", "/data/cache"),
+		stateDir:       setting("STATE_DIR", run.ServerState),
 	}
 	repo := setting("REPO", "")
 	c.github = forge.GitHubConfig{
@@ -68,6 +75,12 @@ func configFromEnv(ctx context.Context) (config, error) {
 	if c.runTimeout, err = time.ParseDuration(setting("RUN_TIMEOUT", "30m")); err != nil || c.runTimeout <= 0 {
 		return c, errors.New("GRUNTLED_RUN_TIMEOUT must be a duration such as 30m")
 	}
+	if c.retention.Applies, err = period("RETAIN_APPLIES", "90d"); err != nil {
+		return c, err
+	}
+	if c.retention.Others, err = period("RETAIN_RUNS", "30d"); err != nil {
+		return c, err
+	}
 	for _, dir := range []*string{&c.workDir, &c.cacheDir, &c.stateDir} {
 		if *dir, err = filepath.Abs(*dir); err != nil {
 			return c, err
@@ -76,6 +89,24 @@ func configFromEnv(ctx context.Context) (config, error) {
 	c.run, err = run.ConfigFromEnv(filepath.Join(c.workDir, planDir))
 	c.run.State = c.stateDir
 	return c, err
+}
+
+// period reads a setting that is a number of days, such as 30d, or any other duration.
+func period(name, missing string) (time.Duration, error) {
+	value := setting(name, missing)
+	period, err := time.ParseDuration(value)
+	if number, inDays := strings.CutSuffix(value, "d"); inDays {
+		const day = 24 * time.Hour
+		var days uint64
+		// So many days are still a valid duration.
+		if days, err = strconv.ParseUint(number, 10, 16); err == nil {
+			period = time.Duration(days) * day
+		}
+	}
+	if err != nil || period <= 0 {
+		return 0, fmt.Errorf("GRUNTLED_%s must be a period such as 30d or 12h", name)
+	}
+	return period, nil
 }
 
 func setting(name, missing string) string {

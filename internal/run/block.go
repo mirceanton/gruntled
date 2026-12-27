@@ -20,6 +20,9 @@ import (
 // ErrBlocked means that an apply didn't start, because an earlier one couldn't save a state or may not have saved it.
 var ErrBlocked = errors.New("applies are blocked, because an earlier one may not have saved a state. Recover it, then run gruntled unblock")
 
+// errFoundUnsaved means that this run was the first to notice an unsaved state, so its log says where that is.
+var errFoundUnsaved = errors.New("there is an errored.tfstate in the working directory")
+
 // ErrNotBlocked means that there is nothing to unblock.
 var ErrNotBlocked = errors.New("applies aren't blocked")
 
@@ -69,7 +72,7 @@ func checkBlock(config Config, dir, runID string, log io.Writer) error {
 	if len(files) > 0 {
 		fmt.Fprintf(log, "An earlier apply couldn't save a state. Recover these files and run gruntled unblock.\nFiles: %q\n", files)
 		// The file alone blocks too, but it could be deleted before anyone has looked at it.
-		return errors.Join(ErrBlocked, addBlock(config, dir, runID, log))
+		return errors.Join(ErrBlocked, errFoundUnsaved, addBlock(config, dir, runID, log))
 	}
 	if err != nil {
 		fmt.Fprintln(log, err)

@@ -9,7 +9,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"slices"
 	"time"
 
 	"github.com/mirceanton/gruntled/internal/result"
@@ -51,6 +50,8 @@ type record struct {
 	// LockIdentity is the name in the locks that an apply takes. Other runs take none.
 	LockIdentity string     `json:"lock_identity,omitempty"`
 	PostedAt     *time.Time `json:"posted_at,omitempty"`
+	// StateUnsaved is true if a state may not have been saved, see MarkUnsaved.
+	StateUnsaved bool `json:"state_unsaved,omitempty"`
 }
 
 // PullRequest is one commit of a pull request.
@@ -74,7 +75,11 @@ func Start(root string, kind result.Kind, commit string, pr *PullRequest, now ti
 	} else {
 		base += fmt.Sprintf("-pr%d", pr.Number)
 	}
-	deleteLeftovers(runs)
+	if dir, err := os.OpenRoot(root); err == nil {
+		// They are no reason not to start. Prune says when they can't be deleted.
+		_ = deleteLeftovers(dir)
+		_ = dir.Close()
+	}
 	temporary, err := os.MkdirTemp(runs, temporaryPrefix)
 	if err != nil {
 		return nil, err
@@ -103,17 +108,6 @@ func Start(root string, kind result.Kind, commit string, pr *PullRequest, now ti
 // appears with its record and disappears as a whole, even if gruntled is killed in between.
 const temporaryPrefix = ".tmp-"
 
-// deleteLeftovers deletes what a killed process left behind. Another process could still use anything newer.
-func deleteLeftovers(runs string) {
-	leftovers, _ := filepath.Glob(filepath.Join(runs, temporaryPrefix+"*"))
-	for _, dir := range leftovers {
-		if info, err := os.Stat(dir); err == nil && time.Since(info.ModTime()) > time.Hour {
-			// The next run tries again.
-			_ = os.RemoveAll(dir)
-		}
-	}
-}
-
 // SetLockIdentity records the name in the locks that the run is about to take.
 func (r *Run) SetLockIdentity(name string) error {
 	r.record.LockIdentity = name
@@ -130,12 +124,23 @@ func (r *Run) Finish(status Status, now time.Time) error {
 // FindPlan returns the newest finished plan of a pull request's commit, or nil if there is none. A plan that was
 // interrupted didn't finish.
 func FindPlan(root string, pr PullRequest) (*Run, error) {
-	// The names start with the time, so the last match is the newest.
-	dirs, err := filepath.Glob(filepath.Join(root, "runs", fmt.Sprintf("*-plan-pr%d*", pr.Number)))
+	runs, err := OpenRuns(root, time.Now)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}
-	for _, dir := range slices.Backward(dirs) {
+	return runs.findPlan(pr)
+}
+
+// findPlan is FindPlan for runs that are already listed.
+func (r *Runs) findPlan(pr PullRequest) (*Run, error) {
+	for _, id := range r.ids {
+		if id.pr != pr.Number || id.kind != result.KindPlan {
+			continue
+		}
+		dir := r.dir(id)
 		data, err := os.ReadFile(filepath.Join(dir, "run.json"))
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
@@ -176,6 +181,10 @@ func (r *Run) SetAttempt(n int) {
 	r.record.Attempt = n
 	_ = r.saveJSON("run.json", r.record)
 }
+
+// MarkUnsaved records that the run's files may be needed to recover a state, so Prune never deletes the run. Call it before
+// Finish, which saves it.
+func (r *Run) MarkUnsaved() { r.record.StateUnsaved = true }
 
 // Commit returns the short hash of the run's commit, or nothing if no commit matches.
 func (r *Run) Commit() string { return r.record.Commit }

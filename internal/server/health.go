@@ -41,7 +41,10 @@ func (c config) claim() error {
 		return err
 	}
 	claimed := filepath.Join(c.workDir, claimFile)
-	if _, err := os.Lstat(claimed); !errors.Is(err, fs.ErrNotExist) {
+	if info, err := os.Lstat(claimed); err == nil && info.IsDir() {
+		// The CLI keeps its blocks in a directory of this name, so this is a project.
+		return errForeign
+	} else if !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
 	for _, name := range []string{cloneDir, planDir, problemFile} {

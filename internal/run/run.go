@@ -38,8 +38,11 @@ type Config struct {
 	Env []string
 	// Excuse is asked about a run that is about to fail, with its error if there is one. If it returns an error, something
 	// other than the project is to blame, so the run is deleted and that error is returned. It can be nil.
-	// It isn't asked about an apply that has started, whose record and downloads must stay whatever is to blame.
+	// It isn't asked about an apply that has started or a run that left a state, whose record and downloads must stay whatever is
+	// to blame.
 	Excuse func(error) error
+	// Started is told the ID of the run as soon as it is on disk. It can be nil.
+	Started func(id string)
 	// Applying is called when the plan is done and an apply is about to start. It can be nil.
 	Applying func()
 }
@@ -57,6 +60,9 @@ func start(ctx context.Context, config Config, kind result.Kind) (*store.Run, er
 		commit = git.Commit(ctx, config.Repo)
 	}
 	saved, err := store.Start(config.Results, kind, commit, config.PullRequest, time.Now())
+	if err == nil && config.Started != nil {
+		config.Started(saved.ID)
+	}
 	if err == nil && config.Title != "" {
 		saved.SetTitle(config.Title)
 	}
@@ -125,6 +131,10 @@ func Execute(ctx context.Context, config Config, kind result.Kind) (*Outcome, er
 
 	done, tools, err := runUnits(ctx, config, kind, saved)
 	units, applied := done.Units, done.Started
+	unsaved := done.Unsaved.Possible || errors.Is(err, terragrunt.ErrUnsavedByHook) || errors.Is(err, errFoundUnsaved)
+	if unsaved {
+		saved.MarkUnsaved()
+	}
 	classify := result.Classify
 	if kind == result.KindApply {
 		classify = result.ClassifyApply
@@ -162,7 +172,7 @@ func Execute(ctx context.Context, config Config, kind result.Kind) (*Outcome, er
 			outcome.Status = store.Succeeded
 		}
 	}
-	if outcome.Status == store.Failed && config.Excuse != nil && !applied && !tooLong {
+	if outcome.Status == store.Failed && config.Excuse != nil && !applied && !tooLong && !unsaved {
 		if problem := config.Excuse(err); problem != nil {
 			return nil, errors.Join(problem, err, saved.Discard())
 		}

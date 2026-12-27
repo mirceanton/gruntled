@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/mirceanton/gruntled/internal/block"
+	"github.com/mirceanton/gruntled/internal/clock"
 	"github.com/mirceanton/gruntled/internal/disk"
 	"github.com/mirceanton/gruntled/internal/forge"
 	"github.com/mirceanton/gruntled/internal/git"
@@ -41,6 +42,16 @@ type server struct {
 	wake chan struct{}
 	// unposted holds the commits whose results the last poll found unposted.
 	unposted chan []store.PullRequest
+	// polled holds what the last polls found out about open pull requests, for the cleanup. Only polls use lists.
+	polled chan store.OpenPullRequests
+	lists  recentLists
+	// history remembers the runs on disk, and backlog the commits that wait for one.
+	history *store.History
+	backlog backlog
+	// pollProblems and cleanupProblems are what was wrong the last time.
+	pollProblems, cleanupProblems reported
+	// monitor is what the metrics and the health check know.
+	monitor *monitor
 	// reporting protects the file with the details of the last problem. claiming can be locked while it is held.
 	reporting sync.Mutex
 }
@@ -48,8 +59,9 @@ type server struct {
 // Run plans pull requests until ctx is cancelled. Its configuration comes from the environment. What it writes to log
 // can be public, so for an error that is only the reason, and the details go to a file in the work directory.
 //
-// Three things go on at once: polling, so that a plan that is outdated can be cancelled at any time, the work in the
-// queue, and posting results, which can take long when GitHub is slow.
+// These go on at once, so that none has to wait for another: polling, which can cancel a plan that is outdated at any time, the
+// work in the queue, posting results, which can take long when GitHub is slow, deleting old runs, and answering requests for the
+// metrics and the health check.
 func Run(ctx context.Context, log io.Writer) error {
 	config, err := configFromEnv(ctx)
 	if err != nil {
@@ -65,18 +77,27 @@ func Run(ctx context.Context, log io.Writer) error {
 	if err := config.claim(); errors.Is(err, errForeign) {
 		return err
 	}
+	listener, err := listen(ctx, config.metricsAddress)
+	if err != nil {
+		return err
+	}
 	s := newServer(config, forge.NewGitHub(config.github), slog.New(slog.NewTextHandler(log, nil)))
 	s.log.Info("watching pull requests", "repo", config.github.Repo, "branch", config.branch, "interval", config.pollInterval)
+	stopServing := s.serve(listener)
+	defer stopServing()
 	s.run(ctx)
 	s.log.Info("stopped")
 	return nil
 }
 
 func newServer(config config, github forge.Forge, log *slog.Logger) *server {
+	clock := clock.System()
 	s := &server{
 		config: config, forge: github, log: log,
 		retries: newRetries(config.pollInterval), posts: newRetries(config.pollInterval),
 		wake: make(chan struct{}, 1), unposted: make(chan []store.PullRequest, 1),
+		polled: make(chan store.OpenPullRequests, 1), monitor: newMonitor(config.pollInterval, config.run.Results, clock),
+		history: store.NewHistory(config.run.Results, clock),
 	}
 	s.queue = queue.New(s.do)
 	return s
@@ -87,6 +108,7 @@ func (s *server) run(ctx context.Context) {
 	var working sync.WaitGroup
 	working.Go(func() { s.queue.Run(ctx) })
 	working.Go(func() { s.postResults(ctx) })
+	working.Go(func() { s.deleteOldRuns(ctx) })
 	s.watch(ctx)
 	working.Wait()
 }
@@ -97,6 +119,7 @@ func (s *server) watch(ctx context.Context) {
 	wait := s.config.pollInterval
 	var next time.Time
 	for woken := false; ctx.Err() == nil; {
+		s.monitor.pollStarts()
 		if s.poll(ctx) {
 			wait = s.config.pollInterval
 			next = time.Now().Add(wait)
@@ -142,21 +165,28 @@ func (s *server) report(message string, err error, about ...any) {
 // results that must be posted. It reports whether GitHub was available.
 func (s *server) poll(ctx context.Context) (available bool) {
 	open, err := s.list(ctx)
+	replace(s.polled, s.lists.add(open, err == nil))
 	if err != nil {
 		return !errors.Is(err, forge.ErrUnavailable)
 	}
+	s.monitor.pollWorked()
 	// This comes before the plans are queued, because they take their titles from it.
 	s.saveStatus(open)
 	commits := s.commits(open)
 	isCurrent := func(pr store.PullRequest) bool { return slices.Contains(commits, pr) }
 	s.retries.keep(isCurrent)
 	s.posts.keep(isCurrent)
-	var unposted []store.PullRequest
+	var unposted, waiting []store.PullRequest
+	var problems []problem
 	for _, pr := range commits {
 		saved, due, err := s.find(pr)
+		if saved == nil {
+			waiting = append(waiting, pr)
+		}
 		switch {
 		case err != nil:
-			s.report("could not update the pull request", err, "pr", pr.Number, "commit", pr.Head)
+			problems = append(problems, problem{fmt.Sprintf("%d %v", pr.Number, err), "could not update the pull request", err,
+				[]any{"pr", pr.Number, "commit", pr.Head}})
 		case saved != nil:
 			if !saved.Posted() && s.posts.due(pr) {
 				unposted = append(unposted, pr)
@@ -165,16 +195,14 @@ func (s *server) poll(ctx context.Context) (available bool) {
 			s.queue.Add(queue.Item{Kind: queue.Plan, PR: pr.Number, Commit: pr.Head})
 		}
 	}
+	s.pollProblems.update(s, problems, true)
+	s.backlog.set(waiting)
 	s.queue.KeepPlans(func(item queue.Item) bool {
 		return isCurrent(store.PullRequest{Number: item.PR, Head: item.Commit})
 	})
 
-	// Only the newest list matters. Nothing else sends, so there is room for it.
-	select {
-	case <-s.unposted:
-	default:
-	}
-	s.unposted <- unposted
+	// Only the newest list matters.
+	replace(s.unposted, unposted)
 	return true
 }
 
@@ -214,7 +242,8 @@ func (s *server) skipped(pr forge.PullRequest) store.Skipped {
 func (s *server) saveStatus(open []forge.PullRequest) {
 	status := store.ServerStatus{Repo: s.config.github.Repo, Branch: s.config.branch, PolledAt: time.Now(),
 		// Rounded up, so that a short interval doesn't look like an unknown one.
-		PollInterval: int64(math.Ceil(s.config.pollInterval.Seconds()))}
+		PollInterval:  int64(math.Ceil(s.config.pollInterval.Seconds())),
+		RetainApplies: int64(math.Ceil(s.config.retention.Applies.Seconds())), RetainRuns: int64(math.Ceil(s.config.retention.Others.Seconds()))}
 	for _, pr := range open {
 		status.PullRequests = append(status.PullRequests,
 			store.OpenPullRequest{Number: pr.Number, Title: pr.Title, Head: pr.Head, Skipped: s.skipped(pr)})
@@ -340,12 +369,14 @@ func (s *server) planCommit(ctx context.Context, item queue.Item) {
 	}
 	s.log.Info("planning", about...)
 	planErr := s.plan(ctx, pr)
+	s.history.SetRunning("")
+	saved, _, err := s.find(pr)
+	s.backlog.end(pr, saved != nil)
 	if ctx.Err() != nil {
 		// The poll that cancelled it has queued what follows. If the run was saved as finished, the next one posts it.
 		s.log.Info("the plan was cancelled", about...)
 		return
 	}
-	saved, _, err := s.find(pr)
 	if err != nil || saved == nil {
 		// There is nothing to post, and another attempt has to wait.
 		s.report("could not update the pull request", errors.Join(planErr, err), about...)
@@ -374,7 +405,7 @@ func (s *server) plan(ctx context.Context, pr store.PullRequest) error {
 	limited, stop := context.WithTimeout(ctx, s.config.runTimeout)
 	defer stop()
 	config := s.config.run
-	config.PullRequest, config.Title = &pr, s.title(pr.Number)
+	config.PullRequest, config.Title, config.Started = &pr, s.title(pr.Number), s.history.SetRunning
 	var err error
 	if config.Env, err = s.config.terragruntEnv(); err != nil {
 		return err
@@ -442,6 +473,7 @@ func (s *server) plan(ctx context.Context, pr store.PullRequest) error {
 			return excused
 		}
 	}
+	s.backlog.start(pr)
 	_, err = run.Execute(limited, config, result.KindPlan)
 	switch {
 	case err == nil || ctx.Err() != nil:

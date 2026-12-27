@@ -2,6 +2,7 @@
 package disk
 
 import (
+	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -28,14 +29,27 @@ var Free = func(dir string) (uint64, error) {
 // RemoveAll deletes a directory and everything in it, like os.RemoveAll, but also when directories in it are read-only.
 // Those can be part of a module that was downloaded, and only root can delete what is in them.
 func RemoveAll(path string) error {
-	if os.RemoveAll(path) == nil {
+	root, err := os.OpenRoot(filepath.Dir(path))
+	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
-	_ = filepath.WalkDir(path, func(path string, entry fs.DirEntry, _ error) error {
+	if err != nil {
+		return err
+	}
+	defer func() { _ = root.Close() }()
+	return RemoveAllIn(root, filepath.Base(path))
+}
+
+// RemoveAllIn is like RemoveAll for something in root. It never follows a link out of root.
+func RemoveAllIn(root *os.Root, name string) error {
+	if root.RemoveAll(name) == nil {
+		return nil
+	}
+	_ = fs.WalkDir(root.FS(), name, func(path string, entry fs.DirEntry, _ error) error {
 		if entry != nil && entry.IsDir() {
-			_ = os.Chmod(path, 0o700)
+			_ = root.Chmod(path, 0o700)
 		}
 		return nil
 	})
-	return os.RemoveAll(path)
+	return root.RemoveAll(name)
 }

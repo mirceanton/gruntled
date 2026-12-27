@@ -478,3 +478,57 @@ func TestNoRetryAfterFullApply(t *testing.T) {
 		t.Errorf("got outcome %+v and error %v after %d applies", outcome, err, p.applies(t))
 	}
 }
+
+// Whoever recovers the state needs the logs of these runs, however long that takes.
+func TestCleanupKeepsWhatABlockNeeds(t *testing.T) {
+	p := newProject(t, loseState)
+	kept := make(map[string]bool)
+	for range 2 {
+		// The second one is only blocked.
+		_, _ = Apply(t.Context(), p.config, quick, func(Attempt) {})
+	}
+	// Someone deletes the block, so the next run finds the file by itself.
+	if err := os.RemoveAll(p.config.State); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = Apply(t.Context(), p.config, quick, func(Attempt) {})
+	runs, err := store.OpenRuns(p.config.Results, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for run := range runs.Of(0) {
+		log, _, err := run.LogEnd(1 << 20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(log, "Applies are blocked since run") {
+			kept[run.ID] = true
+		}
+	}
+	if len(kept) != 2 {
+		t.Fatalf("got runs %v, want the one that lost the state and the one that found it", kept)
+	}
+	// These are the last ones with their outcome.
+	for _, status := range []store.Status{store.Failed, store.RunBlocked} {
+		run, err := store.Start(p.config.Results, result.KindApply, "", nil, time.Now().Add(time.Minute))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := run.Finish(status, time.Now().Add(2*time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const later = 1000 * 24 * time.Hour
+	history := store.NewHistory(p.config.Results, func() (time.Time, time.Duration) { return time.Now().Add(later), later })
+	if deleted, problems, _ := history.Prune(t.Context(), store.Retention{Applies: time.Hour, Others: time.Hour}, store.OpenPullRequests{Known: true}); deleted != 1 {
+		t.Errorf("deleted %d runs with problems %v, want only the one that was blocked", deleted, problems)
+	}
+	for id := range kept {
+		if _, err := os.Stat(filepath.Join(p.config.Results, "runs", id, "private", "log.txt")); err != nil {
+			t.Error(err)
+		}
+	}
+	if blocks, err := block.List(p.config.State); err != nil || len(blocks) != 1 {
+		t.Errorf("got blocks %+v and error %v", blocks, err)
+	}
+}
