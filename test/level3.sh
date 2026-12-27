@@ -8,7 +8,7 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 # shellcheck source=test/common.sh
 source "$root/test/common.sh"
-remove_on_exit runner level3 rustfs network secrets data image
+remove_on_exit runner second bound-first bound-second level3 rustfs network secrets data image
 
 start_rustfs &
 docker build --quiet --tag "${prefix}image" "$root" >/dev/null
@@ -18,7 +18,7 @@ wait $!
 # The tests play GitHub, own the secrets and look into the server's volume.
 docker run --detach --init --name "${prefix}level3" --network "${prefix}network" --network-alias github \
   --tmpfs /small:size=20m --volume "${prefix}secrets:/secrets" --volume "${prefix}data:/data" "${s3_credentials[@]}" \
-  "${prefix}level3" -test.v -test.run '^Test(Serve|FullVolume)$' >/dev/null
+  "${prefix}level3" -test.v -test.run '^Test(Serve|FullVolume|TimeLimit)$' >/dev/null
 until docker exec "${prefix}level3" test -e /secrets/ready 2>/dev/null; do
   if [[ $(docker inspect --format '{{.State.Running}}' "${prefix}level3") != true ]]; then
     docker logs "${prefix}level3" >&2
@@ -26,15 +26,47 @@ until docker exec "${prefix}level3" test -e /secrets/ready 2>/dev/null; do
   fi
   sleep 1
 done
-docker run --detach --name "${prefix}runner" --network "${prefix}network" --tmpfs /scratch \
-  --volume "${prefix}secrets:/secrets:ro" --volume "${prefix}data:/data" \
-  --env GRUNTLED_REPO=example/infrastructure --env GRUNTLED_GITHUB_APP_ID=12345 \
-  --env GRUNTLED_GITHUB_API_URL=http://github:8080 --env GRUNTLED_GIT_URL=http://github:8080/git/example/infrastructure.git \
-  --env GRUNTLED_PUBLIC_URL=https://gruntled.example.invalid --env GRUNTLED_POLL_INTERVAL=1s \
-  "${prefix}image" serve >/dev/null
+# start_runner <name>: starts a server on the shared volume.
+start_runner() {
+  docker run --detach --name "$prefix$1" --network "${prefix}network" --tmpfs /scratch \
+    --volume "${prefix}secrets:/secrets:ro" --volume "${prefix}data:/data" \
+    --env GRUNTLED_REPO=example/infrastructure --env GRUNTLED_GITHUB_APP_ID=12345 \
+    --env GRUNTLED_GITHUB_API_URL=http://github:8080 --env GRUNTLED_GIT_URL=http://github:8080/git/example/infrastructure.git \
+    --env GRUNTLED_PUBLIC_URL=https://gruntled.example.invalid --env GRUNTLED_POLL_INTERVAL=1s \
+    "${prefix}image" serve >/dev/null
+}
+# wait_for_log <name> <text> [<times>]: waits until a server has printed something, once or more often.
+wait_for_log() {
+  local log
+  for _ in {1..60}; do
+    log=$(docker logs "$prefix$1" 2>&1)
+    if [[ $(grep --count --fixed-strings "$2" <<<"$log") -ge ${3:-1} ]]; then
+      return
+    fi
+    sleep 0.5
+  done
+  echo "FAIL: the server '$1' never printed '$2':" >&2
+  docker logs "$prefix$1" >&2
+  return 1
+}
+start_runner runner
+wait_for_log runner "watching pull requests"
+
+# Another container can't see the first one's processes, but it must notice that the volume is in use.
+start_runner second
+wait_for_log second "another gruntled server is using GRUNTLED_STATE_DIR"
+if [[ $(docker wait "${prefix}second") != 1 ]]; then
+  echo "FAIL: the second server on the same volume didn't exit with 1" >&2
+  exit 1
+fi
 
 docker logs --follow "${prefix}level3" 2>&1
 failed=$(docker wait "${prefix}level3")
+processes=$(docker top "${prefix}runner" | tail -n +2)
+if [[ $(wc -l <<<"$processes") -ne 1 ]]; then
+  echo "FAIL: plans left processes behind: $processes" >&2
+  failed=1
+fi
 docker stop "${prefix}runner" >/dev/null
 log=$(docker logs "${prefix}runner" 2>&1)
 if [[ $(docker inspect --format '{{.State.ExitCode}}' "${prefix}runner") != 0 ]]; then
@@ -55,4 +87,37 @@ if [[ $failed != 0 ]]; then
   # The tests use nothing real, so the whole log can be shown.
   echo "$log" >&2
   exit 1
+fi
+
+# A server that is killed must not keep the next one from starting.
+docker start "${prefix}runner" >/dev/null
+wait_for_log runner "watching pull requests" 2
+docker kill "${prefix}runner" >/dev/null
+docker start "${prefix}second" >/dev/null
+wait_for_log second "watching pull requests"
+docker stop "${prefix}second" >/dev/null
+if [[ $(docker inspect --format '{{.State.ExitCode}}' "${prefix}second") != 0 ]]; then
+  echo "FAIL: the server didn't start and stop normally after another was killed" >&2
+  exit 1
+fi
+
+# A directory of the host. Docker Desktop lets both containers lock the same file there, so both must refuse to start.
+# Anywhere else, only the second one may.
+host=$(mktemp -d "${TMPDIR:-/tmp}/${prefix}XXXXXX")
+# The containers go first, or one could still create the file.
+trap 'cleanup; rm -f "$host/runner.lock"; rmdir "$host"' EXIT
+bound_runner() {
+  docker run --detach --name "$prefix$1" --user "$(id -u):$(id -g)" --volume "$host:/state" \
+    --env GRUNTLED_STATE_DIR=/state --env GRUNTLED_WORK_DIR=/tmp/work \
+    --env GRUNTLED_REPO=example/infrastructure --env GRUNTLED_GITHUB_APP_ID=12345 \
+    --env GRUNTLED_GITHUB_API_URL=http://127.0.0.1:1 --env GRUNTLED_PUBLIC_URL=https://gruntled.example.invalid \
+    "${prefix}image" serve >/dev/null
+}
+bound_runner bound-first
+if [[ $(docker info --format '{{.OperatingSystem}}') == "Docker Desktop" ]]; then
+  wait_for_log bound-first "Use a named volume"
+else
+  wait_for_log bound-first "watching pull requests"
+  bound_runner bound-second
+  wait_for_log bound-second "another gruntled server is using GRUNTLED_STATE_DIR"
 fi

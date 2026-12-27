@@ -31,6 +31,12 @@ type installationToken struct {
 
 // signIn returns a token for the repo. It creates one if the last one is about to expire or the App's key was replaced.
 func (g *GitHub) signIn(ctx context.Context) (string, error) {
+	select {
+	case g.signingIn <- struct{}{}:
+		defer func() { <-g.signingIn }()
+	case <-ctx.Done():
+		return "", unavailable(ctx.Err())
+	}
 	key, err := os.ReadFile(g.config.KeyFile)
 	if err != nil {
 		return "", reason.Wrap("the GitHub App's key can't be read", err)
@@ -63,6 +69,18 @@ func (g *GitHub) signIn(ctx context.Context) (string, error) {
 	}
 	g.token = installationToken{created.Token, created.ExpiresAt, key}
 	return created.Token, nil
+}
+
+// signOut forgets a token that GitHub refused, unless it was replaced already.
+func (g *GitHub) signOut(ctx context.Context, token string) {
+	select {
+	case g.signingIn <- struct{}{}:
+		if g.token.value == token {
+			g.token = installationToken{}
+		}
+		<-g.signingIn
+	case <-ctx.Done():
+	}
 }
 
 // appToken returns the JSON web token with which the App itself signs in.

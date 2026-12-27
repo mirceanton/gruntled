@@ -44,26 +44,31 @@ find_units() {
   terragrunt find --json --dependencies --working-dir "$1/infrastructure"
 }
 
-# run <plan|apply|interrupt> <project>: prints {exit_code, units}, plus replace_order for a plan that replaces something.
+# run <plan|apply|interrupt|interrupt-plan> <project>: prints {exit_code, units}, plus replace_order for a plan that replaces something.
 run() {
   local mode=$1 project=$2 exit_code=0 plans=null pid file units
+  local -a planning=(--out-dir "$work/plans" --json-out-dir "$work/json" -- plan -lock=false)
   local report=$work/report.json json=$work/json
   local -a command=(terragrunt run --all --working-dir "$project/infrastructure" --report-file "$report" --report-format json)
   rm -rf "$report" "$json" "$work/plans"
 
   case $mode in
     plan)
-      "${command[@]}" --out-dir "$work/plans" --json-out-dir "$json" -- plan -lock=false >"$work/log" 2>&1 || exit_code=$?
+      "${command[@]}" "${planning[@]}" >"$work/log" 2>&1 || exit_code=$?
       ;;
     apply)
       "${command[@]}" -- apply -auto-approve >"$work/log" 2>&1 || exit_code=$?
       ;;
-    interrupt)
+    interrupt | interrupt-plan)
       # Only Terragrunt gets the signal. It waits about 15 seconds before stopping OpenTofu, so the slow resource must
       # take longer than that.
-      "${command[@]}" -- apply -auto-approve >"$work/log" 2>&1 &
+      if [[ $mode == interrupt ]]; then
+        "${command[@]}" -- apply -auto-approve >"$work/log" 2>&1 &
+      else
+        "${command[@]}" "${planning[@]}" >"$work/log" 2>&1 &
+      fi
       pid=$!
-      while [[ ! -f $project/infrastructure/database/slow-started ]] && kill -0 "$pid" 2>/dev/null; do sleep 0.1; done
+      while [[ -z $(find "$project/infrastructure" -name slow-started) ]] && kill -0 "$pid" 2>/dev/null; do sleep 0.1; done
       kill -TERM "$pid"
       wait "$pid" || exit_code=$?
       ;;
@@ -73,7 +78,7 @@ run() {
       ;;
   esac
 
-  if [[ $mode == plan ]]; then
+  if [[ $mode == *plan ]]; then
     plans=$(cd "$json" && find . -name tfplan.json | while read -r file; do
       jq --arg unit "$(dirname "${file#./}")" '{($unit): .}' "$file"
     done | jq -s 'add // {}')
@@ -95,7 +100,7 @@ all_units() {
 # Every scenario the project must offer. Others can be added without listing them here.
 required='["add-unit", "apply-failure", "create", "destroy", "drift", "edit-globals", "edit-module", "forget",
   "forget-and-create", "ignored-failure", "import", "move", "output-only", "plan-failure", "remove-unit", "replace-create-first",
-  "replace-delete-first", "slow-apply", "stack", "update"]'
+  "replace-delete-first", "slow-apply", "slow-plan", "stack", "update"]'
 present=$(find "$here/scenarios" -name expected.json | while read -r file; do basename "$(dirname "$file")"; done | jq -R . | jq -s .)
 check "required scenarios: none missing" '[]' "$(jq -n --argjson required "$required" --argjson present "$present" '$required - $present')"
 

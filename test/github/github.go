@@ -21,6 +21,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -71,7 +72,9 @@ type Server struct {
 	down     bool
 	stalled  bool
 	loseNext bool
+	onCheck  func(*http.Request) int
 	packs    int
+	refused  []string
 	pulls    []pull
 	checks   []Check
 	received bytes.Buffer
@@ -110,6 +113,10 @@ func Start(t testing.TB, address string) *Server {
 	command(t, dir, "git", "init", "--quiet", "--bare", "--initial-branch=main", bare)
 	command(t, dir, "git", "init", "--quiet", "--initial-branch=main", s.Work)
 	s.git(t, "remote", "add", "origin", bare)
+	// Maintenance would go on in the background after a commit or a push, and change files that tests copy or delete.
+	for _, repo := range []string{bare, s.Work} {
+		command(t, repo, "git", "config", "maintenance.auto", "false")
+	}
 
 	backend := &cgi.Handler{
 		Path: filepath.Join(strings.TrimSpace(command(t, dir, "git", "--exec-path")), "git-http-backend"),
@@ -120,9 +127,9 @@ func Start(t testing.TB, address string) *Server {
 	mux.HandleFunc("GET /repos/"+Repo+"/installation", s.asApp(s.getInstallation))
 	mux.HandleFunc(fmt.Sprintf("POST /app/installations/%d/access_tokens", installation), s.asApp(s.createToken))
 	mux.HandleFunc("GET /repos/"+Repo+"/pulls", s.asInstallation(s.listPulls))
-	mux.HandleFunc("POST /repos/"+Repo+"/check-runs", s.asInstallation(s.createCheck))
-	mux.HandleFunc("PATCH /repos/"+Repo+"/check-runs/{id}", s.asInstallation(s.updateCheck))
-	mux.HandleFunc("GET /repos/"+Repo+"/commits/{commit}/check-runs", s.asInstallation(s.listChecks))
+	mux.HandleFunc("POST /repos/"+Repo+"/check-runs", s.asInstallation(s.hooked(s.createCheck)))
+	mux.HandleFunc("PATCH /repos/"+Repo+"/check-runs/{id}", s.asInstallation(s.hooked(s.updateCheck)))
+	mux.HandleFunc("GET /repos/"+Repo+"/commits/{commit}/check-runs", s.asInstallation(s.hooked(s.listChecks)))
 	mux.Handle("/git/", s.withGitCredentials(backend))
 	server := &http.Server{Handler: s.record(mux), ReadHeaderTimeout: time.Minute}
 	go func() { _ = server.Serve(listener) }()
@@ -171,10 +178,11 @@ func (s *Server) SetDown(down bool) {
 const RemoteText = "text-from-the-remote"
 
 // RefusePacks makes the git remote answer only requests for commits with an HTTP status, or send them again if it is 0.
-func (s *Server) RefusePacks(status int) {
+// With commits, it refuses only requests that name one of them.
+func (s *Server) RefusePacks(status int, commits ...string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.packs = status
+	s.packs, s.refused = status, commits
 }
 
 // StallGit makes the git remote accept requests without ever answering them, or answer again.
@@ -189,6 +197,29 @@ func (s *Server) LoseNextCheck() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.loseNext = true
+}
+
+// OnCheck sets a function that runs before each request about checks. If it returns anything but 0, the request fails with
+// that HTTP status. nil removes it.
+func (s *Server) OnCheck(hook func(*http.Request) (status int)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onCheck = hook
+}
+
+func (s *Server) hooked(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		s.mu.Lock()
+		hook := s.onCheck
+		s.mu.Unlock()
+		if hook != nil {
+			if status := hook(r); status != 0 {
+				reply(w, status, map[string]string{"message": "refused by the test"})
+				return
+			}
+		}
+		next(w, r)
+	}
 }
 
 // AddCheck adds a check that another App posted.
@@ -258,6 +289,13 @@ func (s *Server) setPull(number int, sha, into string, from *repo) {
 		}
 	}
 	s.pulls = append(s.pulls, opened)
+}
+
+// ClosePullRequest closes an open pull request.
+func (s *Server) ClosePullRequest(number int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pulls = slices.DeleteFunc(s.pulls, func(pull pull) bool { return pull.Number == number })
 }
 
 // Checks returns the checks posted on a commit.
@@ -403,11 +441,12 @@ func (s *Server) withGitCredentials(next http.Handler) http.Handler {
 			return
 		}
 		s.mu.Lock()
-		stalled, packs := s.stalled, s.packs
+		stalled, packs, refused := s.stalled, s.packs, s.refused
 		s.mu.Unlock()
 		if packs != 0 && r.Method == http.MethodPost {
 			body, err := io.ReadAll(r.Body)
-			if err != nil || bytes.Contains(body, []byte("command=fetch")) {
+			if err != nil || bytes.Contains(body, []byte("command=fetch")) && (len(refused) == 0 ||
+				slices.ContainsFunc(refused, func(commit string) bool { return bytes.Contains(body, []byte(commit)) })) {
 				http.Error(w, RemoteText, packs)
 				return
 			}
