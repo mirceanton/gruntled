@@ -245,7 +245,8 @@ Pushing a tag such as `v0.1.0` publishes the items below. Only tags of the form 
 
 - `ghcr.io/mirceanton/gruntled:v0.1.0`, for `linux/amd64` and `linux/arm64`. There is no `latest` tag, and a published
   tag is never replaced.
-- A GitHub release with binaries for macOS and Linux on both architectures. They need Terragrunt and OpenTofu on `PATH`.
+- A GitHub release with binaries for Linux on both architectures and for macOS on `amd64`. They need Terragrunt and OpenTofu on
+  `PATH`.
 
 The image for each architecture passes the level 1 tests on a machine of that architecture. Those same images are then
 published, without another build. Pull requests run every step except publishing.
