@@ -731,7 +731,7 @@ start.
 | The attempt failed | Not `running`. `wait`, or `gave_up` after the last attempt | Starts an attempt after the wait, or nothing until the next push |
 | It took too long, or a state may be lost | `gave_up` | Nothing until the next push |
 | The server is stopped normally | `count` is one lower, not `running` | The next server starts an attempt |
-| The server is killed while `running` | The next server finds that, and treats it as a failed attempt | As after a failed attempt |
+| The server is killed while `running` | The next server treats it as a failed attempt, or sets `gave_up` if there is a block or an `errored.tfstate` | As after a failed attempt |
 | The server is killed while `applying` | `gave_up` | Nothing until the next push |
 
 Going back to an earlier commit counts as a new push. If `GRUNTLED_BRANCH` is changed, the newest commit of the new branch is compared with the last
