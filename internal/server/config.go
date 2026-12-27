@@ -37,7 +37,7 @@ func configFromEnv(ctx context.Context) (config, error) {
 		secretsDir: setting("SECRETS_DIR", "/secrets"),
 		workDir:    setting("WORK_DIR", "/data/work"),
 		cacheDir:   setting("CACHE_DIR", "/data/cache"),
-		stateDir:   setting("STATE_DIR", "/data/state"),
+		stateDir:   setting("STATE_DIR", run.ServerState),
 	}
 	repo := setting("REPO", "")
 	c.github = forge.GitHubConfig{

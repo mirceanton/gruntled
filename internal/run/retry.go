@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/mirceanton/gruntled/internal/git"
 	"github.com/mirceanton/gruntled/internal/result"
 	"github.com/mirceanton/gruntled/internal/store"
 )
@@ -69,6 +70,9 @@ type Attempt struct {
 // its own, and done is called right after it. The result is that of the last attempt. If ctx is cancelled during a wait, no
 // other attempt starts.
 func Apply(ctx context.Context, config Config, retry Retry, done func(Attempt)) (*Outcome, error) {
+	// An apply can leave files behind that aren't committed, and then a later attempt couldn't tell the commit any more.
+	commit := git.Commit(ctx, config.Repo)
+	config.commit = &commit
 	for attempt := (Attempt{Number: 1}); ; attempt.Number++ {
 		config.Attempt = attempt.Number
 		attempt.Outcome, attempt.Err = Execute(ctx, config, result.KindApply)
@@ -96,7 +100,7 @@ func mayBeTemporary(outcome *Outcome, err error) bool {
 	case outcome == nil:
 		// Nothing was applied.
 		return err != nil
-	case outcome.MayBeUnsaved:
+	case outcome.Unsaved.Possible:
 		return false
 	default:
 		// If every unit was applied, only the cleanup failed.

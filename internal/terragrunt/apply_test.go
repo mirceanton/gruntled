@@ -9,12 +9,14 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/mirceanton/gruntled/internal/block"
 	"github.com/mirceanton/gruntled/internal/disk"
 )
 
@@ -217,7 +219,7 @@ func TestApplyErrorsArePrivate(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = log.Close() }()
-	applied, err := ApplyAll(t.Context(), t.TempDir(), nil, scratch, nil, []Unit{{Name: "a"}}, log)
+	applied, err := ApplyAll(t.Context(), t.TempDir(), nil, scratch, Blocks{State: t.TempDir()}, nil, []Unit{{Name: "a"}}, log)
 	if err == nil || strings.Contains(err.Error(), "private-scratch") || applied.Started {
 		t.Errorf("got error %v and %+v", err, applied)
 	}
@@ -281,6 +283,123 @@ func TestUnsavedState(t *testing.T) {
 	}
 	if _, err := UnsavedState(filepath.Join(dir, "missing")); err == nil {
 		t.Error("got no error about a missing directory")
+	}
+}
+
+// Terragrunt's cache can be a link to another volume. The state in it counts, and the link isn't gruntled's to delete.
+func TestLinkedCache(t *testing.T) {
+	dir, elsewhere := t.TempDir(), t.TempDir()
+	link := filepath.Join(dir, cacheDir)
+	if err := os.Symlink(elsewhere, link); err != nil {
+		t.Fatal(err)
+	}
+	// This must not go on forever.
+	if err := os.Symlink(dir, filepath.Join(elsewhere, cacheDir)); err != nil {
+		t.Fatal(err)
+	}
+	downloads, err := createDownloadDir(dir, "gruntled-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(downloads, unsavedState), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if files, err := UnsavedState(dir); err != nil || len(files) != 1 {
+		t.Errorf("got files %q and error %v, want one", files, err)
+	}
+	if err := errors.Join(removeDownloadDir(downloads), os.Remove(filepath.Join(elsewhere, cacheDir))); err != nil {
+		t.Error(err)
+	}
+	if downloads, err = createDownloadDir(dir, "gruntled-"); err != nil {
+		t.Fatal(err)
+	}
+	if err := removeDownloadDir(downloads); err != nil {
+		t.Error(err)
+	}
+	if _, err := os.Lstat(link); err != nil {
+		t.Errorf("the link is gone: %v", err)
+	}
+}
+
+// On a full disk, OpenTofu leaves an empty file or a part of one behind, and prints the state.
+func TestWhereStateIs(t *testing.T) {
+	file := filepath.Join(t.TempDir(), unsavedState)
+	for text, inFile := range map[string]bool{
+		`{"version": 4, "serial": 1}`: true, `{"encrypted_data": "abc"}`: true,
+		"": false, "{}": false, `{"version": 4, "ser`: false,
+	} {
+		if err := os.WriteFile(file, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got := whereStateIs(file); !strings.Contains(got, file) || strings.Contains(got, "in the log") == inFile {
+			t.Errorf("%q: got %q", text, got)
+		}
+	}
+}
+
+// These are the last checks before OpenTofu changes anything.
+func TestMayStart(t *testing.T) {
+	free := disk.Free
+	t.Cleanup(func() { disk.Free = free })
+	disk.Free = func(string) (uint64, error) { return reserve, nil }
+	never := func() bool { return false }
+	unit := block.Block{RunID: "b", Unit: "dns", Dir: "/repo"}
+	setUp := func(t *testing.T) applyContext {
+		return applyContext{Dir: t.TempDir(), Blocks: Blocks{State: t.TempDir(), RunID: "b"}}
+	}
+	check := func(t *testing.T, project applyContext, about block.Block, want string) {
+		t.Helper()
+		if err := mayStart(project, about, t.TempDir(), never); want == "" && err != nil || want != "" && (err == nil || !strings.Contains(err.Error(), want)) {
+			t.Errorf("got error %v, want %q", err, want)
+		}
+	}
+
+	t.Run("nothing in the way", func(t *testing.T) { check(t, setUp(t), unit, "") })
+	t.Run("blocked", func(t *testing.T) {
+		project := setUp(t)
+		if err := block.Add(project.Blocks.State, block.Block{Dir: "/repo"}); err != nil {
+			t.Fatal(err)
+		}
+		check(t, project, unit, "may not have saved its state")
+	})
+	t.Run("unsaved state", func(t *testing.T) {
+		project := setUp(t)
+		if err := os.WriteFile(filepath.Join(project.Dir, unsavedState), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		check(t, project, unit, "couldn't save its state")
+	})
+	t.Run("too little space", func(t *testing.T) {
+		disk.Free = func(string) (uint64, error) { return reserve - 1, nil }
+		defer func() { disk.Free = func(string) (uint64, error) { return reserve, nil } }()
+		check(t, setUp(t), unit, "too little space")
+	})
+	for _, saved := range []bool{true, false} {
+		t.Run("the same unit in another run, saved: "+strconv.FormatBool(saved), func(t *testing.T) {
+			project := setUp(t)
+			other, err := block.Prepare(project.Blocks.State, block.Block{RunID: "a", Unit: "dns", Dir: "/repo"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := other.Start(); err != nil {
+				t.Fatal(err)
+			}
+			// Another unit can't have the same state.
+			check(t, project, block.Block{Unit: "network"}, "")
+			if err := mayStart(project, unit, t.TempDir(), func() bool { return true }); err == nil {
+				t.Error("it didn't wait")
+			}
+			finished := make(chan error, 1)
+			time.AfterFunc(50*time.Millisecond, func() { finished <- other.Finish(saved, false) })
+			want := "may not have saved its state"
+			if saved {
+				want = ""
+			}
+			check(t, project, unit, want)
+			if err := <-finished; err != nil {
+				t.Error(err)
+			}
+		})
 	}
 }
 
@@ -371,7 +490,7 @@ func TestApplyWithLargeEnvironment(t *testing.T) {
 	for _, name := range []string{"A", "B", "C", "D", "E"} {
 		env = append(env, name+"="+strings.Repeat("x", 131_060))
 	}
-	applied, err := ApplyAll(t.Context(), t.TempDir(), env, t.TempDir(), nil, []Unit{{Name: "a"}}, log)
+	applied, err := ApplyAll(t.Context(), t.TempDir(), env, t.TempDir(), Blocks{State: t.TempDir()}, nil, []Unit{{Name: "a"}}, log)
 	if applied.Started || err == nil || !strings.Contains(err.Error(), "the environment is too large") {
 		t.Errorf("got %+v and error %v", applied, err)
 	}

@@ -4,7 +4,7 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/mirceanton/gruntled/internal/terragrunt"
+	"github.com/mirceanton/gruntled/internal/block"
 )
 
 // ConfigFromEnv returns the configuration for a run in repo. The defaults are in section 4 of docs/design.md.
@@ -24,14 +24,22 @@ func ConfigFromEnv(repo string) (Config, error) {
 	if config.Scratch, err = filepath.Abs(scratch); err != nil {
 		return config, err
 	}
-	// By default, the block stays with the checkout that has the unsaved state, because one user can have several.
 	state := os.Getenv("GRUNTLED_STATE_DIR")
 	if state == "" {
-		state = terragrunt.CacheDir(filepath.Join(config.Repo, config.WorkingDir))
+		// By default, the block stays with the checkout that has the unsaved state, because one user can have several.
+		state = ownState(filepath.Join(config.Repo, config.WorkingDir))
+		config.serverState = ServerState
 	}
 	config.State, err = filepath.Abs(state)
 	return config, err
 }
+
+// ServerState is the default state directory of the server.
+const ServerState = "/data/state"
+
+// ownState returns the default state directory of the CLI for a working directory. It isn't in Terragrunt's cache, which
+// users delete.
+func ownState(dir string) string { return filepath.Join(dir, block.OwnDir) }
 
 func resultsDir() (string, error) {
 	if dir := os.Getenv("GRUNTLED_RESULTS_DIR"); dir != "" {

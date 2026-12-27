@@ -9,7 +9,7 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 # shellcheck source=test/common.sh
 source "$root/test/common.sh"
-remove_on_exit image piped terminal level1
+remove_on_exit image piped terminal level1 killed after repo
 
 if [[ -n ${GRUNTLED_TEST_IMAGE:-} ]]; then
   docker tag "$GRUNTLED_TEST_IMAGE" "${prefix}image"
@@ -51,4 +51,39 @@ if [[ $output != *random_password* ]]; then
   exit 1
 fi
 
-docker run --init --name "${prefix}level1" --env GRUNTLED_VERSION "${prefix}level1" -test.v "$@"
+# in_repo <docker option>... <image and command>: runs gruntled on a repo on a volume, like the README says.
+in_repo() {
+  docker run --rm --name "${prefix}after" --tmpfs /scratch --volume "${prefix}repo:/repo" "$@" 2>&1
+}
+
+# Something kills the container during an apply. Scratch is gone then, and there is no errored.tfstate.
+docker run --detach --name "${prefix}killed" --tmpfs /scratch --volume "${prefix}repo:/repo" --workdir /repo --entrypoint bash "${prefix}level1" -euc '
+  cp -R /test/project/. /repo
+  /test/scenario.sh slow-apply /repo
+  git -C /repo init --quiet
+  git -C /repo add .
+  git -C /repo -c user.name=test -c user.email=test@example.invalid commit --quiet --message=test
+  exec gruntled apply' >/dev/null
+until docker exec "${prefix}killed" test -e /repo/infrastructure/database/slow-started 2>/dev/null; do
+  if [[ $(docker inspect --format '{{.State.Running}}' "${prefix}killed") != true ]]; then
+    echo "FAIL: the apply ended too early: $(docker logs "${prefix}killed" 2>&1)" >&2
+    exit 1
+  fi
+  sleep 0.2
+done
+docker kill "${prefix}killed" >/dev/null
+if output=$(in_repo "${prefix}image" apply) || [[ $output != *"applies are blocked"* ]]; then
+  echo "FAIL: a killed container must block the next apply, got: $output" >&2
+  exit 1
+fi
+output=$(in_repo --entrypoint git "${prefix}image" -c safe.directory=/repo -C /repo status --porcelain)
+if [[ -n $output ]]; then
+  echo "FAIL: git sees the block or other files of the apply: $output" >&2
+  exit 1
+fi
+if ! output=$(in_repo "${prefix}image" unblock) || [[ $output != *"Applies can start again."* ]]; then
+  echo "FAIL: unblock should clear the block of the killed container, got: $output" >&2
+  exit 1
+fi
+
+docker run --init --name "${prefix}level1" --tmpfs /small:size=64m --env GRUNTLED_VERSION "${prefix}level1" -test.v "$@"

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/mirceanton/gruntled/internal/block"
 	"github.com/mirceanton/gruntled/internal/result"
 	"github.com/mirceanton/gruntled/internal/store"
 )
@@ -115,7 +117,22 @@ const (
 	fail    = `echo '[{"Name": "dns", "Result": "failed"}]' >"$report"`
 	// loseState leaves state that couldn't be saved.
 	loseState = fail + `; mkdir "$downloads/dns"; echo state >"$downloads/dns/errored.tfstate"`
+	// startApply leaves a block like the stand-in does before OpenTofu changes anything. $block is its name.
+	startApply = `
+		context="$(dirname "$out")/context.json"
+		value() { sed -nE "s/.*\"$1\":\"([^\"]*)\".*/\1/p" "$context"; }
+		block="$(value State)/blocked/$(value RunID)_1"
+		mkdir -p "$(value State)/blocked"
+		echo "{\"schema\": 1, \"run_id\": \"$(value RunID)\", \"unit\": \"dns\", \"dir\": \"$(value Dir)\"}" >"$block.json"
+		echo THE-OUTPUT >"$block.stdout"
+	`
 )
+
+// unblock calls Unblock and leaves out where it looked.
+func unblock(config Config) error {
+	_, err := Unblock(config)
+	return err
+}
 
 // quick waits so little that nobody notices.
 var quick = Retry{Attempts: 3, First: time.Millisecond, Longest: time.Millisecond}
@@ -183,10 +200,10 @@ func TestApplyIsRetried(t *testing.T) {
 func TestUnsavedStateBlocksApplies(t *testing.T) {
 	p := newProject(t, loseState)
 	outcome, err := Apply(t.Context(), p.config, quick, func(Attempt) {})
-	if outcome == nil || outcome.Status != store.Failed || len(outcome.Unsaved) != 1 || p.applies(t) != 1 {
+	if outcome == nil || outcome.Status != store.Failed || len(outcome.Unsaved.Files) != 1 || p.applies(t) != 1 {
 		t.Fatalf("got outcome %+v and error %v after %d applies, want one that failed", outcome, err, p.applies(t))
 	}
-	file := outcome.Unsaved[0]
+	file := outcome.Unsaved.Files[0]
 
 	for range 2 {
 		if _, err := Apply(t.Context(), p.config, quick, func(Attempt) {}); !errors.Is(err, ErrBlocked) || strings.Contains(err.Error(), file) {
@@ -208,7 +225,7 @@ func TestUnsavedStateBlocksApplies(t *testing.T) {
 		t.Error("a drift check changes nothing, so it must not be blocked")
 	}
 
-	if err := Unblock(p.config); !errors.As(err, new(*StillUnsavedError)) {
+	if err := unblock(p.config); !errors.As(err, new(*StillUnsavedError)) {
 		t.Errorf("got error %v although the file still exists", err)
 	}
 	if text, err := os.ReadFile(file); err != nil || string(text) != "state\n" {
@@ -221,10 +238,10 @@ func TestUnsavedStateBlocksApplies(t *testing.T) {
 	if _, err := Apply(t.Context(), p.config, quick, func(Attempt) {}); !errors.Is(err, ErrBlocked) {
 		t.Errorf("got error %v before gruntled unblock", err)
 	}
-	if err := Unblock(p.config); err != nil {
+	if err := unblock(p.config); err != nil {
 		t.Errorf("got error %v although the file is gone", err)
 	}
-	if err := Unblock(p.config); !errors.Is(err, ErrNotBlocked) {
+	if err := unblock(p.config); !errors.Is(err, ErrNotBlocked) {
 		t.Errorf("got error %v, want one that says that nothing is blocked", err)
 	}
 	_, _ = Execute(t.Context(), p.config, result.KindApply)
@@ -241,7 +258,7 @@ func TestRecoveryFileBlocksWithoutBlock(t *testing.T) {
 	if err := errors.Join(os.MkdirAll(dir, 0o700), os.WriteFile(file, nil, 0o600)); err != nil {
 		t.Fatal(err)
 	}
-	if err := Unblock(p.config); !errors.As(err, new(*StillUnsavedError)) {
+	if err := unblock(p.config); !errors.As(err, new(*StillUnsavedError)) {
 		t.Errorf("got error %v, want one about the file", err)
 	}
 	if _, err := Apply(t.Context(), p.config, quick, func(Attempt) {}); !errors.Is(err, ErrBlocked) || p.applies(t) != 0 {
@@ -256,21 +273,137 @@ func TestRecoveryFileBlocksWithoutBlock(t *testing.T) {
 	}
 }
 
-// OpenTofu can fail to write even the recovery file, or something can kill it. The stand-in leaves a marker then.
+// OpenTofu can fail to write even the recovery file, or something can kill it. Then only the block is left, and what OpenTofu
+// printed must stay with it.
 func TestStateThatMayBeLostBlocksApplies(t *testing.T) {
-	p := newProject(t, fail+`; mkdir -p "$out/dns"; touch "$out/dns/tfplan.tfplan.unsaved"`)
+	p := newProject(t, fail+`; `+startApply)
 	outcome, err := Apply(t.Context(), p.config, quick, func(Attempt) {})
-	if outcome == nil || !outcome.MayBeUnsaved || len(outcome.Unsaved) != 0 || p.applies(t) != 1 {
+	if outcome == nil || !outcome.Unsaved.Possible || !outcome.Unsaved.Recorded || len(outcome.Unsaved.Files) != 0 || p.applies(t) != 1 {
 		t.Fatalf("got outcome %+v and error %v after %d applies", outcome, err, p.applies(t))
 	}
-	if !strings.Contains(outcome.Units[0].ErrorText, "may not have been saved") {
-		t.Errorf("got error text %q", outcome.Units[0].ErrorText)
+	blocks, err := block.List(p.config.State)
+	if err != nil || len(blocks) != 1 {
+		t.Fatalf("got blocks %+v and error %v, want only that of the apply", blocks, err)
+	}
+	output := blocks[0].Outputs()[0]
+	if text := outcome.Units[0].ErrorText; !strings.Contains(text, "may not have been saved") || !strings.Contains(text, output) {
+		t.Errorf("got error text %q, want one that names %s", text, output)
+	}
+	if log, err := os.ReadFile(outcome.LogFile); err != nil || !strings.Contains(string(log), "THE-OUTPUT") {
+		t.Errorf("the log lacks the output that nobody forwarded: %v\n%s", err, log)
+	}
+	if text, err := os.ReadFile(output); err != nil || string(text) != "THE-OUTPUT\n" {
+		t.Errorf("got output %q and error %v", text, err)
 	}
 	if _, err := Apply(t.Context(), p.config, quick, func(Attempt) {}); !errors.Is(err, ErrBlocked) || p.applies(t) != 1 {
 		t.Errorf("got error %v after %d applies", err, p.applies(t))
 	}
-	if err := Unblock(p.config); err != nil {
+
+	// This can be the only copy, so only the user may delete it.
+	if err := os.WriteFile(output, []byte("Error: Failed to create local state file\n{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := unblock(p.config); !errors.As(err, new(*StillUnsavedError)) {
+		t.Errorf("got error %v although OpenTofu printed a state", err)
+	}
+	if err := os.Remove(output); err != nil {
+		t.Fatal(err)
+	}
+	if err := unblock(p.config); err != nil {
 		t.Error(err)
+	}
+}
+
+// Something can kill gruntled and OpenTofu at the same time. Nothing but the block is left then.
+func TestBlockOfKilledRun(t *testing.T) {
+	p := newProject(t, succeed)
+	dir := p.config.Repo
+	if err := block.Add(p.config.State, block.Block{RunID: "killed", Unit: "dns", Dir: dir}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Apply(t.Context(), p.config, quick, func(Attempt) {}); !errors.Is(err, ErrBlocked) || p.applies(t) != 0 {
+		t.Errorf("got error %v after %d applies", err, p.applies(t))
+	}
+	if err := unblock(p.config); err != nil {
+		t.Error(err)
+	}
+	if outcome, err := Apply(t.Context(), p.config, quick, func(Attempt) {}); err != nil || outcome.Status != store.Succeeded {
+		t.Errorf("got outcome %+v and error %v after gruntled unblock", outcome, err)
+	}
+}
+
+// Each block has its own checkout. One that isn't resolved keeps applies from starting.
+func TestUnblockChecksEveryBlock(t *testing.T) {
+	p := newProject(t, succeed)
+	other := t.TempDir()
+	file := filepath.Join(other, "errored.tfstate")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{other, p.config.Repo} {
+		if err := block.Add(p.config.State, block.Block{Dir: dir}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := unblock(p.config); !errors.As(err, new(*StillUnsavedError)) {
+		t.Errorf("got error %v although a checkout has unsaved state", err)
+	}
+	if err := os.Remove(file); err != nil {
+		t.Fatal(err)
+	}
+
+	running, err := block.Prepare(p.config.State, block.Block{Unit: "dns", Dir: other})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := running.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if err := unblock(p.config); err == nil || !strings.Contains(err.Error(), "still running") {
+		t.Errorf("got error %v during an apply", err)
+	}
+	if err := running.Finish(true, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := unblock(p.config); err != nil {
+		t.Error(err)
+	}
+}
+
+// In the server's container nothing says where its state is.
+func TestUnblockLooksWhereTheServerDoes(t *testing.T) {
+	p := newProject(t, succeed)
+	p.config.serverState = t.TempDir()
+	if err := block.Add(p.config.serverState, block.Block{Dir: t.TempDir()}); err != nil {
+		t.Fatal(err)
+	}
+	p.config.Repo = filepath.Join(t.TempDir(), "no-project-here")
+	looked, err := Unblock(p.config)
+	if err != nil || !slices.Equal(looked, []string{p.config.State, p.config.serverState}) {
+		t.Errorf("looked in %q and got error %v", looked, err)
+	}
+	if err := unblock(p.config); !errors.Is(err, ErrNotBlocked) {
+		t.Errorf("got error %v, want one that says that nothing is blocked", err)
+	}
+}
+
+// The first attempt can leave files that aren't committed. The commit is still the same.
+func TestEveryAttemptHasTheCommit(t *testing.T) {
+	p := newProject(t, `touch leftover; `+fail)
+	git := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", p.config.Repo, "-c", "user.name=a", "-c", "user.email=a@localhost"}, args...)...)
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%v: %s", err, output)
+		}
+	}
+	git("init", "--quiet")
+	git("add", ".")
+	git("commit", "--quiet", "--message=test")
+	var commits []string
+	_, _ = Apply(t.Context(), p.config, quick, func(a Attempt) { commits = append(commits, a.Outcome.Summary.Commit) })
+	if len(commits) != 3 || commits[0] == "" || commits[1] != commits[0] || commits[2] != commits[0] {
+		t.Errorf("got commits %q", commits)
 	}
 }
 
@@ -286,32 +419,8 @@ func TestBlockThatCannotBeSaved(t *testing.T) {
 	if _, err := Execute(t.Context(), p.config, result.KindApply); !errors.Is(err, ErrBlocked) || p.applies(t) != 1 {
 		t.Errorf("got error %v after %d applies", err, p.applies(t))
 	}
-	if err := Unblock(p.config); err == nil || errors.Is(err, ErrNotBlocked) {
+	if err := unblock(p.config); err == nil || errors.Is(err, ErrNotBlocked) {
 		t.Errorf("got error %v", err)
-	}
-}
-
-// OpenTofu prints a state that it can't save anywhere, so the log can be the only copy.
-func TestLogWithStateIsKept(t *testing.T) {
-	for _, unsaved := range []bool{true, false} {
-		mark := ""
-		if unsaved {
-			mark = `mkdir -p "$out/dns"; touch "$out/dns/tfplan.tfplan.unsaved"; `
-		}
-		p := newProject(t, fail+`; `+mark+`echo THE-STATE; rm -r "$TEST_RESULTS/runs"; touch "$TEST_RESULTS/runs"`)
-		t.Setenv("TEST_RESULTS", p.config.Results)
-		if _, err := Execute(t.Context(), p.config, result.KindApply); err == nil {
-			t.Error("got no error although the log couldn't be saved")
-		}
-		logs, _ := filepath.Glob(filepath.Join(p.config.Scratch, "*", "log.txt"))
-		if (len(logs) == 1) != unsaved {
-			t.Errorf("got logs %q, unsaved state: %t", logs, unsaved)
-		}
-		if unsaved && len(logs) == 1 {
-			if text, err := os.ReadFile(logs[0]); err != nil || !strings.Contains(string(text), "THE-STATE") {
-				t.Errorf("got log %q and error %v", text, err)
-			}
-		}
 	}
 }
 
@@ -321,18 +430,18 @@ func TestUnblockNeedsTheCheckout(t *testing.T) {
 	elsewhere := p.config
 	elsewhere.Repo = t.TempDir()
 	// The block says where to look, so this works from anywhere.
-	if err := Unblock(elsewhere); !errors.As(err, new(*StillUnsavedError)) {
+	if err := unblock(elsewhere); !errors.As(err, new(*StillUnsavedError)) {
 		t.Errorf("got error %v in another directory", err)
 	}
 	if err := os.Rename(p.config.Repo, p.config.Repo+"-moved"); err != nil {
 		t.Fatal(err)
 	}
-	if err := Unblock(elsewhere); err == nil {
+	if err := unblock(elsewhere); err == nil {
 		t.Error("it cleared the block although it couldn't look into the checkout")
 	}
 	elsewhere.Repo = filepath.Join(elsewhere.Repo, "missing")
 	elsewhere.State = t.TempDir()
-	if err := Unblock(elsewhere); err == nil || errors.Is(err, ErrNotBlocked) {
+	if err := unblock(elsewhere); err == nil || errors.Is(err, ErrNotBlocked) {
 		t.Errorf("got error %v without a project", err)
 	}
 }

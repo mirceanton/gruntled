@@ -35,6 +35,8 @@ func (r *planRun) attempts(t *testing.T) []string {
 	return attempts
 }
 
+const lookedInDefault = "Looked for blocks in the default state directory, because GRUNTLED_STATE_DIR isn't set\n"
+
 // unblock runs gruntled unblock and checks its exit code. Its output must not name files.
 func unblock(t *testing.T, project string, wantExit int) string {
 	t.Helper()
@@ -99,7 +101,7 @@ func TestApplyIsRetried(t *testing.T) {
 	if got, want := run.stderr.String(), "gruntled: attempt 1 of 3 failed, the next one starts in 2s\n"; got != want {
 		t.Errorf("printed %q, want %q", got, want)
 	}
-	if got := unblock(t, project, 0); got != "Applies aren't blocked.\n" {
+	if got := unblock(t, project, 0); got != lookedInDefault+"Applies aren't blocked.\n" {
 		t.Errorf("gruntled unblock printed %q", got)
 	}
 }
@@ -159,7 +161,7 @@ func TestUnsavedStateBlocksApplies(t *testing.T) {
 	}
 
 	checkBlocked(t, project)
-	if got := unblock(t, project, 1); !strings.Contains(got, "an errored.tfstate still exists") {
+	if got := unblock(t, project, 1); !strings.Contains(got, "there is still a file with an unsaved state") {
 		t.Errorf("gruntled unblock printed %q", got)
 	}
 	files := recoveryFiles(t, project)
@@ -170,17 +172,21 @@ func TestUnsavedStateBlocksApplies(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkBlocked(t, project)
-	if got := unblock(t, project, 0); got != "Applies can start again.\n" {
+	if got := unblock(t, project, 0); got != lookedInDefault+"Applies can start again.\n" {
 		t.Errorf("gruntled unblock printed %q", got)
 	}
 	apply(t, project, 0)
 }
 
+// askForApproval does what OpenTofu does before it changes anything.
+const askForApproval = `printf "Only 'yes' will be accepted to approve.\n\n  Enter a value: "; read answer; [ "$answer" = yes ] || exit 1; `
+
 // Whatever killed OpenTofu, it had no chance to save its state or to leave a recovery file.
 func TestKilledOpenTofuBlocksApplies(t *testing.T) {
 	t.Parallel()
 	project := appliedProject(t)
-	run := apply(t, project, 1, "GRUNTLED_RETRY_MAX_ATTEMPTS=3", replaceCommand(t, "tofu", `[ "$1" = apply ] && grep -q hello main.tf`, "kill -9 $$"))
+	run := apply(t, project, 1, "GRUNTLED_RETRY_MAX_ATTEMPTS=3", replaceCommand(t, "tofu", `[ "$1" = apply ] && grep -q hello main.tf`,
+		askForApproval+"kill -9 $$"))
 	run.checkStatuses(t, map[string]string{"standalone": "failed", "network": "applied"})
 	run.checkError(t, "standalone", "may not have been saved")
 	if got := run.stderr.String(); !strings.HasPrefix(got, "gruntled: a state may not have been saved, ") || len(run.attempts(t)) != 1 {
@@ -210,4 +216,74 @@ func TestPlanKeepsUnsavedState(t *testing.T) {
 		t.Errorf("got recovery files %q, want one", files)
 	}
 	checkBlocked(t, project)
+}
+
+// If the disk with the checkout is full, OpenTofu leaves an empty errored.tfstate and prints the state. The space for that is
+// reserved.
+func TestUnsavedStateOnFullDisk(t *testing.T) {
+	t.Parallel()
+	project := "/small/project"
+	if _, err := os.Stat("/small"); err != nil {
+		t.Fatal("this test needs a small volume, see test/level1.sh: ", err)
+	}
+	unit := filepath.Join(project, "infrastructure", "unit")
+	if err := os.MkdirAll(unit, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(project) })
+	for name, text := range map[string]string{
+		"terragrunt.hcl": "",
+		"main.tf": `terraform {
+  backend "local" {
+    path = "` + project + `/state/terraform.tfstate"
+  }
+}
+resource "terraform_data" "a" {
+  input = "` + marker + `"
+  provisioner "local-exec" {
+    command = "dd if=/dev/zero of=` + project + `/filler bs=4k 2>/dev/null; true"
+  }
+}
+`,
+	} {
+		if err := os.WriteFile(filepath.Join(unit, name), []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run := apply(t, project, 1, "GRUNTLED_RETRY_MAX_ATTEMPTS=3")
+	if err := os.Remove(filepath.Join(project, "filler")); err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range recoveryFiles(t, project) {
+		if text := readFile(t, file); text != "" {
+			t.Errorf("%s has %d bytes, so this doesn't test an empty file", file, len(text))
+		}
+		run.checkError(t, "unit", "The file "+file+" is empty or damaged")
+		if err := os.Remove(file); err != nil {
+			t.Fatal(err)
+		}
+	}
+	printed, err := filepath.Glob(filepath.Join(project, "infrastructure/.gruntled/blocked/*.stderr"))
+	if err != nil || len(printed) != 1 {
+		t.Fatalf("got outputs %q and error %v, want one", printed, err)
+	}
+	run.checkError(t, "unit", printed[0])
+	checkBlocked(t, project)
+	unblock(t, project, 1)
+
+	// These are the steps in README.md.
+	shell(t, unit, `
+		grep '^{' "$printed" >"$dir/terraform.tfstate"
+		(cd "$dir" && TF_WORKSPACE= tofu state pull >recovered.tfstate)
+		[ "$(jq .serial "$dir/recovered.tfstate")" -gt 0 ]
+		TF_WORKSPACE= terragrunt state push "$dir/recovered.tfstate"
+	`, "printed="+printed[0], "dir="+t.TempDir(), "TF_WORKSPACE=other")
+	if err := os.Remove(printed[0]); err != nil {
+		t.Fatal(err)
+	}
+	unblock(t, project, 0)
+	if state := pullState(t, project, "unit"); !strings.Contains(state, marker) {
+		t.Errorf("the state lacks the resource:\n%s", state)
+	}
+	apply(t, project, 0)
 }

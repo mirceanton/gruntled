@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 const s3Endpoint = "http://rustfs:9000"
@@ -204,7 +205,7 @@ func TestStorageFailsDuringApply(t *testing.T) {
 	recovered := t.TempDir()
 	shell(t, database, `
 		cp "$file" "$dir/terraform.tfstate"
-		(cd "$dir" && tofu state pull >recovered.tfstate)
+		(cd "$dir" && TF_WORKSPACE= tofu state pull >recovered.tfstate)
 		terragrunt state pull >"$dir/stored.tfstate"
 		serial() { grep -oE '"serial": *[0-9]+' "$1" | grep -oE '[0-9]+'; }
 		lineage() { grep -oE '"lineage": *"[^"]*"' "$1"; }
@@ -232,6 +233,62 @@ func TestStorageFailsDuringApply(t *testing.T) {
 	if after := pullState(t, project, "database"); after != before {
 		t.Errorf("the next apply changed the state, before:\n%s\nafter:\n%s", before, after)
 	}
+}
+
+// The first apply can't save the state of database, but it can still release the lock that the second one waits for. The second
+// one started when nothing was blocked, and still must not create the resource again.
+func TestUnsavedStateWhileAnotherApplyWaits(t *testing.T) {
+	t.Parallel()
+	project := appliedProject(t)
+	target, err := url.Parse(s3Endpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	storage := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/database/terraform.tfstate") {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		proxy.ServeHTTP(w, r)
+	}))
+	t.Cleanup(storage.Close)
+	edit(t, filepath.Join(project, "backend.hcl"), s3Endpoint, storage.URL)
+	applyScenario(t, "slow-apply", project)
+	finish, created := filepath.Join(t.TempDir(), "finish"), filepath.Join(t.TempDir(), "created")
+	edit(t, filepath.Join(project, "infrastructure/database/main.tf"), "while :;", "echo x >>"+created+"; while ! [ -e "+finish+" ];")
+
+	first := startSlowApply(t, project)
+	second := newRun(t, "apply", project)
+	second.start(t)
+	for deadline := time.Now().Add(patience); ; time.Sleep(100 * time.Millisecond) {
+		// Only the second one has to wait for a lock.
+		if exec.Command("grep", "-rq", "Acquiring state lock", filepath.Join(project, "infrastructure/.gruntled/blocked")).Run() == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the second apply never waited for the lock")
+		}
+	}
+	if err := os.WriteFile(finish, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = first.cmd.Wait()
+	_ = second.cmd.Wait()
+	if len(recoveryFiles(t, project)) != 1 {
+		t.Errorf("got recovery files %q, want one", recoveryFiles(t, project))
+	}
+	if got := readFile(t, created); got != "x\n" {
+		t.Errorf("the resource was created %d times", strings.Count(got, "x"))
+	}
+	for _, run := range []*planRun{first, second} {
+		if exit := run.cmd.ProcessState.ExitCode(); exit != 1 {
+			t.Errorf("exit code %d, want 1", exit)
+		}
+		run.checkStatuses(t, map[string]string{"database": "failed"})
+	}
+	second.checkError(t, "database", "gruntled refused to apply this")
+	checkBlocked(t, project)
 }
 
 // encryption returns a TF_ENCRYPTION value that encrypts state and saved plans, and refuses unencrypted ones.

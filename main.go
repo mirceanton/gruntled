@@ -2,6 +2,7 @@
 package main
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"errors"
@@ -152,13 +153,13 @@ func execute(ctx context.Context, w io.Writer, kind result.Kind, full bool, appl
 	var printErr error
 	outcome, err := run.Apply(ctx, config, retry, func(attempt run.Attempt) {
 		applying.Store(false)
-		// Problems with the output change nothing about the next attempt.
-		printErr = errors.Join(printErr, printOutcome(w, attempt.Outcome, full))
+		// The exit code is only about the last attempt, and so is a problem with the output.
+		printErr = printOutcome(w, attempt.Outcome, full)
 		if attempt.Wait == 0 {
 			return
 		}
-		if attempt.Err != nil {
-			fmt.Fprintln(os.Stderr, "gruntled:", attempt.Err)
+		if err := errors.Join(attempt.Err, printErr); err != nil {
+			fmt.Fprintln(os.Stderr, "gruntled:", err)
 		}
 		fmt.Fprintf(os.Stderr, "gruntled: attempt %d of %d failed, the next one starts in %s\n", attempt.Number, retry.Attempts, attempt.Wait)
 	})
@@ -170,14 +171,17 @@ func printOutcome(w io.Writer, outcome *run.Outcome, full bool) error {
 	if outcome == nil {
 		return nil
 	}
-	if outcome.MayBeUnsaved {
+	if outcome.Unsaved.Possible {
 		// Whatever happens to the rest of the output, nobody may miss this.
 		problem := "a state may not have been saved, the private errors and the log of run %s say more"
-		if len(outcome.Unsaved) > 0 {
+		if len(outcome.Unsaved.Files) > 0 {
 			problem = "a state couldn't be saved, the private log of run %s says where it is"
 		}
-		defer fmt.Fprintf(os.Stderr, "gruntled: "+problem+". Nothing can be applied until you recover it and run gruntled unblock\n",
-			outcome.Summary.RunID)
+		what := "Nothing can be applied until you recover it and run gruntled unblock"
+		if !outcome.Unsaved.Recorded {
+			what = "gruntled couldn't record this, so it may not stop the next apply: apply nothing until you have recovered it"
+		}
+		defer fmt.Fprintf(os.Stderr, "gruntled: "+problem+". "+what+"\n", outcome.Summary.RunID)
 	}
 	if full {
 		printPrivate(w, outcome.Units)
@@ -204,14 +208,25 @@ func printOutcome(w io.Writer, outcome *run.Outcome, full bool) error {
 	return nil
 }
 
-// unblock lets applies start again once every state is recovered. The files that are left are only listed if full is set.
+// unblock lets applies start again once every state is recovered. Paths are only printed if full is set.
 func unblock(w io.Writer, full bool) error {
 	config, err := run.ConfigFromEnv(".")
 	if err != nil {
 		return err
 	}
-	err = run.Unblock(config)
+	looked, err := run.Unblock(config)
+	if len(looked) > 0 {
+		where := "the default state directory, because GRUNTLED_STATE_DIR isn't set"
+		if os.Getenv("GRUNTLED_STATE_DIR") != "" {
+			where = "the directory in GRUNTLED_STATE_DIR"
+		}
+		if full {
+			where += ": " + strings.Join(looked, " and ")
+		}
+		fmt.Fprintf(w, "Looked for blocks in %s\n", where)
+	}
 	var left *run.StillUnsavedError
+	var unresolvable *run.UnresolvableError
 	switch {
 	case errors.Is(err, run.ErrNotBlocked):
 		fmt.Fprintln(w, "Applies aren't blocked.")
@@ -221,6 +236,11 @@ func unblock(w io.Writer, full bool) error {
 			fmt.Fprintf(w, "States that nobody has recovered yet:\n%s\n", strings.Join(left.Files, "\n"))
 		}
 		return fmt.Errorf("%w. Recover the state, delete the file and try again", err)
+	case errors.As(err, &unresolvable):
+		if full {
+			fmt.Fprintf(w, "The record of the block is %s\n", unresolvable.File)
+		}
+		return fmt.Errorf("%w. If that can't be fixed, make sure that every state is saved, then delete the record by hand", err)
 	case err != nil:
 		return err
 	}
@@ -255,7 +275,9 @@ func printLogEnd(w io.Writer, file string) error {
 // printSummary writes a table of the results, what a drift check found and the risk level. It takes only the public
 // summary, because it also runs in public CI.
 func printSummary(w io.Writer, summary result.PublicSummary) error {
-	table := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	// A tabwriter can panic if its output fails only for a while.
+	var text bytes.Buffer
+	table := tabwriter.NewWriter(&text, 0, 0, 2, ' ', 0)
 	if summary.Kind == result.KindApply {
 		fmt.Fprintln(table, "\t\tPLANNED")
 	}
@@ -277,5 +299,9 @@ func printSummary(w io.Writer, summary result.PublicSummary) error {
 		fmt.Fprintf(table, "Result: %s\n", summary.Result)
 	}
 	fmt.Fprintf(table, "Risk: %s\n", summary.Risk)
-	return table.Flush()
+	if err := table.Flush(); err != nil {
+		return err
+	}
+	_, err := w.Write(text.Bytes())
+	return err
 }

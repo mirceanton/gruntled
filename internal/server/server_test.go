@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mirceanton/gruntled/internal/block"
 	"github.com/mirceanton/gruntled/internal/disk"
 	"github.com/mirceanton/gruntled/internal/server"
 	"github.com/mirceanton/gruntled/internal/store"
@@ -621,6 +622,54 @@ func TestDownloadsDoNotBuildUp(t *testing.T) {
 		if exists(cache) {
 			t.Error("downloads were left behind")
 		}
+	}
+}
+
+// A plan's hook can apply something. The next checkout replaces that of the plan, so a state in it must be moved first.
+func TestUnsavedStateOfAPlanIsKept(t *testing.T) {
+	e := setUp(t)
+	stop := e.start(t)
+	e.check(t, e.open(t, 1))
+	stop()
+	write(t, filepath.Join(e.work, "plan", "infrastructure", "network", "errored.tfstate"), "the state")
+	second := e.open(t, 2)
+	stop = e.start(t)
+	if check := e.check(t, second); check.Conclusion != "success" {
+		t.Errorf("got check %+v", check)
+	}
+	stop()
+	kept, err := filepath.Glob(filepath.Join(e.work, "unsaved-*", "infrastructure", "network", "errored.tfstate"))
+	if err != nil || len(kept) != 1 {
+		t.Fatalf("got files %q and error %v, want one", kept, err)
+	}
+	if text, err := os.ReadFile(kept[0]); err != nil || string(text) != "the state" {
+		t.Errorf("got state %q and error %v", text, err)
+	}
+	blocks, err := block.List(filepath.Join(filepath.Dir(e.work), "state"))
+	if err != nil || len(blocks) != 1 || !strings.HasPrefix(kept[0], blocks[0].Dir+"/") {
+		t.Errorf("got blocks %+v and error %v", blocks, err)
+	}
+	if !strings.Contains(e.log.String(), "applies are blocked") {
+		t.Error("the log doesn't say that applies are blocked")
+	}
+}
+
+// Nothing is lost with a file that is committed, so it only fails the pull request.
+func TestCommittedUnsavedState(t *testing.T) {
+	e := setUp(t)
+	e.github.Checkout(t, "feature")
+	write(t, filepath.Join(e.github.Work, "infrastructure", "network", "errored.tfstate"), "{}")
+	commit := e.github.Push(t)
+	e.github.SetPullRequest(1, commit)
+	e.start(t)
+	if check := e.check(t, commit); check.Conclusion != "failure" {
+		t.Errorf("got check %+v", check)
+	}
+	if blocks, err := block.List(filepath.Join(filepath.Dir(e.work), "state")); err != nil || len(blocks) != 0 {
+		t.Errorf("got blocks %+v and error %v", blocks, err)
+	}
+	if exists(filepath.Join(e.work, "plan")) {
+		t.Error("the checkout is still there, so its state would look like one that a plan left")
 	}
 }
 

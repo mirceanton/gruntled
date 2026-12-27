@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"math"
 	"os"
@@ -16,6 +17,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/mirceanton/gruntled/internal/block"
+	"github.com/mirceanton/gruntled/internal/disk"
 	"github.com/mirceanton/gruntled/internal/forge"
 	"github.com/mirceanton/gruntled/internal/git"
 	"github.com/mirceanton/gruntled/internal/process"
@@ -402,6 +405,10 @@ func (s *server) plan(ctx context.Context, pr store.PullRequest) error {
 		}
 	}
 
+	if err := s.keepUnsavedState(); err != nil {
+		s.retries.postpone(pr, false)
+		return err
+	}
 	err = git.CheckOutMerged(limited, repo, config.Repo, s.config.branch, pr.Head)
 	var unusable *git.UnusableError
 	switch {
@@ -417,6 +424,15 @@ func (s *server) plan(ctx context.Context, pr store.PullRequest) error {
 		return reason.Wrap("GRUNTLED_BRANCH can't be checked out", err)
 	default:
 		return s.failAttempt(ctx, pr, config, reason.Wrap("the merged commit could not be checked out", err))
+	}
+
+	switch files, err := terragrunt.UnsavedState(config.Repo); {
+	case err != nil:
+		return s.failAttempt(ctx, pr, config, reason.Wrap("the merged commit can't be searched for an errored.tfstate", err))
+	case len(files) > 0:
+		// It is committed, so deleting the checkout loses nothing. Left there, it would look like one that a plan left.
+		return errors.Join(reason.New("the commit contains an errored.tfstate"), disk.RemoveAll(config.Repo),
+			run.Fail(ctx, config, result.KindPlan, fmt.Sprintf("Recover the states in these files and remove them from the commit: %q", files)))
 	}
 
 	var excused error
@@ -436,6 +452,30 @@ func (s *server) plan(ctx context.Context, pr store.PullRequest) error {
 		s.retries.postpone(pr, excused != nil)
 	}
 	return err
+}
+
+// keepUnsavedState moves the last plan's checkout out of the way if it holds a state that couldn't be saved, or may hold one,
+// because the next checkout replaces it. A plan saves no state itself, but a hook in it can apply something.
+func (s *server) keepUnsavedState() error {
+	checkout := s.config.run.Repo
+	if _, err := os.Lstat(checkout); errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	files, err := terragrunt.UnsavedState(checkout)
+	if err == nil && len(files) == 0 {
+		return nil
+	}
+	kept := filepath.Join(s.config.workDir, "unsaved-"+time.Now().UTC().Format("20060102T150405.000000000Z"))
+	// The block comes first. If the server is killed in between, the state is still found the next time.
+	if err := block.Add(s.config.stateDir, block.Block{Dir: kept}); err != nil {
+		return reason.Wrap("a plan's hook left a state that isn't saved, and applies can't be blocked because of it", err)
+	}
+	if err := os.Rename(checkout, kept); err != nil {
+		return reason.Wrap("a plan's hook left a state that isn't saved, and its checkout can't be moved out of the way", err)
+	}
+	s.report("a plan's hook may have left a state that isn't saved, so applies are blocked",
+		reason.Wrap("a state must be recovered", errors.Join(err, fmt.Errorf("the checkout is now in %s: %q", kept, files))))
+	return nil
 }
 
 // excuse returns why a plan may have failed for a reason that has nothing to do with the pull request, or nil.

@@ -62,11 +62,7 @@ func isEmpty(outputs any) bool {
 // checkMocks returns an error if a unit would be applied with a mock value, or if that can't be ruled out. scratch is that
 // of the apply.
 func checkMocks(ctx context.Context, scratch, unit string) error {
-	var project applyContext
-	data, err := os.ReadFile(filepath.Join(scratch, contextFile))
-	if err == nil {
-		err = json.Unmarshal(data, &project)
-	}
+	project, err := readApplyContext(scratch)
 	if err != nil {
 		return err
 	}

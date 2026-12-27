@@ -286,8 +286,11 @@ func createDownloadDir(dir, prefix string) (string, error) {
 
 func removeDownloadDir(path string) error {
 	err := disk.RemoveAll(path)
-	// This fails if the directory wasn't there only for gruntled.
-	_ = os.Remove(filepath.Dir(path))
+	// This fails if the directory wasn't there only for gruntled. A link to another place never was.
+	parent := filepath.Dir(path)
+	if info, statErr := os.Lstat(parent); statErr == nil && info.IsDir() {
+		_ = os.Remove(parent)
+	}
 	return err
 }
 

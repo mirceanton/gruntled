@@ -22,8 +22,12 @@ type Config struct {
 	Repo, WorkingDir string
 	// Results keeps every run, and Scratch holds files that are deleted when the run ends. Both are absolute.
 	Results, Scratch string
-	// State is the directory of the block that keeps applies from starting, see block. It is absolute.
+	// State is the directory of the blocks that keep applies from starting, see package block. It is absolute.
 	State string
+	// serverState is another such directory, which only Unblock uses. It is empty if State was chosen by the user.
+	serverState string
+	// commit is what is checked out in Repo, or nil if that isn't known yet.
+	commit *string
 	// Attempt counts the attempts of an apply. 0 means the first.
 	Attempt int
 	// PullRequest is what the checkout holds, merged into the branch it targets. It is nil outside the server.
@@ -46,6 +50,8 @@ func start(ctx context.Context, config Config, kind result.Kind) (*store.Run, er
 	if config.PullRequest != nil {
 		// The checkout is a merge that exists nowhere else, so its own commit would mean nothing to anyone.
 		commit = config.PullRequest.Head[:7]
+	} else if config.commit != nil {
+		commit = *config.commit
 	} else {
 		// Terragrunt creates files in the repo, so this must come first.
 		commit = git.Commit(ctx, config.Repo)
@@ -76,11 +82,8 @@ type Outcome struct {
 	Summary result.PublicSummary
 	// Units holds the readable plans and errors. It is private.
 	Units []terragrunt.Unit
-	// Unsaved holds the files with state that an apply couldn't save, see terragrunt.Applied. It is private.
-	Unsaved []string
-	// MayBeUnsaved is true if not every state of an apply is known to be saved, even if Unsaved is empty. Applies are blocked
-	// then.
-	MayBeUnsaved bool
+	// Unsaved is about the states that an apply may not have saved. Applies are blocked if there are any.
+	Unsaved terragrunt.Unsaved
 	// Dir is where the run was saved, and LogFile is its private log.
 	Dir, LogFile string
 }
@@ -130,7 +133,7 @@ func Execute(ctx context.Context, config Config, kind result.Kind) (*Outcome, er
 		Status:  store.Failed,
 		Summary: result.Summarise(saved.ID, kind, saved.PR(), saved.Commit(), tools, classify(units)),
 		Units:   units,
-		Unsaved: done.Unsaved, MayBeUnsaved: done.MayBeUnsaved,
+		Unsaved: done.Unsaved,
 		Dir:     saved.Dir,
 		LogFile: saved.LogFile(),
 	}
@@ -184,12 +187,7 @@ func runUnits(ctx context.Context, config Config, kind result.Kind, saved *store
 	if err := os.Mkdir(scratch, 0o700); err != nil {
 		return done, tools, err
 	}
-	keep := false
-	defer func() {
-		if !keep {
-			err = errors.Join(err, os.RemoveAll(scratch))
-		}
-	}()
+	defer func() { err = errors.Join(err, os.RemoveAll(scratch)) }()
 
 	log, err := os.Create(filepath.Join(scratch, "log.txt"))
 	if err != nil {
@@ -205,11 +203,6 @@ func runUnits(ctx context.Context, config Config, kind result.Kind, saved *store
 		text, readErr := os.ReadFile(log.Name())
 		if readErr == nil {
 			readErr = saved.SaveLog(text)
-		}
-		if readErr != nil && done.MayBeUnsaved {
-			// OpenTofu prints a state that it can't save anywhere else.
-			keep = true
-			readErr = fmt.Errorf("the private log can hold the only copy of a state, so it stays in the scratch directory: %w", readErr)
 		}
 		if err != nil && readErr == nil {
 			err = fmt.Errorf("%w (details are in the private log of run %s)", err, saved.ID)
@@ -245,10 +238,13 @@ func runUnits(ctx context.Context, config Config, kind result.Kind, saved *store
 	if config.Applying != nil {
 		config.Applying()
 	}
-	done, err = terragrunt.ApplyAll(ctx, dir, config.Env, scratch, missing, units, log)
-	if done.MayBeUnsaved {
-		// This comes before anything else that could fail or be interrupted.
-		err = errors.Join(err, block(config, dir, saved.ID, done, log))
+	blocks := terragrunt.Blocks{State: config.State, RunID: saved.ID}
+	done, err = terragrunt.ApplyAll(ctx, dir, config.Env, scratch, blocks, missing, units, log)
+	if done.Unsaved.Possible && !done.Unsaved.Recorded {
+		// The stand-in records what it applies, but a hook of the plan or something else can have left a state too.
+		problem := addBlock(config, dir, saved.ID, log)
+		done.Unsaved.Recorded = problem == nil
+		err = errors.Join(err, problem)
 	}
 	return done, tools, err
 }

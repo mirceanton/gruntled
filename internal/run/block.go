@@ -8,15 +8,14 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"time"
 
-	"github.com/mirceanton/gruntled/internal/store"
+	"github.com/mirceanton/gruntled/internal/block"
 	"github.com/mirceanton/gruntled/internal/terragrunt"
 )
 
 // While a state isn't saved, another apply could create its resources a second time. So applies are blocked until someone has
-// recovered it. Two things block: the file blocked.json, and any errored.tfstate in the working directory. The second one also
-// works if gruntled was killed before it could save the first.
+// recovered it. Two things block: a record in the state directory, see package block, and any errored.tfstate in the working
+// directory.
 
 // ErrBlocked means that an apply didn't start, because an earlier one couldn't save a state or may not have saved it.
 var ErrBlocked = errors.New("applies are blocked, because an earlier one may not have saved a state. Recover it, then run gruntled unblock")
@@ -26,49 +25,68 @@ var ErrNotBlocked = errors.New("applies aren't blocked")
 
 // StillUnsavedError means that applies stay blocked, because there are still states that nobody has recovered.
 type StillUnsavedError struct {
-	// Files is private.
+	// Files is private. Each is an errored.tfstate, or output of OpenTofu with a printed state.
 	Files []string
 }
 
 func (e *StillUnsavedError) Error() string {
-	return "applies stay blocked, because an errored.tfstate still exists"
+	return "applies stay blocked, because there is still a file with an unsaved state"
 }
+
+// UnresolvableError means that applies stay blocked, and that only deleting a file by hand can change that.
+type UnresolvableError struct {
+	// File is private.
+	File   string
+	reason string
+}
+
+func (e *UnresolvableError) Error() string { return "applies stay blocked, because " + e.reason }
 
 // checkBlock returns ErrBlocked unless an apply may start. dir is where Terragrunt runs. log is private.
 func checkBlock(config Config, dir, runID string, log io.Writer) error {
-	switch block, err := store.ReadBlock(config.State); {
-	case err != nil:
-		fmt.Fprintf(log, "Nobody knows whether applies are blocked, because of the file blocked.json in %s\n", config.State)
+	blocks, err := block.List(config.State)
+	if err != nil {
+		fmt.Fprintf(log, "Nobody knows whether applies are blocked, because of the state directory %s\n", config.State)
+		if damaged := new(block.DamagedError); errors.As(err, &damaged) {
+			fmt.Fprintf(log, "The damaged file is %s\n", damaged.File)
+		}
 		return fmt.Errorf("%w: %w", ErrBlocked, err)
-	case block != nil:
-		fmt.Fprintf(log, "Applies are blocked since run %s. Recover these states and run gruntled unblock.\nUnits: %q\nFiles: %q\n",
-			block.RunID, block.Units, block.Files)
+	}
+	// Another apply that is still running can yet save its state.
+	blocks = slices.DeleteFunc(blocks, func(b block.Block) bool { return b.Running })
+	if len(blocks) > 0 {
+		for _, b := range blocks {
+			fmt.Fprintf(log, "Applies are blocked since run %s. Recover the state and run gruntled unblock.\n"+
+				"Unit: %q\nWorking directory: %s\nWhat OpenTofu printed, if the files exist: %q\nRecord: %s\n", b.RunID, b.Unit, b.Dir, b.Outputs(), b.File())
+			// It is blocked in any case, so this is only for the reader.
+			if files, _ := terragrunt.UnsavedState(b.Dir); len(files) > 0 {
+				fmt.Fprintf(log, "Files with a state: %q\n", files)
+			}
+		}
 		return ErrBlocked
 	}
 	files, err := terragrunt.UnsavedState(dir)
 	if len(files) > 0 {
 		fmt.Fprintf(log, "An earlier apply couldn't save a state. Recover these files and run gruntled unblock.\nFiles: %q\n", files)
 		// The file alone blocks too, but it could be deleted before anyone has looked at it.
-		return errors.Join(ErrBlocked, block(config, dir, runID, terragrunt.Applied{Unsaved: files}, log))
+		return errors.Join(ErrBlocked, addBlock(config, dir, runID, log))
 	}
 	if err != nil {
 		fmt.Fprintln(log, err)
 		return errors.New("can't tell whether an earlier apply saved every state")
 	}
+	if err := block.Clean(config.State); err != nil {
+		fmt.Fprintln(log, err)
+		return errors.New("can't delete what an apply that was killed left in the state directory")
+	}
 	return nil
 }
 
-// block keeps applies from starting until Unblock is called. dir is where Terragrunt ran. log is private.
-func block(config Config, dir, runID string, applied terragrunt.Applied, log io.Writer) error {
+// addBlock keeps applies from starting until Unblock is called. dir is where Terragrunt ran. log is private.
+func addBlock(config Config, dir, runID string, log io.Writer) error {
 	dir, err := filepath.Abs(dir)
 	if err == nil {
-		var units []string
-		for _, unit := range applied.Units {
-			if unit.Unsaved {
-				units = append(units, unit.Name)
-			}
-		}
-		err = store.SaveBlock(config.State, store.Block{Since: time.Now(), RunID: runID, Units: units, Dir: dir, Files: applied.Unsaved})
+		err = block.Add(config.State, block.Block{RunID: runID, Dir: dir})
 	}
 	if err != nil {
 		fmt.Fprintln(log, err)
@@ -77,56 +95,85 @@ func block(config Config, dir, runID string, applied terragrunt.Applied, log io.
 	return nil
 }
 
-// Unblock lets applies start again. It refuses with StillUnsavedError as long as any errored.tfstate is left, and with
-// another error if it can't tell.
-func Unblock(config Config) error {
-	saved, err := store.ReadBlock(config.State)
-	if err != nil {
-		return fmt.Errorf("applies stay blocked: %w", err)
-	}
+// Unblock lets applies start again, and returns the directories where it looked for blocks. It refuses with
+// StillUnsavedError as long as any state is left, and with another error if it can't tell. It only clears the blocks that it
+// has checked, not one that was added in the meantime.
+func Unblock(config Config) (looked []string, err error) {
 	dir, err := filepath.Abs(filepath.Join(config.Repo, config.WorkingDir))
 	if err != nil {
-		return err
+		return nil, err
 	}
+	looked = []string{config.State}
+	if config.serverState != "" {
+		// In the server's container, its blocks are the ones that matter.
+		if _, err := os.Stat(config.serverState); err == nil {
+			looked = append(looked, config.serverState)
+		}
+	}
+	var blocks []block.Block
+	// A container can see the same checkout under another path. Then the block is in it, unless it is kept elsewhere.
+	inside := make(map[string]bool)
+	for _, state := range looked {
+		found, err := block.List(state)
+		if damaged := new(block.DamagedError); errors.As(err, &damaged) {
+			return looked, &UnresolvableError{damaged.File, err.Error()}
+		}
+		if err != nil {
+			return looked, errors.New("applies stay blocked, because the state directory can't be read")
+		}
+		for _, b := range found {
+			inside[b.File()] = state == ownState(dir)
+		}
+		blocks = append(blocks, found...)
+	}
+	if slices.ContainsFunc(blocks, func(b block.Block) bool { return b.Running }) {
+		return looked, errors.New("an apply is still running, so nobody knows whether it can save its state. Try again when it has ended")
+	}
+
 	dirs := []string{dir}
-	if saved != nil && saved.Dir != dir {
-		dirs = append(dirs, saved.Dir)
+	for _, b := range blocks {
+		dirs = append(dirs, b.Dir)
 	}
+	slices.Sort(dirs)
 	var files []string
 	searched := make(map[string]bool)
-	for _, dir := range dirs {
+	for _, dir := range slices.Compact(dirs) {
 		if _, err := os.Stat(dir); errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
 		found, err := terragrunt.UnsavedState(dir)
 		if err != nil && len(found) == 0 {
-			return errors.New("applies stay blocked, because not every directory can be searched for an errored.tfstate")
+			return looked, errors.New("applies stay blocked, because not every directory can be searched for an errored.tfstate")
 		}
 		files = append(files, found...)
 		searched[dir] = true
 	}
-	if saved != nil {
-		for _, file := range saved.Files {
-			// If it can't tell, the file counts as there.
-			if _, err := os.Lstat(file); !errors.Is(err, fs.ErrNotExist) && !slices.Contains(files, file) {
-				files = append(files, file)
-			}
+	for _, b := range blocks {
+		printed, err := b.PrintedState()
+		if err != nil {
+			return looked, errors.New("applies stay blocked, because it can't be read what OpenTofu printed")
+		}
+		files = append(files, printed...)
+	}
+	if len(files) > 0 {
+		slices.Sort(files)
+		return looked, &StillUnsavedError{slices.Compact(files)}
+	}
+	if len(blocks) == 0 {
+		if !searched[dir] && len(looked) == 1 {
+			return looked, fmt.Errorf("there is no directory %s here, so nobody knows whether applies are blocked", config.WorkingDir)
+		}
+		return looked, ErrNotBlocked
+	}
+	for _, b := range blocks {
+		if !searched[b.Dir] && (!inside[b.File()] || !searched[dir]) {
+			return looked, &UnresolvableError{b.File(), "the checkout with the unsaved state isn't here. Run this where the apply ran"}
 		}
 	}
-	// A container can see the same checkout under another path. Then the block is in it, unless it is kept elsewhere.
-	inside := searched[dir] && config.State == terragrunt.CacheDir(dir)
-	switch {
-	case len(files) > 0:
-		return &StillUnsavedError{files}
-	case saved == nil && !searched[dir]:
-		return fmt.Errorf("there is no directory %s here, so nobody knows whether applies are blocked", config.WorkingDir)
-	case saved == nil:
-		return ErrNotBlocked
-	case !searched[saved.Dir] && !inside:
-		return errors.New("applies stay blocked, because the checkout with the unsaved state isn't here. Run this where the apply ran")
+	for _, b := range blocks {
+		if b.Remove() != nil {
+			return looked, errors.New("applies stay blocked, because a record in the state directory can't be deleted")
+		}
 	}
-	if store.ClearBlock(config.State) != nil {
-		return errors.New("applies stay blocked, because blocked.json can't be deleted")
-	}
-	return nil
+	return looked, nil
 }
