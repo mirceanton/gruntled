@@ -33,14 +33,20 @@ Pick a version from the [releases](https://github.com/mirceanton/gruntled/releas
 docker pull ghcr.io/mirceanton/gruntled:<version>
 ```
 
-**Binary**, for macOS (`darwin`) and Linux on `amd64` and `arm64`. It needs Terragrunt and OpenTofu on your `PATH`, ideally
-the versions that the image has:
+**Binary**, for Linux on `amd64` and `arm64`, and for Intel Macs (`darwin_amd64`). It needs Terragrunt and OpenTofu on your
+`PATH`, ideally the versions that the image has:
 
 ```sh
-curl -fLo gruntled https://github.com/mirceanton/gruntled/releases/download/<version>/gruntled_darwin_arm64
+curl -fLo gruntled https://github.com/mirceanton/gruntled/releases/download/<version>/gruntled_linux_amd64
 chmod +x gruntled
 sudo mkdir -p /usr/local/bin
 sudo mv gruntled /usr/local/bin/
+```
+
+On a Mac with Apple silicon, use the image or build the binary with Go, which puts it in `$(go env GOPATH)/bin` by default:
+
+```sh
+go install -ldflags "-X main.version=<version>" github.com/mirceanton/gruntled@<version>
 ```
 
 `gruntled version` shows the versions of gruntled, Terragrunt and OpenTofu.

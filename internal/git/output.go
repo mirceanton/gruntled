@@ -77,7 +77,7 @@ func output(cmd *exec.Cmd) (string, error) {
 func outputTo(cmd *exec.Cmd, stdout io.Writer) error {
 	var stderr start
 	cmd.Stdout, cmd.Stderr = stdout, &stderr
-	if err := process.Run(cmd); err != nil {
+	if err := process.RunExpendable(cmd); err != nil {
 		return fmt.Errorf("git: %w: %s", err, bytes.TrimSpace(stderr.Bytes()))
 	}
 	return nil

@@ -215,6 +215,7 @@ The app needs environment variables, a secrets directory, a persistent volume an
 | Secrets | Read-only directory mount | ExternalSecret mounted as a directory |
 | Single instance | Fixed container name | One replica, `Recreate` |
 | Time to shut down | `stop_grace_period: 15m` | `terminationGracePeriodSeconds: 900` |
+| Restart after a crash | `restart: unless-stopped` | Default |
 | Health checks | `gruntled health serve` and `gruntled health ui` as `--health-cmd` or `healthcheck` | HTTP probes of `/healthz` |
 | UI access | Published on `127.0.0.1`, or behind a proxy with login | OIDC at the ingress, plus a NetworkPolicy |
 
@@ -248,7 +249,8 @@ Pushing a tag such as `v0.1.0` publishes the items below. Only tags of the form 
 
 - `ghcr.io/mirceanton/gruntled:v0.1.0`, for `linux/amd64` and `linux/arm64`. There is no `latest` tag, and a published
   tag is never replaced.
-- A GitHub release with binaries for macOS and Linux on both architectures. They need Terragrunt and OpenTofu on `PATH`.
+- A GitHub release with binaries for Linux on both architectures and for macOS on `amd64`. They need Terragrunt and OpenTofu on
+  `PATH`.
 
 The image for each architecture passes the level 1 tests on a machine of that architecture. Those same images are then
 published, without another build. Pull requests run every step except publishing.
@@ -468,6 +470,20 @@ for a branch that is up to date. If that works, the commit may be to blame, and 
 the server is to blame, and the attempt doesn't count. Rejected credentials and a commit that GitHub doesn't have (yet) never
 count. If an outage ends between the two downloads, an attempt counts by mistake. If one starts there, an attempt that should
 count doesn't. Both are accepted, because the next attempt decides again.
+
+**When memory runs out**, Linux kills the process that uses most. If anything needs memory before that of the first is free, it
+kills the next one. git needs a lot for a large file and starts only small helpers, so the next one was `gruntled` itself. With it
+the container ends, and nothing is planned or applied until something restarts it. So `gruntled` raises the `oom_score_adj` of its
+own git commands, and with it that of their helpers, which makes the kernel kill them first. All of them can be repeated.
+
+This isn't done for anything else:
+
+- **Applies:** OpenTofu, its providers and Terragrunt keep their score, because killing OpenTofu can cost a state. Raising git's can only
+  make it less likely that they are killed.
+- **Plans:** OpenTofu, its providers and Terragrunt each need more than `gruntled`, so the kernel kills them first anyway. A hook in a
+  plan can also apply something.
+
+The container still needs a restart policy, because nothing guarantees that `gruntled` survives.
 
 #### Cleaning up
 
