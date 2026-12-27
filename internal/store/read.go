@@ -327,7 +327,7 @@ func (r *SavedRun) readRecord(now time.Time) (Status, error) {
 	r.RemovedUnits = saved.RemovedUnits
 	switch {
 	case saved.NotPlanned == "":
-	case !slices.Contains([]result.NotPlanned{result.MergeConflict, result.CommittedState, result.GaveUp}, saved.NotPlanned):
+	case !slices.Contains([]result.NotPlanned{result.MergeConflict, result.CommittedState, result.UnsavedState, result.GaveUp}, saved.NotPlanned):
 		return "", undecided("run.json has a reason for not planning that this version of gruntled doesn't know")
 	case saved.Status != Failed || r.Kind != result.KindPlan || r.PR == 0:
 		return "", errors.New("run.json contradicts itself")

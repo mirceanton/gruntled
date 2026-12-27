@@ -187,6 +187,7 @@ func TestNotPlanned(t *testing.T) {
 	}{
 		{store.Failed, result.MergeConflict, store.DidFail, true},
 		{store.Failed, result.CommittedState, store.DidFail, true},
+		{store.Failed, result.UnsavedState, store.DidFail, true},
 		{store.Failed, result.GaveUp, store.DidFail, true},
 		{store.Failed, "new", store.DidFail, false},
 		{store.Succeeded, result.MergeConflict, store.Unknown, false},

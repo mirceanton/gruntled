@@ -222,7 +222,8 @@ Don't delete anything before you have looked at both files and the log.
 `about.txt` next to it says which pull request that was and where the file was. Run the commands above in that directory of a checkout of
 the pull request. An empty file in a directory called `not-kept` stands for files that were too large or too many to keep.
 
-**If nothing printed a state either,** something killed OpenTofu or `gruntled`. Compare the real resources with the stored state,
+**If nothing printed a state either,** something killed OpenTofu or `gruntled`, or OpenTofu couldn't create the file although it says that
+it did. Compare the real resources with the stored state,
 and import or delete what is missing there. Then run `gruntled unblock`.
 
 `gruntled unblock` refuses as long as there is an `errored.tfstate` or a `.stderr` file with a printed state, or with a part of one. On a terminal, it

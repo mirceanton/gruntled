@@ -47,7 +47,7 @@ func configFromEnv(ctx context.Context) (config, error) {
 		branch:         setting("BRANCH", "main"),
 		metricsAddress: metricsAddress(),
 		secretsDir:     setting("SECRETS_DIR", "/secrets"),
-		workDir:        setting("WORK_DIR", "/data/work"),
+		workDir:        setting("WORK_DIR", run.ServerWork),
 		cacheDir:       setting("CACHE_DIR", "/data/cache"),
 		stateDir:       setting("STATE_DIR", run.ServerState),
 	}

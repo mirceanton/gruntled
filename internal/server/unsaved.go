@@ -50,13 +50,21 @@ func (s *server) rememberPlan(pr store.PullRequest) {
 	_ = os.WriteFile(file, []byte(strconv.Itoa(pr.Number)), 0o600)
 }
 
-// lastPlan returns the name of the directory in unsavedDir for the states of the last plan.
-func (s *server) lastPlan() string {
+// lastPlan returns the number of the pull request that the checkout is for, or 0 if nobody knows.
+func (s *server) lastPlan() int {
 	text, _ := os.ReadFile(filepath.Join(s.config.workDir, planFile))
-	if number, err := strconv.Atoi(string(text)); err == nil {
-		return fmt.Sprintf("pr-%d", number)
+	number, _ := strconv.Atoi(string(text))
+	return number
+}
+
+// freeName returns a path for a checkout that is set aside.
+func (s *server) freeName(owner string) string {
+	name := filepath.Join(s.config.workDir, asidePrefix+owner)
+	for path, n := name, 2; ; path, n = fmt.Sprintf("%s.%d", name, n), n+1 {
+		if _, err := os.Lstat(path); err != nil {
+			return path
+		}
 	}
-	return "unknown"
 }
 
 // deleteCheckouts deletes the last plan's checkout, after moving every unsaved state in it to unsavedDir. If one can't be moved,
@@ -66,24 +74,41 @@ func (s *server) deleteCheckouts(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	s.emptyPlaceholders()
 	stuck := false
 	for _, entry := range entries {
 		owner, aside := strings.CutPrefix(entry.Name(), asidePrefix)
 		if !aside {
 			continue
 		}
+		// Anything after a dot only makes the name of the checkout unique.
+		owner, _, _ = strings.Cut(owner, ".")
 		kept := &states{server: s, owner: owner}
 		if err := kept.deleteCheckout(ctx, filepath.Join(s.config.workDir, entry.Name())); err != nil && ctx.Err() == nil {
 			s.report("a checkout with an unsaved state still can't be deleted", reason.Wrap("GRUNTLED_WORK_DIR can't be used", err))
 		}
 		stuck = stuck || kept.stuck
 	}
-	plan := &states{server: s, owner: s.lastPlan()}
+	plan := &states{server: s, owner: "unknown"}
+	if plan.number = s.lastPlan(); plan.number != 0 {
+		plan.owner = fmt.Sprintf("pr-%d", plan.number)
+	}
+	dontRepeat := func() {
+		// If the server crashed during that plan, nothing else says that it must not be repeated.
+		if pr, crashed := s.answers.crashedCommit(plan.number); crashed {
+			s.recordAttempt(pr, s.answers.leaveState(pr))
+		}
+	}
+	plan.found = dontRepeat
 	err = plan.deleteCheckout(ctx, s.config.run.Repo)
+	if plan.kept > 0 || plan.lost > 0 || plan.stuck {
+		// On a full volume, this may only be saved now.
+		dontRepeat()
+	}
 	if plan.stuck {
 		stuck = true
 		// This needs neither space nor the directory that the file couldn't be moved to.
-		if aside := filepath.Join(s.config.workDir, asidePrefix+plan.owner); os.Rename(s.config.run.Repo, aside) == nil {
+		if aside := s.freeName(plan.owner); os.Rename(s.config.run.Repo, aside) == nil {
 			s.report("a state that OpenTofu couldn't save can't be moved, so its whole checkout is kept",
 				reason.Wrap("GRUNTLED_WORK_DIR can't be used", fmt.Errorf("the checkout is now in %s: %w", aside, err)))
 			err = nil
@@ -91,6 +116,18 @@ func (s *server) deleteCheckouts(ctx context.Context) error {
 	}
 	s.blockApplies(stuck)
 	return err
+}
+
+// emptyPlaceholders does what keep couldn't if something killed the server.
+func (s *server) emptyPlaceholders() {
+	dir := filepath.Join(s.config.workDir, unsavedDir)
+	owners, _ := os.ReadDir(dir)
+	for _, owner := range owners {
+		file := filepath.Join(dir, owner.Name(), notKept, block.StateFile)
+		if info, err := os.Lstat(file); err == nil && info.Mode().IsRegular() && info.Size() > 0 {
+			_ = os.Truncate(file, 0)
+		}
+	}
 }
 
 // blockApplies makes sure that there is a block about the work directory if a plan has left a state. One is enough for all.
@@ -117,6 +154,10 @@ func (s *server) blockApplies(stuck bool) {
 type states struct {
 	server *server
 	owner  string
+	// number is that of the pull request, if the checkout is the last plan's.
+	number int
+	// found is called before the first state is moved, so that a crash after that can't hide it. It can be nil.
+	found func()
 	// total is what unsavedDir holds, and own the owner's part of it. They are known once counted is true.
 	counted    bool
 	total, own int64
@@ -130,6 +171,10 @@ func (s *states) deleteCheckout(ctx context.Context, checkout string) error {
 	err := disk.RemoveAll(ctx, checkout, func(file string) error {
 		if filepath.Base(file) != block.StateFile {
 			return nil
+		}
+		if s.found != nil {
+			s.found()
+			s.found = nil
 		}
 		err := s.keep(file)
 		s.stuck = err != nil

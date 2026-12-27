@@ -585,13 +585,7 @@ func (s *server) planCommit(ctx context.Context, item queue.Item) {
 	}
 	var planErr error
 	if s.answers.attemptsOf(pr).exhausted() {
-		const why = "The last one never ended or couldn't be saved, for example because the server ran out of memory or space."
-		saveErr := s.giveUp(pr, why)
-		if saveErr != nil && s.cleanUp(ctx) == nil {
-			// What the last attempt left may have needed the space.
-			saveErr = s.giveUp(pr, why)
-		}
-		planErr = errors.Join(reason.New(fmt.Sprintf("gruntled gave up after %d attempts", result.MaxAttempts)), saveErr)
+		planErr = s.giveUpNow(ctx, pr)
 	} else {
 		s.log.Info("planning", about...)
 		planErr = s.plan(ctx, pr)
@@ -660,6 +654,10 @@ func (s *server) plan(ctx context.Context, pr store.PullRequest) error {
 			return nil
 		}
 		return errors.Join(err, compareErr)
+	}
+	if s.answers.attemptsOf(pr).exhausted() {
+		// The cleanup found a state that a crash had left.
+		return s.giveUpNow(ctx, pr)
 	}
 	if err := s.begin(pr); err != nil {
 		return err
@@ -758,9 +756,24 @@ func (s *server) plan(ctx context.Context, pr store.PullRequest) error {
 		excused = problem != nil
 		return problem
 	}
+	config.LeftState = func() {
+		// On a full volume, this can only be saved once there is space again. The run needs that too.
+		if err := s.answers.leaveState(pr); err != nil || space.problem() != nil {
+			s.ranOut = true
+			_ = s.cleanUp(ctx)
+			s.recordAttempt(pr, s.answers.leaveState(pr))
+		}
+	}
 	s.backlog.start(pr)
 	_, err = run.Execute(limited, config, result.KindPlan)
 	switch {
+	case ctx.Err() == nil && s.answers.attemptsOf(pr).Unsaved:
+		err = reason.Wrap(leftState, err)
+		s.recordAttempt(pr, s.answers.failAttempt(pr, true))
+		if found, _, findErr := s.findPlan(pr); found == nil {
+			err = errors.Join(err, findErr, s.giveUpNow(ctx, pr))
+		}
+		return err
 	case err == nil || ctx.Err() != nil:
 	// Trying again would only take as long again, while everything else waits.
 	case errors.Is(err, run.ErrTimeLimit):

@@ -191,6 +191,8 @@ var notPlanned = map[result.NotPlanned]struct{ title, attention, text string }{
 	result.MergeConflict: {"Merge conflict", "has a merge conflict", "The pull request conflicts with the branch it targets, so nothing was planned."},
 	result.CommittedState: {"Unsaved state in the commit", "contains an unsaved state",
 		"The pull request contains an errored.tfstate, so nothing was planned. The log says where. Recover the state and remove the file."},
+	result.UnsavedState: {"State may not be saved", "may have left an unsaved state",
+		"A hook in this plan may have applied something without saving its state. Applies are blocked, and this commit isn’t planned again. The log says more."},
 	result.GaveUp: {"Gave up", "couldn’t be planned", fmt.Sprintf(
 		"gruntled gave up after %d attempts. A new commit is tried again. The log and the earlier runs may say why.", result.MaxAttempts)},
 }

@@ -36,6 +36,8 @@ const (
 	MergeConflict NotPlanned = "merge_conflict"
 	// CommittedState means that the pull request contains a file in which OpenTofu keeps a state that it couldn't save.
 	CommittedState NotPlanned = "committed_state"
+	// UnsavedState means that the plan left a state that may not have been saved, so it isn't repeated.
+	UnsavedState NotPlanned = "unsaved_state"
 	// GaveUp means that every attempt to plan the commit failed, or never ended, for a reason that isn't certain.
 	GaveUp NotPlanned = "gave_up"
 )

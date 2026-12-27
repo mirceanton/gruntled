@@ -472,6 +472,7 @@ func TestUnsavedStateOfAHookBlocksApplies(t *testing.T) {
 		"search failed": {`mkdir "$downloads/closed"; chmod 0 "$downloads/closed"`, []result.Kind{result.KindApply}},
 		// Other plans can't tell it from an old one, and the next apply finds it.
 		"in the source": {`echo state >errored.tfstate`, []result.Kind{result.KindApply}},
+		"no file":       {long + `echo "Error: Failed to persist state to backend"; ` + long, []result.Kind{result.KindPlan, result.KindApply}},
 		"printed": {long + `printf "Error: Failed to create local"; sleep 0.2; echo " state file"; ` + long,
 			[]result.Kind{result.KindPlan, result.KindDrift, result.KindApply}},
 	} {
@@ -508,6 +509,38 @@ func TestUnsavedStateOfAHookBlocksApplies(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// If a hook of the apply itself loses a state without leaving a file, only the log says so.
+func TestLostStateOfAnApplysHook(t *testing.T) {
+	p := newProject(t, succeed)
+	replace(t, filepath.Join(filepath.Dir(p.config.Repo), "bin", "terragrunt"), "  *\" apply \"*)", `  *" apply "*)
+    echo "Error: Failed to save state"`)
+	outcome, err := Execute(t.Context(), p.config, result.KindApply)
+	if outcome == nil || err == nil || !outcome.Unsaved.Possible || !outcome.Unsaved.Recorded || outcome.Status != store.Failed {
+		t.Errorf("got outcome %+v and error %v", outcome, err)
+	}
+	if _, err := Execute(t.Context(), p.config, result.KindApply); !errors.Is(err, ErrBlocked) {
+		t.Errorf("got error %v from the next apply", err)
+	}
+}
+
+// Without a record, gruntled unblock must not say that applies aren't blocked.
+func TestUnblockFindsUnrecordedStateOfAServer(t *testing.T) {
+	work := t.TempDir()
+	t.Setenv("GRUNTLED_WORK_DIR", work)
+	config, err := ConfigFromEnv(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	config.serverState = ""
+	file := filepath.Join(work, "plan", "infrastructure", "errored.tfstate")
+	if err := errors.Join(os.MkdirAll(filepath.Dir(file), 0o700), os.WriteFile(file, nil, 0o600)); err != nil {
+		t.Fatal(err)
+	}
+	if err := unblock(config); !errors.As(err, new(*StillUnsavedError)) {
+		t.Errorf("got error %v", err)
 	}
 }
 

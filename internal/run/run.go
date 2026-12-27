@@ -33,6 +33,8 @@ type Config struct {
 	WorkDir string
 	// serverState is another such directory, which only Unblock uses. It is empty if State was chosen by the user.
 	serverState string
+	// serverWork is the work directory of a server, where only Unblock looks for states that nobody has recorded yet.
+	serverWork string
 	// commit is what is checked out in Repo, or nil if that isn't known yet.
 	commit *string
 	// Attempt counts the attempts of an apply. 0 means the first.
@@ -53,6 +55,9 @@ type Config struct {
 	// LastAttempt means that a plan isn't tried again, so what Excuse returns doesn't delete it. The run then says that
 	// gruntled gave up. It doesn't matter for other kinds of run.
 	LastAttempt bool
+	// LeftState is called when a plan has left an unsaved state, or may have. Nothing reads the checkout any more, so it can make
+	// space for the log and the rest of the run. It can be nil.
+	LeftState func()
 	// Started is told the ID of the run as soon as it is on disk. It can be nil.
 	Started func(id string)
 	// Applying is called when the plan is done and an apply is about to start. It can be nil.
@@ -235,6 +240,9 @@ func Execute(ctx context.Context, config Config, kind result.Kind) (*Outcome, er
 			err = errors.Join(problem, err, unusable(resultsSetting, saved.SaveResults(units, outcome.Summary)))
 		}
 	}
+	if unsaved && outcome.Status == store.Failed && kind == result.KindPlan && saved.PR() != 0 {
+		saved.SetNotPlanned(result.UnsavedState)
+	}
 	if err := errors.Join(err, unusable(resultsSetting, saved.Finish(outcome.Status, time.Now()))); err != nil {
 		if applied {
 			return outcome, err
@@ -247,13 +255,13 @@ func Execute(ctx context.Context, config Config, kind result.Kind) (*Outcome, er
 // leftState reports whether a plan left an unsaved state outside of its downloads, or may have. file is the log of an apply, or
 // nil, and then short is the log. log is either.
 func leftState(config Config, dir string, file *os.File, short *shortLog, log io.Writer) bool {
-	printed := &short.printed
+	lost := &short.lost
 	where := config.Repo
 	switch {
 	case file != nil:
 		// What Terragrunt starts writes to the file itself.
-		printed = &printedState{}
-		if _, err := io.Copy(printed, io.NewSectionReader(file, 0, math.MaxInt64)); err != nil {
+		var err error
+		if lost, err = findLost(file); err != nil {
 			fmt.Fprintln(log, "What the plan printed can't be searched for a state:", err)
 			return true
 		}
@@ -262,8 +270,8 @@ func leftState(config Config, dir string, file *os.File, short *shortLog, log io
 		// The files can be from before. The next apply finds them.
 		where = ""
 	}
-	if printed.found {
-		fmt.Fprintf(log, "OpenTofu printed %q, so it may have printed a state that is nowhere else. Look for it in this log.\n", block.PrintedMessage)
+	if lost.Found {
+		fmt.Fprintln(log, "OpenTofu said that it couldn't save a state. It may have printed the state, so look for it in this log.")
 		return true
 	}
 	if where == "" {
@@ -275,6 +283,13 @@ func leftState(config Config, dir string, file *os.File, short *shortLog, log io
 	}
 	fmt.Fprintln(log, "A state couldn't be saved, or the search for it failed:", files, err)
 	return true
+}
+
+// findLost searches a whole log for what OpenTofu says about a lost state.
+func findLost(file *os.File) (*block.LostFinder, error) {
+	lost := &block.LostFinder{}
+	_, err := io.Copy(lost, io.NewSectionReader(file, 0, math.MaxInt64))
+	return lost, err
 }
 
 // runUnits plans every unit, applies them all if kind is an apply, and saves the log. After a plan it only sets the units.
@@ -354,6 +369,9 @@ func runUnits(ctx context.Context, config Config, kind result.Kind, saved *store
 		err = errors.Join(err, terragrunt.ErrUnsavedByHook)
 	}
 	if errors.Is(err, terragrunt.ErrUnsavedByHook) {
+		if config.LeftState != nil {
+			config.LeftState()
+		}
 		// The next apply mustn't rely on finding a file, or on being able to search for it.
 		problem := addBlock(config, dir, saved.ID, log)
 		if problem == nil {
@@ -375,6 +393,12 @@ func runUnits(ctx context.Context, config Config, kind result.Kind, saved *store
 	}
 	blocks := terragrunt.Blocks{State: config.State, RunID: saved.ID}
 	done, err = terragrunt.ApplyAll(ctx, dir, config.Env, scratch, blocks, missing, units, file)
+	if lost, lostErr := findLost(file); done.Started && !done.Unsaved.Possible && (lost.Found || lostErr != nil) {
+		// A hook of the apply said this, and there is no file.
+		fmt.Fprintln(log, "Something said that it couldn't save a state, or this log can't be searched for that. Look for the state in here.")
+		done.Unsaved.Possible, done.Complete = true, false
+		err = errors.Join(err, errors.New("a state couldn't be saved, or may not have been"), unusable(scratchSetting, lostErr))
+	}
 	if done.Unsaved.Possible && !done.Unsaved.Recorded {
 		// The stand-in records what it applies, but a hook of the plan or something else can have left a state too.
 		problem := addBlock(config, dir, saved.ID, log)

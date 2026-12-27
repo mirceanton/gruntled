@@ -1,7 +1,6 @@
 package run
 
 import (
-	"bytes"
 	"fmt"
 	"slices"
 	"sync"
@@ -19,27 +18,14 @@ type shortLog struct {
 	start, end []byte
 	// written counts everything that didn't fit into start.
 	written int64
-	// printed searches everything, because a text that says that a state is lost can be in the part that is cut.
-	printed printedState
-}
-
-// printedState notices when OpenTofu says that it printed a state instead of saving it, however the output is divided.
-type printedState struct {
-	end   []byte
-	found bool
-}
-
-func (f *printedState) Write(data []byte) (int, error) {
-	seen := slices.Concat(f.end, data)
-	f.found = f.found || bytes.Contains(seen, block.PrintedMessage)
-	f.end = slices.Clone(seen[max(0, len(seen)-len(block.PrintedMessage)+1):])
-	return len(data), nil
+	// lost searches everything, because a text that says that a state is lost can be in the part that is cut.
+	lost block.LostFinder
 }
 
 func (l *shortLog) Write(data []byte) (int, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	_, _ = l.printed.Write(data)
+	_, _ = l.lost.Write(data)
 	size, half := len(data), maxLog/2
 	first := min(size, half-len(l.start))
 	l.start = append(l.start, data[:first]...)

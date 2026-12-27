@@ -142,6 +142,10 @@ func Unblock(config Config) (looked []string, err error) {
 	}
 
 	dirs := []string{dir}
+	if config.serverWork != "" {
+		// A server that was killed may not have recorded yet what a plan left there.
+		dirs = append(dirs, config.serverWork)
+	}
 	for _, b := range blocks {
 		dirs = append(dirs, b.Dir)
 	}

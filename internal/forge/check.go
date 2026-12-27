@@ -36,6 +36,11 @@ var whyUnplanned = map[result.NotPlanned]unplanned{
 		text: "This pull request contains an `errored.tfstate`, so nothing was planned. OpenTofu writes that file if it can't save a state. " +
 			"Recover the state, remove the file from the pull request and push the result.",
 	},
+	result.UnsavedState: {
+		conclusion: "failure", title: "A state may not be saved", hasRun: true,
+		text: "Something that this pull request runs during a plan may have changed resources without saving their state. " +
+			"Nothing is applied until an operator has recovered it, and this commit isn't planned again. Don't push another one before that.",
+	},
 	result.GaveUp: {
 		conclusion: "failure", title: "Gave up", hasRun: true,
 		text: fmt.Sprintf("gruntled gave up after %d attempts, so nothing was planned. Push a new commit to try again.", result.MaxAttempts),

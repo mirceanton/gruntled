@@ -30,12 +30,18 @@ func ConfigFromEnv(repo string) (Config, error) {
 		state = ownState(filepath.Join(config.Repo, config.WorkingDir))
 		config.serverState = ServerState
 	}
+	if config.serverWork = os.Getenv("GRUNTLED_WORK_DIR"); config.serverWork == "" {
+		config.serverWork = ServerWork
+	}
 	config.State, err = filepath.Abs(state)
 	return config, err
 }
 
-// ServerState is the default state directory of the server.
-const ServerState = "/data/state"
+// ServerState and ServerWork are the default state and work directories of the server.
+const (
+	ServerState = "/data/state"
+	ServerWork  = "/data/work"
+)
 
 // ownState returns the default state directory of the CLI for a working directory. It isn't in Terragrunt's cache, which
 // users delete.

@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -324,5 +325,34 @@ func TestLockUnit(t *testing.T) {
 			t.Errorf("%+v: got error %v after the first one", test, err)
 		}
 		_ = second.Close()
+	}
+}
+
+// Output arrives in pieces of any size.
+func TestLostFinder(t *testing.T) {
+	for _, message := range lostMessages {
+		text := []byte("Error: " + string(message) + strings.Repeat(" and more", 20))
+		for split := range text {
+			var lost LostFinder
+			for _, part := range [][]byte{text[:split], text[split:]} {
+				if n, err := lost.Write(part); n != len(part) || err != nil {
+					t.Fatal(n, err)
+				}
+			}
+			if !lost.Found {
+				t.Errorf("%q wasn't found when split at %d", message, split)
+			}
+		}
+		var lost LostFinder
+		for _, char := range text {
+			_, _ = lost.Write([]byte{char})
+		}
+		if !lost.Found {
+			t.Errorf("%q wasn't found byte by byte", message)
+		}
+	}
+	var lost LostFinder
+	if _, _ = lost.Write([]byte("Failed to save something else")); lost.Found {
+		t.Error("it found something")
 	}
 }

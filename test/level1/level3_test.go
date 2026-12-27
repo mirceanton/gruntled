@@ -998,6 +998,61 @@ terraform {
 	last := hub.Push(t)
 	hub.SetPullRequest(3, last)
 	expectCheck(t, hub, last, "")
+
+	// A hook applies something, and then the volume is full and the directory gone. So OpenTofu can create no errored.tfstate, but
+	// says that it did. With a file in the downloads, those stay, and then there is no space for the run either.
+	for i, before := range []string{"", ": >errored.tfstate"} {
+		number := 4 + 2*i
+		hub.Checkout(t, "main")
+		hub.Checkout(t, fmt.Sprintf("applying-%d", number))
+		network := filepath.Join(hub.Work, "infrastructure", "network")
+		edit(t, filepath.Join(network, "terragrunt.hcl"), "root.hcl\")\n}\n", `root.hcl")
+}
+
+terraform {
+  before_hook "apply" {
+    commands = ["plan"]
+    execute  = ["sh", "${get_terragrunt_dir()}/hook.sh"]
+  }
+}
+`)
+		if err := os.WriteFile(filepath.Join(network, "hook.sh"), []byte(before+fmt.Sprintf(`
+echo x >>/data/cache/applied-%d
+mkdir /data/work/plan/hook && cd /data/work/plan/hook
+cat >main.tf <<'END'
+resource "terraform_data" "test" {
+  provisioner "local-exec" {
+    command = "cd .. && rm -r hook; cat /dev/zero >junk"
+  }
+}
+END
+unset TF_CLI_ARGS TF_CLI_ARGS_plan TF_DATA_DIR
+tofu init && tofu apply -auto-approve
+exit 0
+`, number)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		applying := hub.Push(t)
+		hub.SetPullRequest(number, applying)
+		expectCheck(t, hub, applying, "A state may not be saved")
+		log, err := os.ReadFile(onlyRun(t, fmt.Sprintf("pr%d", number), "private/log.txt"))
+		if err != nil || !strings.Contains(string(log), "Failed to save state") && !strings.Contains(string(log), "Failed to persist state") ||
+			strings.Contains(string(log), "Failed to create local state file") {
+			t.Errorf("OpenTofu didn't lose the state as it should: %v\n%s", err, log)
+		}
+		hub.Checkout(t, "main")
+		hub.Checkout(t, fmt.Sprintf("after-%d", number))
+		touch(t, hub)
+		after := hub.Push(t)
+		hub.SetPullRequest(number+1, after)
+		expectCheck(t, hub, after, "")
+		if applied, err := os.ReadFile(fmt.Sprintf("/data/cache/applied-%d", number)); err != nil || string(applied) != "x\n" {
+			t.Errorf("the hook applied %q, %v", applied, err)
+		}
+		if records, err := filepath.Glob(fmt.Sprintf("/data/state/blocked/*-pr%d*.json", number)); err != nil || len(records) != 1 {
+			t.Errorf("got blocks %q, %v", records, err)
+		}
+	}
 }
 
 // TestSmallVolume needs a volume of 64 MiB for all of the server's data.

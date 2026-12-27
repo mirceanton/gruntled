@@ -296,6 +296,7 @@ func TestUnsavedStateOfAHook(t *testing.T) {
 		"source":    {"echo lost >network/errored.tfstate", true},
 		"root":      {"echo lost >../errored.tfstate", true},
 		"printed":   {"echo '| Error: Failed to create local state file'", false},
+		"no file":   {"echo '| Error: Failed to persist state to backend'", false},
 		"failed":    {"echo lost >network/errored.tfstate; kill -9 $$", true},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -305,6 +306,8 @@ func TestUnsavedStateOfAHook(t *testing.T) {
 			first := e.open(t, 7)
 			if check := e.check(t, first); check.Conclusion != "failure" {
 				t.Errorf("got check %+v", check)
+			} else if !strings.Contains(check.Output.Title, "A state may not be saved") || strings.Contains(e.log.String(), "unexpected problem") {
+				t.Errorf("neither the check nor the log says why: %+v", check)
 			}
 			if test.file {
 				eventually(t, "the state to be moved, also without another plan", func() bool { return len(e.unsaved(t)) == 1 })
@@ -389,6 +392,115 @@ func TestKilledAroundAnUnsavedState(t *testing.T) {
 	}
 }
 
+// Each attempt would create the hook's resources once more. So there is only one, also if its run can't be saved, or if the
+// server is killed or stopped.
+func TestPlanThatLeftAStateIsNotRepeated(t *testing.T) {
+	const hook = "echo x >>$calls/applied; echo THE-STATE; echo 'Failed to save state'; "
+	applied := func(t *testing.T, e *environment) {
+		t.Helper()
+		if text, err := os.ReadFile(filepath.Join(e.calls, "applied")); err != nil || string(text) != "x\n" {
+			t.Errorf("the hook applied %q, %v", text, err)
+		}
+	}
+	expect := func(t *testing.T, e *environment, commit string) {
+		t.Helper()
+		if check := e.check(t, commit); check.Output.Title != "A state may not be saved" || strings.Contains(fmt.Sprint(check), "THE-STATE") {
+			t.Errorf("got check %+v", check)
+		}
+		applied(t, e)
+		if len(e.blocks(t)) == 0 {
+			t.Error("nothing is blocked")
+		}
+	}
+	t.Run("full volume", func(t *testing.T) {
+		e := setUp(t)
+		junk := filepath.Join(e.work, "plan", "infrastructure", "network", "junk")
+		fill(t, func(string) bool { return exists(junk) })
+		// The results are really unusable for as long as the volume looks full.
+		write(t, filepath.Join(e.calls, "broken"), hook+"touch network/junk")
+		e.start(t)
+		commit := e.open(t, 1)
+		expect(t, e, commit)
+		logs, err := filepath.Glob(filepath.Join(e.results, "runs", "*", "private", "log.txt"))
+		if err != nil || len(logs) != 1 {
+			t.Fatalf("got logs %q, %v", logs, err)
+		}
+		if text, err := os.ReadFile(logs[0]); err != nil || !strings.Contains(string(text), "THE-STATE") {
+			t.Errorf("the log lacks the state: %v", err)
+		}
+		if exists(junk) {
+			t.Error("the checkout is still there")
+		}
+	})
+	t.Run("results that can't be written to", func(t *testing.T) {
+		e := setUp(t)
+		runs := filepath.Join(e.results, "runs")
+		write(t, filepath.Join(e.calls, "broken"), hook+"mv '"+runs+"' '"+runs+".gone'; touch '"+runs+"'")
+		stop := e.start(t)
+		commit := e.open(t, 1)
+		eventually(t, "a report", func() bool { return strings.Contains(e.log.String(), "could not update the pull request") })
+		time.Sleep(time.Second)
+		applied(t, e)
+		// It must survive a restart too.
+		stop()
+		e.start(t)
+		time.Sleep(500 * time.Millisecond)
+		applied(t, e)
+		if err := errors.Join(os.Remove(runs), os.Rename(runs+".gone", runs)); err != nil {
+			t.Fatal(err)
+		}
+		expect(t, e, commit)
+	})
+	t.Run("stopped during the plan", func(t *testing.T) {
+		e := setUp(t)
+		write(t, filepath.Join(e.calls, "broken"), hook+"sleep 60")
+		stop := e.start(t)
+		commit := e.open(t, 1)
+		eventually(t, "the hook", func() bool { return exists(filepath.Join(e.calls, "applied")) })
+		time.Sleep(100 * time.Millisecond)
+		stop()
+		e.start(t)
+		expect(t, e, commit)
+	})
+	t.Run("crash", func(t *testing.T) {
+		e := setUp(t)
+		commit := e.open(t, 1)
+		e.crash(t, 1, commit, 1)
+		write(t, filepath.Join(e.work, ".gruntled"), "")
+		write(t, filepath.Join(e.work, ".gruntled-plan"), "1")
+		write(t, filepath.Join(e.work, "plan", "errored.tfstate"), "")
+		write(t, filepath.Join(e.calls, "applied"), "x\n")
+		write(t, filepath.Join(e.calls, "broken"), hook)
+		e.start(t)
+		expect(t, e, commit)
+	})
+}
+
+// After a checkout that failed, the server tries main alone. A state in there wasn't left by a plan.
+func TestCheckoutThatFailsWhileMainHasAState(t *testing.T) {
+	e := setUp(t)
+	file := filepath.Join(e.github.Work, "infrastructure", "errored.tfstate")
+	write(t, file, "old")
+	e.github.Push(t)
+	e.github.Checkout(t, "feature")
+	if err := os.Remove(file); err != nil {
+		t.Fatal(err)
+	}
+	commit := e.github.Push(t)
+	e.github.SetPullRequest(1, commit)
+	// Only the first checkout fails.
+	once := filepath.Join(e.calls, "once")
+	e.shim(t, "worktree add", fmt.Sprintf("[ -e '%s' ] || { touch '%s'; exit 1; }", once, once))
+	e.start(t)
+	if check := e.check(t, commit); check.Conclusion != "failure" {
+		t.Errorf("got check %+v", check)
+	}
+	e.check(t, e.open(t, 2))
+	if kept, blocks := e.unsaved(t), e.blocks(t); len(kept) != 0 || len(blocks) != 0 {
+		t.Errorf("got states %q and blocks %+v", kept, blocks)
+	}
+}
+
 // Nothing is lost with a file that is committed, so it only fails the pull request.
 func TestCommittedState(t *testing.T) {
 	for name, commit := range map[string]func(dir string) error{
@@ -426,6 +538,9 @@ func TestKeptStatesAreLimited(t *testing.T) {
 	for owner := range 4 {
 		sparse(t, filepath.Join(e.work, "unsaved-state", fmt.Sprint("pr-", owner+10), "hash", "errored.tfstate"), 13<<20)
 	}
+	// The server was killed before it could empty this one.
+	left := filepath.Join(e.work, "unsaved-state", "pr-20", "not-kept", "errored.tfstate")
+	sparse(t, left, 1<<40)
 	for n, size := range []int64{8 << 20, 8 << 20, 5 << 20, 17 << 20, 1 << 40} {
 		sparse(t, filepath.Join(e.work, "plan", fmt.Sprint("left-", n), "errored.tfstate"), size)
 	}
@@ -455,6 +570,9 @@ func TestKeptStatesAreLimited(t *testing.T) {
 	}
 	if len(own) != 2 || size != 8<<20 && size != 5<<20 {
 		t.Errorf("got %q with %d bytes, want one of the states and an empty file", own, size)
+	}
+	if info, err := os.Lstat(left); err != nil || info.Size() != 0 {
+		t.Errorf("an old placeholder wasn't emptied: %v", err)
 	}
 	about, err := os.ReadFile(filepath.Join(e.work, "unsaved-state", "pr-1", "not-kept", "about.txt"))
 	if err != nil || strings.Count(string(about), "\n") != 1 || !strings.Contains(string(about), "files with this name weren't kept") {
@@ -488,6 +606,8 @@ func TestStateThatCannotBeMoved(t *testing.T) {
 	}
 	write(t, unsaved, "in the way")
 	write(t, filepath.Join(e.work, "plan", "infrastructure", "errored.tfstate"), marker)
+	// There is one already, with another state.
+	write(t, filepath.Join(e.work, ".gruntled-unsaved-pr-1", "errored.tfstate"), "another")
 	stop = e.start(t)
 	for number := 2; number < 4; number++ {
 		if check := e.check(t, e.open(t, number)); check.Conclusion != "success" {
@@ -495,7 +615,7 @@ func TestStateThatCannotBeMoved(t *testing.T) {
 		}
 	}
 	stop()
-	aside := filepath.Join(e.work, ".gruntled-unsaved-pr-1")
+	aside := filepath.Join(e.work, ".gruntled-unsaved-pr-1.2")
 	if data, err := os.ReadFile(filepath.Join(aside, "infrastructure", "errored.tfstate")); err != nil || string(data) != marker {
 		t.Errorf("got %q, %v", data, err)
 	}
@@ -510,7 +630,7 @@ func TestStateThatCannotBeMoved(t *testing.T) {
 	}
 	e.start(t)
 	e.check(t, e.open(t, 4))
-	if kept := e.unsaved(t); len(kept) != 1 || !strings.HasPrefix(kept[0], "pr-1/") || exists(aside) {
+	if kept := e.unsaved(t); len(kept) != 2 || !strings.HasPrefix(kept[0], "pr-1/") || !strings.HasPrefix(kept[1], "pr-1/") || exists(aside) {
 		t.Errorf("got %q", kept)
 	}
 	if blocks := e.blocks(t); len(blocks) != 1 {

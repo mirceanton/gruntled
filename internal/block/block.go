@@ -16,6 +16,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -425,8 +426,34 @@ func Clean(state string) error {
 // StateFile is the name of the file in which OpenTofu keeps a state that it couldn't save.
 const StateFile = "errored.tfstate"
 
-// PrintedMessage is what OpenTofu says when it can't write that file either and prints the state instead.
-var PrintedMessage = []byte("Failed to create local state file")
+// printedMessage is what OpenTofu says when it can't write that file either and prints the state instead.
+const printedMessage = "Failed to create local state file"
+
+// lostMessages is everything that OpenTofu says if it couldn't save a state, or was interrupted twice and didn't try. It can say
+// that the state is in a StateFile although there is none, so one of these is enough.
+var lostMessages = [][]byte{
+	[]byte("Failed to save state"), []byte("Failed to persist state"), []byte("Two interrupts received"), []byte(printedMessage),
+}
+
+// SaysLost reports whether what OpenTofu printed says that a state may be lost.
+func SaysLost(text []byte) bool {
+	return slices.ContainsFunc(lostMessages, func(message []byte) bool { return bytes.Contains(text, message) })
+}
+
+// LostFinder notices what SaysLost looks for in everything that is written to it, however that is divided.
+type LostFinder struct {
+	end   []byte
+	Found bool
+}
+
+func (f *LostFinder) Write(data []byte) (int, error) {
+	seen := slices.Concat(f.end, data)
+	f.Found = f.Found || SaysLost(seen)
+	// No message is longer than this.
+	const longest = 64
+	f.end = slices.Clone(seen[max(0, len(seen)-longest):])
+	return len(data), nil
+}
 
 // PrintedState returns the outputs of a block that hold a printed state, or may hold a part of one. Nobody but the user can
 // tell whether it was recovered, so the files must stay until the user deletes them.
@@ -442,7 +469,7 @@ func (b *Block) PrintedState() ([]string, error) {
 		}
 		// OpenTofu prints the state in one line, and says why only after that. It may not have come so far.
 		started := strings.HasSuffix(file, stderrSuffix) && (bytes.HasPrefix(text, []byte("{")) || bytes.Contains(text, []byte("\n{")))
-		if started || bytes.Contains(text, PrintedMessage) {
+		if started || bytes.Contains(text, []byte(printedMessage)) {
 			found = append(found, file)
 		}
 	}

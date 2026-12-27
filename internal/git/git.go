@@ -242,6 +242,8 @@ func CheckOutMerged(ctx context.Context, dir, checkout, branch, commit string) e
 		return errors.Join(fmt.Errorf("%w: %w", ErrDamaged, err), os.RemoveAll(dir))
 	}
 	branchErr := checkOutMerged(ctx, dir, checkout, branch, branch)
+	// The branch isn't searched for states, and nobody may take one in it for one that a plan left.
+	branchErr = errors.Join(branchErr, disk.RemoveAll(context.WithoutCancel(ctx), checkout, nil))
 	fit, branchFits := fits(ctx, dir, commit), fits(ctx, dir, branch)
 	switch {
 	// Then neither says anything about the branch or the commit.

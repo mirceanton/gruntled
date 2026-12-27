@@ -81,6 +81,7 @@ Tested locally with Terragrunt 1.2.0 and OpenTofu 1.13.2, using throwaway units 
 | `tofu state push` refuses an encrypted `errored.tfstate`, because it reads the file without the encryption settings | Decrypt a copy first, see section 9 |
 | When the storage fails during an apply, OpenTofu can't release its lock either | Recovery starts with removing that lock |
 | If OpenTofu can't write `errored.tfstate`, it prints the state and exits 1 like for any failure. On a full disk, an empty file stays | Keep what it prints until recovery, and don't trust an empty file |
+| If it can't even create that file, it can say that the state was written there and print nothing | Any message about a state that wasn't saved blocks applies, with or without a file |
 | Without `-auto-approve`, `tofu apply` asks after it has locked the state and planned, and before it changes anything. It reads the answer from a pipe too, and doesn't ask if there is nothing to change | Use this as the point for the last checks, see section 9 |
 | `tofu state pull` in an empty directory reads another workspace if `TF_WORKSPACE` is set | Leave it empty for that command |
 | If the state's PUT fails but its lock can be released, an apply that waits for the lock goes on with the old state | Check for blocks again after the lock is taken |
@@ -488,13 +489,19 @@ attempt ends. If that can't be written, the attempt doesn't start, and the serve
 | Never: the server crashed, was killed or ran out of memory | Yes |
 | The PR can't be to blame: the server can't plan anything, GitHub is unavailable, or `main` can't be checked out or doesn't fit on its own | No |
 | The clone was damaged, for the first time with this commit | No |
-| A hook left an unsaved state, or may have | It is the last one: the run is saved as failed and posted, whoever is to blame |
-| Cancelled, or stopped with the server, even if that happens while the server works out who is to blame. An unsaved state stays and blocks | No |
+| A hook left an unsaved state, or may have | It is the last one, whoever is to blame and also if it was cancelled, see below |
+| Cancelled, or stopped with the server, even if that happens while the server works out who is to blame | No |
 
 - The waits between attempts start at the poll interval and double, up to 15 minutes. After a crash, the wait starts with
   the next server, and the commit goes behind all other PRs. So those get their plans between two crashes.
 - After the last attempt, a failed run is saved. The check and the comment only say that gruntled gave up after 5 attempts.
   Saving and posting that needs nothing from the commit, and it is never tried again, also after a restart.
+- After an attempt that left an unsaved state, or may have, Terragrunt never runs for that commit again, because it could create the
+  same resources once more. `pull-requests.json` says so before the run is saved. If a volume is full, the server first moves the states and
+  deletes the checkout and the clone, and then saves that, the log and the run. If the run still can't be saved, the server only tries again to
+  save and post a failed one. The check says that a state may not have been saved, but no details. If the server was killed during the plan,
+  the next one finds out from the files that it moves. It can forget this only if it can't write to the state directory even after the
+  cleanup and is then restarted.
 - A new commit starts again at 0, and so does a PR that was closed when a poll saw it. The attempts of one PR never affect another.
 - Only the attempts of a PR's last planned commit are known. So going back to an earlier commit after another one was planned
   starts again at 0 too.
@@ -816,7 +823,7 @@ but not read, so what happened in that run is shown as unknown and never counts 
 Holds the run's kind, commit, attempt number, start and end times, status and the lock identity used. A PR run also has
 `pr`, the PR's `title`, `head` with the full hash of the PR's commit, and `posted_at` once GitHub has the check. It also has `removed_units`
 like `summary.json`, and `not_planned` with the value `merge_conflict` after one, because a run that fails early has no
-`summary.json`. The other values are `gave_up`, see "Attempts" in section 5, and `committed_state`, see section 9. No other kind of run has either of the two.
+`summary.json`. The other values are `gave_up` and `unsaved_state`, see "Attempts" in section 5, and `committed_state`, see section 9. No other kind of run has either of the two.
 
 Plans take no lock, so theirs has no lock identity. An apply's is the `user@host` that OpenTofu writes into its locks. Status is `running`, `succeeded`, `failed`, `interrupted` or `blocked`. A drift check that finds drift has `succeeded`. Files are written to a temporary name and then renamed, so the UI never reads half a file.
 
@@ -888,7 +895,7 @@ then says that nobody knows, whatever the last drift check found. Without the fi
 |---|---|
 | All units planned, no destroys, replaces or forgets | `success` |
 | All units planned, some destroys, replaces or forgets | `neutral` |
-| Any unit failed, blocked or unknown, a merge conflict, an `errored.tfstate` in the commit, or gruntled gave up | `failure` |
+| Any unit failed, blocked or unknown, a merge conflict, an `errored.tfstate` in the commit, a state that a hook may not have saved, or gruntled gave up | `failure` |
 | No infrastructure changes | `success` |
 | The PR comes from a fork | `neutral` |
 
@@ -1045,8 +1052,9 @@ checkout, the state directory or scratch. A state larger than the reservation, o
 the block. The outputs are kept in the state directory because scratch and the results can be gone with a container.
 
 **States that plans leave.** Plans and drift checks aren't blocked, and save no state themselves. But a hook in one can apply something. The
-plan left a state if there is an `errored.tfstate` in its downloads, if it can't search them, or if OpenTofu's message that it couldn't
-write that file is anywhere in the output. `gruntled` reads all of the output for that, also what the limits in section 6 leave out of the
+plan left a state if there is an `errored.tfstate` in its downloads, if it can't search them, or if the output contains any of OpenTofu's messages
+about a state that it couldn't save, or an interrupt that kept it from trying. A hook that an apply runs outside the stand-in is
+covered by the same messages. `gruntled` reads all of the output for that, also what the limits in section 6 leave out of the
 log. A plan before an apply and any plan of the server also search the source directories. The CLI's other plans can't tell a file there
 from an old one, and the next apply finds it anyway. Such a run fails, isn't tried again, and adds a block at once.
 
@@ -1061,9 +1069,11 @@ The server's plan checkout doesn't stay, so the server moves each `errored.tfsta
   but the check before an apply doesn't rely on that. So nothing is lost if the server is killed during the plan, or between the move and
   the record. The next server moves what is left before it starts a plan.
 - Moving is only a rename, and the clone isn't needed. A new directory needs a little space, so on a full volume the clone is deleted first.
-  If a file can't be moved all the same, the whole checkout is renamed to `/data/work/.gruntled-unsaved-<PR>`. Applies are blocked,
-  other PRs still get their plans, and each cleanup tries again to move the file. Only if that rename fails too, for example because the
-  PR has such a checkout already, does the checkout stay in `plan`. Then no PR is planned until the operator has solved the problem.
+  If a file can't be moved all the same, the whole checkout is renamed to `/data/work/.gruntled-unsaved-<PR>`, with `.2`, `.3` and so
+  on at the end if there is one already. Applies are blocked, other PRs still get their plans, and each cleanup tries again to move the
+  file. Only if that rename fails too does the checkout stay in `plan`. Then no PR is planned until the operator has solved the problem.
+- Nothing limits how much space the checkouts that were set aside take. A commit can add only one, because it isn't planned again. If they fill
+  the volume, the server plans nothing and says so.
 
 A PR that contains an `errored.tfstate` fails and blocks nothing, because its state isn't lost. The server looks for files and
 links of that name in the merged commit before it checks anything out. So whenever it is killed, every such file in the checkout is
@@ -1072,13 +1082,14 @@ from a hook. The public check says why the PR failed, but not where the file is.
 This leaves some limits:
 
 - A hook or a remote module can bring a file with this name that has nothing to do with a state. It blocks applies too. The same goes
-  for output that only quotes OpenTofu's message. Only people who can push to the repo can do that, and `gruntled unblock` ends it.
+  for output that only quotes one of OpenTofu's messages. Only people who can push to the repo can do that, and `gruntled unblock` ends it.
 - A state that a hook's OpenTofu printed is only in the log and the error text of the unit. Those of a PR's plan or a drift check
-  can be cut, and then the state is lost, but applies are still blocked. If the server is killed before such a plan ends, not even that is certain.
+  can be cut, and then the state is lost, but applies are still blocked. The same goes for the whole log if it can't be saved even after the server has
+  made space. If the server is killed before such a plan ends, not even the block is certain, and the commit can be planned again.
 - A state that a hook leaves outside the checkout isn't found.
 
-`gruntled unblock` deletes the records that it has checked, and no other. It searches the working directory here and that of each
-record, and refuses if:
+`gruntled unblock` deletes the records that it has checked, and no other. It searches the working directory here, the server's work
+directory if there is one, because a killed server may not have a record yet, and the directory of each record. It refuses if:
 
 - it finds an `errored.tfstate`, or a `.stdout` or `.stderr` with a printed state. The user deletes those after the recovery. OpenTofu
   prints the state before it says why, so any line in `.stderr` that starts with `{` counts, even if the rest is missing.
@@ -1489,7 +1500,7 @@ They also run in CI. Level 3 must cover:
 - A PR that crashes the server at each attempt, and one with links that would need more memory than the server has.
 - A commit whose download needs more memory than the server has, and an outage of GitHub's downloads.
 - A hook that leaves unsaved states, a commit that contains one, plans of other PRs while applies are blocked, and `unblock` after that.
-- A PR that fills the volume, one that leaves no space for `main`, and one whose log is larger than the volume, while others
+- A PR that fills the volume, a hook that applies something and then fills it, so that the state is lost, one that leaves no space for `main`, and one whose log is larger than the volume, while others
   still get their plans.
 - A failed state save, then `unblock`.
 - A credential replaced while the server is running.

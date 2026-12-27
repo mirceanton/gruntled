@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/mirceanton/gruntled/internal/disk"
 	"github.com/mirceanton/gruntled/internal/git"
 	"github.com/mirceanton/gruntled/internal/reason"
 	"github.com/mirceanton/gruntled/internal/result"
@@ -24,6 +25,8 @@ type attempts struct {
 	Crashed bool `json:"crashed,omitempty"`
 	// Damaged means that an attempt found the clone damaged, and wasn't counted because of that.
 	Damaged bool `json:"damaged,omitempty"`
+	// Unsaved means that an attempt left a state that may not be saved. Another one could create the same resources again.
+	Unsaved bool `json:"unsaved,omitempty"`
 	waiting
 }
 
@@ -51,14 +54,21 @@ func (a *answers) due(pr store.PullRequest) bool {
 }
 
 // exhausted reports whether no other attempt may start.
-func (a attempts) exhausted() bool { return !a.Running && a.Count >= result.MaxAttempts }
+func (a attempts) exhausted() bool { return !a.Running && (a.Unsaved || a.Count >= result.MaxAttempts) }
 
 // crashed reports whether the last attempt to plan a commit never ended.
 func (a *answers) crashed(pr store.PullRequest) bool { return a.attemptsOf(pr).Crashed }
 
+// crashedCommit returns the commit of a pull request whose last attempt never ended, if that is so.
+func (a *answers) crashedCommit(number int) (pr store.PullRequest, crashed bool) {
+	known := a.about(number).Attempts
+	return store.PullRequest{Number: number, Head: known.Head}, known.Crashed
+}
+
 // lastAttempt reports whether no attempt may follow the one that is running.
 func (a *answers) lastAttempt(pr store.PullRequest) bool {
-	return a.attemptsOf(pr).Count >= result.MaxAttempts
+	known := a.attemptsOf(pr)
+	return known.Unsaved || known.Count >= result.MaxAttempts
 }
 
 // begin records that an attempt starts. After an error it must not start.
@@ -90,6 +100,11 @@ func (a *answers) failAttempt(pr store.PullRequest, counts bool) error {
 		known.Running, known.Crashed = false, false
 		known.postpone(a.shortest)
 	})
+}
+
+// leaveState records that no other attempt may start, because this one left a state that may not be saved.
+func (a *answers) leaveState(pr store.PullRequest) error {
+	return a.updateAttempts(pr, func(known *attempts) { known.Unsaved = true })
 }
 
 // forgetAttempts is for a commit that has a result.
@@ -136,8 +151,29 @@ func (s *server) failAttempt(pr store.PullRequest, err error) error {
 	return err
 }
 
+// giveUpNow is giveUp for a commit whose last attempt couldn't be saved.
+func (s *server) giveUpNow(ctx context.Context, pr store.PullRequest) error {
+	const why = "The last one never ended or couldn't be saved, for example because the server ran out of memory or space."
+	err := s.giveUp(pr, why)
+	if err != nil && s.cleanUp(ctx) == nil {
+		// What the last attempt left may have needed the space.
+		err = s.giveUp(pr, why)
+	}
+	text := fmt.Sprintf("gruntled gave up after %d attempts", result.MaxAttempts)
+	if s.answers.attemptsOf(pr).Unsaved {
+		text = leftState
+	}
+	return errors.Join(reason.New(text), err)
+}
+
+// leftState is why a commit isn't planned again.
+const leftState = "a hook in the plan may have left a state that isn't saved"
+
 // giveUp saves a failed run for a commit that had all its attempts. It needs nothing from the commit.
 func (s *server) giveUp(pr store.PullRequest, details string) error {
+	if s.answers.attemptsOf(pr).Unsaved {
+		return s.saveFailed(pr, result.UnsavedState, "a hook may have left a state that couldn't be saved\n"+details)
+	}
 	return s.saveFailed(pr, result.GaveUp, fmt.Sprintf("gave up after %d attempts\n%s", result.MaxAttempts, details))
 }
 
@@ -173,6 +209,11 @@ func (s *server) branchFits(ctx, limited context.Context) bool {
 	space := s.config.watchSpace()
 	defer space.stop()
 	branch := "refs/heads/" + s.config.branch
-	return s.forge.FetchBranch(limited, s.clone(), s.config.branch) == nil &&
-		git.CheckOutMerged(limited, s.clone(), s.config.run.Repo, s.config.branch, branch) == nil && space.problem() == nil
+	if s.forge.FetchBranch(limited, s.clone(), s.config.branch) != nil {
+		return false
+	}
+	err := git.CheckOutMerged(limited, s.clone(), s.config.run.Repo, s.config.branch, branch)
+	fits := err == nil && space.problem() == nil
+	// Nothing ran in it, so a state in it is one of the branch.
+	return disk.RemoveAll(context.WithoutCancel(ctx), s.config.run.Repo, nil) == nil && fits
 }

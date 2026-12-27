@@ -394,9 +394,6 @@ func mayStart(project applyContext, about block.Block, scratch string, stopped f
 	return nil
 }
 
-// lostState is what OpenTofu prints if it couldn't save its state, or was interrupted twice and didn't try.
-var lostState = []string{"Failed to save state", "Failed to persist state", "Two interrupts received"}
-
 // savedState reports whether an apply is known to have saved its state. An apply that failed usually has, and then it exits
 // with 1 and says nothing about its state. On a full disk, what it said may be missing. output is what it printed, in dir.
 func savedState(process *os.ProcessState, dir string, output ...string) bool {
@@ -415,7 +412,7 @@ func saysStateIsLost(output ...string) (lost bool, problems error) {
 	for _, file := range output {
 		text, err := os.ReadFile(file)
 		problems = errors.Join(problems, err)
-		lost = lost || slices.ContainsFunc(lostState, func(problem string) bool { return bytes.Contains(text, []byte(problem)) })
+		lost = lost || block.SaysLost(text)
 	}
 	return lost, problems
 }
