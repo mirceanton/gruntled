@@ -337,32 +337,65 @@ func withoutRenderSettings(environment []string) []string {
 	})
 }
 
-// findBlocks returns the dependency blocks in configurations that are part of a value.
+// Terragrunt always renders a block that it has evaluated with every one of these keys, and a configuration that was read with
+// at least these. Settings that only look like a block, for example because blocks are made from them, lack some.
+var (
+	blockKeys = []string{"config_path", "enabled", "inputs", "mock_outputs", "mock_outputs_allowed_terraform_commands",
+		"mock_outputs_merge_strategy_with_state", "mock_outputs_merge_with_state", "name", "outputs", "skip"}
+	configKeys = []string{"dependencies", "dependency", "download_dir", "iam_role", "inputs", "locals", "terraform_binary",
+		"terragrunt_version_constraint"}
+)
+
+// findBlocks returns the dependency blocks in configurations that are part of a value, or that such a part was taken from.
 func findBlocks(value any) (blocks []dependencyBlock, err error) {
+	add := func(value any) {
+		found, foundErr := findBlocks(value)
+		blocks, err = append(blocks, found...), errors.Join(err, foundErr)
+	}
 	switch value := value.(type) {
 	case []any:
 		for _, element := range value {
-			found, foundErr := findBlocks(element)
-			blocks, err = append(blocks, found...), errors.Join(err, foundErr)
+			add(element)
 		}
 	case map[string]any:
-		_, hasPath := value["config_path"]
-		_, hasMocks := value["mock_outputs"]
-		if hasPath && hasMocks {
-			data, err := json.Marshal(value)
-			if err != nil {
-				return nil, err
+		if hasKeys(value, blockKeys) {
+			// Terragrunt never renders a block with a wrong type or without a name.
+			if block, err := decodeBlock(value); err == nil && block.Name != "" {
+				return []dependencyBlock{block}, nil
 			}
-			var block dependencyBlock
-			err = json.Unmarshal(data, &block)
-			return []dependencyBlock{block}, err
+		}
+		if hasKeys(value, configKeys) {
+			// A block with an expansion isn't evaluated, so it looks different. It has no outputs, but the rest of its
+			// configuration can use them. Without that, it can't do any harm.
+			dependencies, _ := value["dependency"].(map[string]any)
+			for _, name := range slices.Sorted(maps.Keys(dependencies)) {
+				if block, isObject := dependencies[name].(map[string]any); isObject && hasKeys(block, []string{"expansion"}) {
+					decoded, decodeErr := decodeBlock(block)
+					decoded.Name = name
+					blocks, err = append(blocks, decoded), errors.Join(err, decodeErr)
+				}
+			}
 		}
 		for _, key := range slices.Sorted(maps.Keys(value)) {
-			found, foundErr := findBlocks(value[key])
-			blocks, err = append(blocks, found...), errors.Join(err, foundErr)
+			add(value[key])
 		}
 	}
 	return blocks, err
+}
+
+func hasKeys(object map[string]any, keys []string) bool {
+	return !slices.ContainsFunc(keys, func(key string) bool {
+		_, found := object[key]
+		return !found
+	})
+}
+
+func decodeBlock(object map[string]any) (block dependencyBlock, err error) {
+	data, err := json.Marshal(object)
+	if err == nil {
+		err = json.Unmarshal(data, &block)
+	}
+	return block, err
 }
 
 // missingOutputs returns the names of the outputs that differ. A value may be sensitive, but a name isn't.

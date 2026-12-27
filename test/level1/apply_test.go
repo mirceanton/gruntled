@@ -659,6 +659,44 @@ func TestMockValuesAreNotApplied(t *testing.T) {
 	expansion := units["bad-read-expansion"]
 	expansion[0] = strings.Replace(expansion[0], "a.outputs", "a.config_path", 1)
 	units["bad-read-expansion"] = expansion
+	single := reads("a-renamed", newWith("{}")+shallow, "")
+	single[0] = strings.Replace(strings.Replace(single[0], `read.hcl")`, `read.hcl").dependency.a`, 1), "other.dependency.a", "other", 1)
+	units["bad-read-single"] = single
+	merged := reads("a-renamed", newWith("{}")+shallow, "")
+	merged[0] = strings.Replace(strings.Replace(merged[0], "read_terragrunt_config(", "merge(read_terragrunt_config(", 1),
+		`read.hcl")`, `read.hcl").dependency.a, { extra = 1 })`, 1)
+	merged[0] = strings.Replace(merged[0], "other.dependency.a", "other", 1)
+	units["bad-read-changed"] = merged
+	// Without the rest of its configuration, nothing can use the outputs of such a block.
+	harmless := reads("a-full", "expansion {\n  for_each = toset([\"x\"])\n}\n"+mocks, "")
+	harmless[0] = strings.Replace(harmless[0], `read.hcl")`, `read.hcl").dependency`, 1)
+	harmless[0] = strings.Replace(harmless[0], "local.other.dependency.a.outputs", `"real"`, 1)
+	units["good-read-expansion"] = harmless
+
+	// These are settings that a block is made from, and not blocks.
+	const almost = "enabled = false, inputs = null, mock_outputs_allowed_terraform_commands = null, " +
+		"mock_outputs_merge_strategy_with_state = null, mock_outputs_merge_with_state = null, name = \"a\""
+	for name, more := range map[string]string{
+		"plain":     "",
+		"name":      "name = \"a\"",
+		"extra":     "name = \"a\", outputs = { v = \"MOCK\" }, team = \"x\", enabled = false",
+		"expansion": "name = \"a\", expansion = { for_each = [\"x\"] }",
+		"no-skip":   almost + ", outputs = { v = \"other\" }",
+		"no-output": almost + ", skip = null",
+		"no-name":   strings.Replace(almost, "name = \"a\"", "name = null, outputs = null, skip = null", 1),
+		"types":     strings.Replace(almost, "enabled = false", "enabled = \"no\", outputs = null, skip = \"no\"", 1),
+	} {
+		object := "{ config_path = \"../a-full\", mock_outputs = { v = \"MOCK\" }, " + more + " }"
+		block := "dependency \"a\" {\n  config_path  = local.net.config_path\n  mock_outputs = local.net.mock_outputs\n}\n" +
+			"inputs = { v = dependency.a.outputs.v }\n"
+		units["good-object-"+name] = [2]string{"locals {\n  net  = " + object + "\n  list = [" + object + "]\n}\n" + block, resource}
+		common := filepath.Join(t.TempDir(), "common.hcl")
+		if err := os.WriteFile(common, []byte("locals {\n  net = "+object+"\n  dependency = { a = "+object+" }\n}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		units["good-object-read-"+name] = [2]string{"locals {\n  whole = read_terragrunt_config(\"" + common + "\")\n  net   = local.whole.locals.net\n" +
+			"  c     = read_terragrunt_config(\"" + common + "\").locals\n}\n" + block, resource}
+	}
 	const stackMocks = "mock_outputs = { full = { v = \"MOCK\" }, empty = { v = \"MOCK\" } }\n"
 	for name, unit := range map[string]string{"good-stack": "full", "bad-stack": "empty"} {
 		units[name] = uses("a-stack", stackMocks)

@@ -442,6 +442,12 @@ the command `render`, and their outputs don't say which of them are mocks. If th
 which file. So the stand-in gets the files that the unit reads from `terragrunt find --reading` and evaluates the block relative
 to each of them. Those whose outputs aren't the ones that Terragrunt found don't count. If none is left, the unit is refused.
 
+Terragrunt renders such a block as an object that always has the same ten keys, such as `name`, `outputs` and `skip`, even if they
+are null. The stand-in finds it by those, wherever `locals` keep it. An object that lacks one of them is an ordinary setting,
+even if it has a `config_path` and `mock_outputs`. Only an object that someone writes with all ten, a name and the right types
+can't be told from a block, so it is checked like one and can be refused. A block with an `expansion` has other keys, and only
+matters if `locals` keep its whole configuration, because it has no outputs itself.
+
 A project keeps working if its real outputs exist, even if it never sets `mock_outputs_allowed_terraform_commands`. Leaving
 `apply` out of that list avoids the refusal, except for a block with `enabled = false`, where Terragrunt ignores the list. Such a block must be enabled or lose its mocks. The check
 looks at what Terragrunt fills in, not at what the unit does with it, so it also refuses these:
