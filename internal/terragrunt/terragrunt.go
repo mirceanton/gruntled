@@ -35,6 +35,11 @@ type Unit struct {
 	ErrorText string
 	// Dependencies names the units this one depends on directly.
 	Dependencies []string
+	// Applied is the result of applying the unit. Only ApplyAll sets it, and Result is then that of the plan before it. It is
+	// Succeeded only if the whole unit is known to have been applied, and empty if nobody knows what happened.
+	Applied Result
+	// Lock is set if the unit wasn't applied because someone else holds the lock of its state.
+	Lock *Lock
 }
 
 // Versions holds the versions of the tools used.
@@ -88,7 +93,7 @@ var versionNumber = regexp.MustCompile(`\bv?(\d+\.\d+\.\d+\S*)`)
 // ToolVersions returns the versions of the tools that run in dir, without a leading v. If it can't tell the version of
 // one, it leaves that empty, still looks for the other and returns an error.
 //
-// env is the environment of the tools, here and in PlanAll, or nil for the one of this process.
+// env is the environment of the tools, here, in PlanAll and in ApplyAll, or nil for the one of this process.
 func ToolVersions(ctx context.Context, dir string, env []string, log io.Writer) (Versions, error) {
 	find := func(tool string) (string, error) {
 		text, err := output(ctx, dir, env, log, tool, "--version")
@@ -126,7 +131,7 @@ func PlanAll(ctx context.Context, dir string, env []string, scratch string, miss
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrStandIn, err)
 	}
-	downloads, err := createDownloadDir(dir)
+	downloads, err := createDownloadDir(dir, "gruntled-")
 	if err != nil {
 		fmt.Fprintln(log, err)
 		return nil, errors.New("can't create a directory for downloads in the working directory")
@@ -138,7 +143,7 @@ func PlanAll(ctx context.Context, dir string, env []string, scratch string, miss
 		}
 	}()
 	plans := filepath.Join(scratch, plansDir)
-	jsonDir := filepath.Join(scratch, "json")
+	jsonDir := filepath.Join(scratch, jsonPlansDir)
 	reportFile := filepath.Join(scratch, "report.json")
 
 	cmd := command(ctx, dir, env, "terragrunt", "run", "--all",
@@ -153,7 +158,55 @@ func PlanAll(ctx context.Context, dir string, env []string, scratch string, miss
 		return nil, fmt.Errorf("terragrunt run: %w", err)
 	}
 
-	// The run generates the units of stacks, so look for units after it.
+	found, err := findUnits(ctx, dir, env, reportFile, missingSubmodules, log)
+	if err != nil {
+		return nil, err
+	}
+	if len(found) == 0 {
+		return nil, fmt.Errorf("no units found in %s", dir)
+	}
+
+	units = make([]Unit, len(found))
+	var wait sync.WaitGroup
+	slots := make(chan struct{}, runtime.NumCPU())
+	for i, unit := range found {
+		units[i] = Unit{Name: unit.name, Dependencies: unit.dependencies}
+		if unit.problem != "" {
+			units[i].ErrorText = unit.problem + "\n"
+			continue
+		}
+		units[i].Result = unit.report.Result
+		units[i].Plan = readPlan(filepath.Join(jsonDir, unit.path, "tfplan.json"))
+		units[i].ErrorText = unit.report.errorText()
+		wait.Go(func() {
+			slots <- struct{}{}
+			defer func() { <-slots }()
+			file := filepath.Join(plans, unit.path, planFile)
+			show(ctx, dir, env, file, &units[i])
+			if err := planCheck(file); err != nil && units[i].Result == Succeeded {
+				units[i].Plan = nil
+				units[i].ErrorText += err.Error() + "\n"
+			}
+		})
+	}
+	wait.Wait()
+	return units, ctx.Err()
+}
+
+// foundUnit is a unit or a directory that may hold one, and what Terragrunt's report says about it.
+type foundUnit struct {
+	// path is relative to the working directory. name is the same, except for a unit in the working directory itself.
+	name, path string
+	// problem says why the unit can't have been run properly. It is private.
+	problem string
+	// report is empty if the report doesn't mention the unit.
+	report       reportEntry
+	dependencies []string
+}
+
+// findUnits returns every unit under dir after a run, sorted by name. The run generates the units of stacks, so an earlier
+// search would miss them.
+func findUnits(ctx context.Context, dir string, env []string, reportFile string, missingSubmodules []string, log io.Writer) ([]foundUnit, error) {
 	found, err := scanDisk(ctx, dir, missingSubmodules, log)
 	if err != nil {
 		return nil, err
@@ -187,46 +240,23 @@ func PlanAll(ctx context.Context, dir string, env []string, scratch string, miss
 	for name := range found.problems {
 		names[name] = true
 	}
-	if len(names) == 0 {
-		return nil, fmt.Errorf("no units found in %s", dir)
-	}
 
-	units = make([]Unit, len(names))
-	var wait sync.WaitGroup
-	slots := make(chan struct{}, runtime.NumCPU())
-	for i, name := range slices.Collect(maps.Keys(names)) {
-		units[i] = Unit{Name: name, Dependencies: dependencies[name]}
-		if problem := found.problems[name]; problem != "" {
-			units[i].ErrorText = problem + "\n"
-			continue
+	publicName := func(path string) string {
+		if path == "." {
+			return root
 		}
-		units[i].Result = report[name].Result
-		units[i].Plan = readPlan(filepath.Join(jsonDir, name, "tfplan.json"))
-		units[i].ErrorText = report[name].errorText()
-		wait.Go(func() {
-			slots <- struct{}{}
-			defer func() { <-slots }()
-			file := filepath.Join(plans, name, planFile)
-			show(ctx, dir, env, file, &units[i])
-			if err := planCheck(file); err != nil && units[i].Result == Succeeded {
-				units[i].Plan = nil
-				units[i].ErrorText += err.Error() + "\n"
-			}
-		})
+		return path
 	}
-	wait.Wait()
-	for i := range units {
-		if units[i].Name == "." {
-			units[i].Name = root
+	var units []foundUnit
+	for path := range names {
+		unit := foundUnit{name: publicName(path), path: path, problem: found.problems[path], report: report[path]}
+		for _, dependency := range dependencies[path] {
+			unit.dependencies = append(unit.dependencies, publicName(dependency))
 		}
-		for j, dependency := range units[i].Dependencies {
-			if dependency == "." {
-				units[i].Dependencies[j] = root
-			}
-		}
+		units = append(units, unit)
 	}
-	slices.SortFunc(units, func(a, b Unit) int { return strings.Compare(a.Name, b.Name) })
-	return units, ctx.Err()
+	slices.SortFunc(units, func(a, b foundUnit) int { return strings.Compare(a.name, b.name) })
+	return units, nil
 }
 
 // createDownloadDir returns a new directory for the sources that Terragrunt downloads and the modules that OpenTofu
@@ -234,7 +264,7 @@ func PlanAll(ctx context.Context, dir string, env []string, scratch string, miss
 // those, but also any state in them.
 //
 // It isn't in scratch, which can be in memory. Terragrunt doesn't look for units in it.
-func createDownloadDir(dir string) (string, error) {
+func createDownloadDir(dir, prefix string) (string, error) {
 	path, err := filepath.Abs(dir)
 	if err != nil {
 		return "", err
@@ -243,7 +273,7 @@ func createDownloadDir(dir string) (string, error) {
 	if err := os.MkdirAll(path, 0o700); err != nil {
 		return "", err
 	}
-	return os.MkdirTemp(path, "gruntled-")
+	return os.MkdirTemp(path, prefix)
 }
 
 func removeDownloadDir(path string) error {

@@ -48,6 +48,8 @@ type PublicUnit struct {
 	Provisional bool   `json:"provisional"`
 	// Counts is nil if the unit wasn't planned, because zeros would look like a unit without changes.
 	Counts *Counts `json:"counts,omitempty"`
+	// PlannedCounts replaces Counts in an apply. It is what the plan before the apply found, not what was applied.
+	PlannedCounts *Counts `json:"planned_counts,omitempty"`
 }
 
 // Completion says whether a run covered every unit and, for a drift check that did, what it found.
@@ -95,7 +97,11 @@ func Summarise(runID string, kind Kind, pr int, commit string, tools terragrunt.
 	}
 	for _, unit := range units {
 		public := PublicUnit{Name: unit.Name, Status: unit.Status, Provisional: unit.Provisional}
-		if unit.Status.Planned() {
+		switch {
+		case !unit.planned():
+		case kind == KindApply:
+			public.PlannedCounts = &unit.Counts
+		default:
 			public.Counts = &unit.Counts
 		}
 		summary.Units = append(summary.Units, public)

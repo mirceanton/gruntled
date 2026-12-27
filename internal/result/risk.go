@@ -24,13 +24,16 @@ func RunRisk(units []Unit) Risk {
 	return highest
 }
 
-// unitRisk returns None only for a unit without changes.
+// unitRisk returns None only for a unit without changes. An apply of a unit that couldn't be planned first is high risk,
+// because nobody knows what it changed.
 func unitRisk(unit Unit) Risk {
 	c := unit.Counts
 	switch {
-	case unit.Status == NoChanges:
+	case !unit.planned(), unit.BeforeApply != "" && unit.Status != Applied:
+		return High
+	case unit.Status == NoChanges, unit.BeforeApply == NoChanges:
 		return None
-	case unit.Status != Changes, c.Destroy+c.Replace+c.Forget > 0:
+	case c.Destroy+c.Replace+c.Forget > 0:
 		return High
 	case c.Update+c.Import+c.Move > 0:
 		return Medium

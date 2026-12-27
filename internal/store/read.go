@@ -64,6 +64,8 @@ type SavedRun struct {
 	RemovedUnits []string
 	// NotPlanned says why a run that failed planned nothing. It is empty if that isn't known.
 	NotPlanned result.NotPlanned
+	// AllApplied is true if an apply failed only after it had applied every unit, for example while it was cleaning up.
+	AllApplied bool
 	// Problem says why the files can't be relied on. It is empty if they can.
 	Problem string
 
@@ -306,6 +308,9 @@ func (r *SavedRun) readRecord(now time.Time) (Status, error) {
 	default:
 		return "", errors.New("run.json has a status that this version of gruntled doesn't know")
 	}
+	if len(saved.RemovedUnits) > 0 && r.Kind != result.KindPlan {
+		return "", errors.New("run.json contradicts itself")
+	}
 	r.RemovedUnits = saved.RemovedUnits
 	switch {
 	case saved.NotPlanned == "":
@@ -365,11 +370,13 @@ func (r *SavedRun) readSummary(succeeded bool) error {
 		// Only an apply can have done something before it was interrupted, see section 6 of docs/design.md.
 		r.Units = nil
 	}
+	want := result.Summarise(r.ID, r.Kind, r.PR, r.Commit, r.Tools, units)
 	if !succeeded {
+		// Even if every unit that is listed was applied, there may be others that the apply couldn't list. Then it isn't complete.
+		r.AllApplied = r.outcome == DidFail && r.Kind == result.KindApply && saved.Result == result.Complete && want.Result == result.Complete
 		return nil
 	}
 
-	want := result.Summarise(r.ID, r.Kind, r.PR, r.Commit, r.Tools, units)
 	outcome := map[result.Completion]Outcome{result.Complete: Planned, result.Clean: Clean, result.Drifted: Drifted}[want.Result]
 	risk := saved.Risk == want.Risk
 	if r.Kind == result.KindApply {

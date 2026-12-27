@@ -77,6 +77,21 @@ func TestWithoutCoverageSettings(t *testing.T) {
 	}
 }
 
+func TestWithoutApplySettings(t *testing.T) {
+	dropped := []string{
+		"TG_OUT_DIR=/plans", "TERRAGRUNT_OUT_DIR=/plans", "TG_JSON_OUT_DIR=/plans", "TG_NO_DEPENDENCY_OUTPUTS=true",
+		"TG_QUEUE_IGNORE_ERRORS=true", "TERRAGRUNT_IGNORE_DEPENDENCY_ERRORS=true", "TG_QUEUE_IGNORE_DAG_ORDER=true",
+		"TERRAGRUNT_IGNORE_DEPENDENCY_ORDER=true", "TG_SOURCE_UPDATE=true", "TERRAGRUNT_SOURCE_UPDATE=true",
+	}
+	// A plan keeps them.
+	if got := withoutCoverageSettings(dropped); !slices.Equal(got, dropped) {
+		t.Errorf("for a plan: got %q, want %q", got, dropped)
+	}
+	if got := withoutSettings(append(slices.Clone(dropped), "TG_PARALLELISM=2"), applySettings); !slices.Equal(got, []string{"TG_PARALLELISM=2"}) {
+		t.Errorf("for an apply: got %q", got)
+	}
+}
+
 // The settings are removed wherever the environment comes from, and only a given one is used if there is one.
 func TestCommandEnvironment(t *testing.T) {
 	t.Setenv("TG_FILTER", "process")

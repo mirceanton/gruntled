@@ -48,7 +48,9 @@ type record struct {
 	Status    Status      `json:"status"`
 	StartedAt time.Time   `json:"started_at"`
 	EndedAt   *time.Time  `json:"ended_at,omitempty"`
-	PostedAt  *time.Time  `json:"posted_at,omitempty"`
+	// LockIdentity is the name in the locks that an apply takes. Other runs take none.
+	LockIdentity string     `json:"lock_identity,omitempty"`
+	PostedAt     *time.Time `json:"posted_at,omitempty"`
 	// These are in summary.json too, but a run that fails early has none.
 	RemovedUnits []string          `json:"removed_units,omitempty"`
 	NotPlanned   result.NotPlanned `json:"not_planned,omitempty"`
@@ -113,6 +115,12 @@ func deleteLeftovers(runs string) {
 			_ = os.RemoveAll(dir)
 		}
 	}
+}
+
+// SetLockIdentity records the name in the locks that the run is about to take.
+func (r *Run) SetLockIdentity(name string) error {
+	r.record.LockIdentity = name
+	return r.saveJSON("run.json", r.record)
 }
 
 // Finish records how the run ended. Call it after saving everything else.

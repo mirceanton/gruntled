@@ -24,6 +24,8 @@ For UI work, follow the approved mocks in [docs/ui/](docs/ui/README.md).
 Observed with Terragrunt 1.2.0 and OpenTofu 1.13.2:
 
 - Terragrunt exits 0 after an interrupted apply, even when its report lists failed units. The report decides the result.
+- Terragrunt kills OpenTofu 30 seconds after it is interrupted itself, and a second interrupt makes OpenTofu stop without
+  saving its state. During an apply, only `gruntled`'s stand-in may interrupt OpenTofu.
 - Imports and moves have the action `no-op` in plan JSON. Check `importing` and `previous_address` as well.
 - `--json-out-dir` writes sensitive values in plain text, even with plan encryption on. Keep those files in scratch
   storage and delete them after counting.
@@ -31,6 +33,8 @@ Observed with Terragrunt 1.2.0 and OpenTofu 1.13.2:
   `-refresh=false` narrowed it. "Full coverage" in section 5 of the design has the rules. Check them when a tool version changes.
 - Terragrunt keeps using its cached copy of a module that changed. `--source-update` fixes that, but deletes any state in the
   cache, so `gruntled` uses a new `--download-dir` for each run.
+- Terragrunt fills in `mock_outputs` during an apply too, often without a word, unless
+  `mock_outputs_allowed_terraform_commands` forbids it. `mocks.go` finds out by evaluating the blocks with and without them.
 - A failed state save leaves `errored.tfstate` inside `.terragrunt-cache`. Search for it before any cleanup.
 
 ## Portability
