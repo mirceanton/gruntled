@@ -15,7 +15,7 @@ import (
 
 // While a state isn't saved, another apply could create its resources a second time. So applies are blocked until someone has
 // recovered it. Two things block: a record in the state directory, see package block, and any errored.tfstate in the working
-// directory.
+// directory, or anywhere in the work directory of a server.
 
 // ErrBlocked means that an apply didn't start, because an earlier one couldn't save a state or may not have saved it.
 var ErrBlocked = errors.New("applies are blocked, because an earlier one may not have saved a state. Recover it, then run gruntled unblock")
@@ -71,7 +71,12 @@ func checkBlock(config Config, dir, runID string, log io.Writer) error {
 		}
 		return ErrBlocked
 	}
-	files, err := terragrunt.UnsavedState(dir)
+	where := dir
+	if config.WorkDir != "" {
+		// A server can have been killed before it could record what a plan left.
+		where = config.WorkDir
+	}
+	files, err := terragrunt.UnsavedState(where)
 	if len(files) > 0 {
 		fmt.Fprintf(log, "An earlier apply couldn't save a state. Recover these files and run gruntled unblock.\nFiles: %q\n", files)
 		// The file alone blocks too, but it could be deleted before anyone has looked at it.
@@ -90,9 +95,14 @@ func checkBlock(config Config, dir, runID string, log io.Writer) error {
 
 // addBlock keeps applies from starting until Unblock is called. dir is where Terragrunt ran. log is private.
 func addBlock(config Config, dir, runID string, log io.Writer) error {
-	dir, err := filepath.Abs(dir)
+	b := block.Block{RunID: runID, Dir: config.WorkDir, Checkout: block.AnyCheckout}
+	var err error
+	if config.WorkDir == "" {
+		b.Checkout = ""
+		b.Dir, err = filepath.Abs(dir)
+	}
 	if err == nil {
-		err = block.Add(config.State, block.Block{RunID: runID, Dir: dir})
+		err = block.Add(config.State, b)
 	}
 	if err != nil {
 		fmt.Fprintln(log, err)

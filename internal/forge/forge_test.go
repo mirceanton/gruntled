@@ -120,7 +120,7 @@ func TestCommentHeading(t *testing.T) {
 
 func TestConclusionWithoutPlan(t *testing.T) {
 	for why, want := range map[result.NotPlanned]string{
-		result.Fork: "neutral", result.NoInfrastructureChanges: "success", result.MergeConflict: "failure", "new": "failure",
+		result.Fork: "neutral", result.NoInfrastructureChanges: "success", result.MergeConflict: "failure", result.CommittedState: "failure", "new": "failure",
 	} {
 		if why == "new" {
 			// Units and a good result must not hide a reason that this version doesn't know.

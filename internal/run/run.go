@@ -6,12 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
 	"syscall"
 	"time"
 
+	"github.com/mirceanton/gruntled/internal/block"
 	"github.com/mirceanton/gruntled/internal/git"
 	"github.com/mirceanton/gruntled/internal/result"
 	"github.com/mirceanton/gruntled/internal/store"
@@ -26,6 +28,9 @@ type Config struct {
 	Results, Scratch string
 	// State is the directory of the blocks that keep applies from starting, see package block. It is absolute.
 	State string
+	// WorkDir is the directory of a server that has Repo in it, and the states that plans left. It is empty outside the server.
+	// The checkouts in it come and go, so blocks are about all of it.
+	WorkDir string
 	// serverState is another such directory, which only Unblock uses. It is empty if State was chosen by the user.
 	serverState string
 	// commit is what is checked out in Repo, or nil if that isn't known yet.
@@ -239,6 +244,39 @@ func Execute(ctx context.Context, config Config, kind result.Kind) (*Outcome, er
 	return outcome, nil
 }
 
+// leftState reports whether a plan left an unsaved state outside of its downloads, or may have. file is the log of an apply, or
+// nil, and then short is the log. log is either.
+func leftState(config Config, dir string, file *os.File, short *shortLog, log io.Writer) bool {
+	printed := &short.printed
+	where := config.Repo
+	switch {
+	case file != nil:
+		// What Terragrunt starts writes to the file itself.
+		printed = &printedState{}
+		if _, err := io.Copy(printed, io.NewSectionReader(file, 0, math.MaxInt64)); err != nil {
+			fmt.Fprintln(log, "What the plan printed can't be searched for a state:", err)
+			return true
+		}
+		where = dir
+	case config.WorkDir == "":
+		// The files can be from before. The next apply finds them.
+		where = ""
+	}
+	if printed.found {
+		fmt.Fprintf(log, "OpenTofu printed %q, so it may have printed a state that is nowhere else. Look for it in this log.\n", block.PrintedMessage)
+		return true
+	}
+	if where == "" {
+		return false
+	}
+	files, err := terragrunt.UnsavedState(where)
+	if len(files) == 0 && err == nil {
+		return false
+	}
+	fmt.Fprintln(log, "A state couldn't be saved, or the search for it failed:", files, err)
+	return true
+}
+
 // runUnits plans every unit, applies them all if kind is an apply, and saves the log. After a plan it only sets the units.
 // It deletes everything else Terragrunt wrote for the run, except the downloads of an apply that didn't fully succeed.
 func runUnits(ctx context.Context, config Config, kind result.Kind, saved *store.Run) (done terragrunt.Applied, tools terragrunt.Versions, err error) {
@@ -312,16 +350,19 @@ func runUnits(ctx context.Context, config Config, kind result.Kind, saved *store
 		return done, tools, err
 	}
 	units, err := terragrunt.PlanAll(ctx, dir, config.Env, scratch, missing, kind != result.KindApply, log)
-	if kind != result.KindApply {
-		return terragrunt.Applied{Units: units}, tools, err
+	if !errors.Is(err, terragrunt.ErrUnsavedByHook) && leftState(config, dir, file, &short, log) {
+		err = errors.Join(err, terragrunt.ErrUnsavedByHook)
 	}
 	if errors.Is(err, terragrunt.ErrUnsavedByHook) {
-		// Nothing was applied, but the next apply mustn't rely on finding the file, or on being able to search for it.
+		// The next apply mustn't rely on finding a file, or on being able to search for it.
 		problem := addBlock(config, dir, saved.ID, log)
 		if problem == nil {
 			problem = errors.New("nothing can be applied until you recover it and run gruntled unblock")
 		}
 		return done, tools, errors.Join(err, problem)
+	}
+	if kind != result.KindApply {
+		return terragrunt.Applied{Units: units}, tools, err
 	}
 	if err != nil {
 		return done, tools, err

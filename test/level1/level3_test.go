@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -280,8 +281,52 @@ func TestServe(t *testing.T) {
 	})
 	expectUI(t, public+"/", "#10 has a merge conflict", "Its newest commit changes no infrastructure files", "From a fork")
 
+	// test/level3.sh runs gruntled unblock after this.
+	t.Log("a hook that leaves unsaved states, and then a commit that contains one")
+	hub.Checkout(t, "hook")
+	// OpenTofu runs in the downloads.
+	for unit, file := range map[string]string{"api": "errored.tfstate", "web": "'${get_terragrunt_dir()}/errored.tfstate'"} {
+		edit(t, filepath.Join(hub.Work, "infrastructure/app", unit, "terragrunt.hcl"), `//app"`, fmt.Sprintf(`//app"
+  before_hook "test" {
+    commands = ["plan"]
+    execute  = ["sh", "-c", "echo lost-%s >%s"]
+  }`, unit, file))
+	}
+	expect(push(12), "failure")
+	unsaved := func() string {
+		found, err := filepath.Glob("/data/work/unsaved-state/pr-12/*/errored.tfstate")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var states []string
+		for _, file := range found {
+			text, err := os.ReadFile(file)
+			if err != nil {
+				t.Fatal(err)
+			}
+			states = append(states, strings.TrimSpace(string(text)))
+		}
+		slices.Sort(states)
+		return strings.Join(states, " ")
+	}
+	waitFor(t, "the states to be moved", func() bool { return unsaved() == "lost-api lost-web" })
+	hub.Checkout(t, "state")
+	if err := os.WriteFile(filepath.Join(hub.Work, "infrastructure", "app", "errored.tfstate"), []byte("lost-3"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	expect(push(13), "failure", "contains an `errored.tfstate`")
+	hub.Checkout(t, "while-blocked")
+	expect(push(14), "success")
+	if records, err := filepath.Glob("/data/state/blocked/*.json"); err != nil || len(records) != 1 || unsaved() != "lost-api lost-web" {
+		t.Errorf("got blocks %q, error %v and states %q", records, err, unsaved())
+	}
+	if found := runs(t, "pr12"); len(found) != 1 {
+		t.Errorf("the commit was planned %d times", len(found))
+	}
+
 	received := hub.Received()
 	for _, private := range []string{
+		"lost-", "unsaved-state",
 		marker, "fails to plan on purpose", "terraform_data", "random_", "database_password", "mock-", "PRIVATE KEY", "conflicting",
 		os.Getenv("AWS_SECRET_ACCESS_KEY"), "fake-passphrase-for-tests",
 	} {

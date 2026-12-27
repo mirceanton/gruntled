@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -15,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/mirceanton/gruntled/internal/block"
 	"github.com/mirceanton/gruntled/internal/disk"
 	"github.com/mirceanton/gruntled/internal/process"
 )
@@ -53,15 +55,6 @@ var (
 	// ErrDamaged means that the copy was damaged. It has been deleted, so the next fetch starts again.
 	ErrDamaged = errors.New("the clone was damaged")
 )
-
-// Content returns the hash of what a file contains, and whether the repo in dir has a file with the same content.
-func Content(ctx context.Context, dir, file string) (hash string, known bool, err error) {
-	if hash, err = run(ctx, dir, "hash-object", "--no-filters", "--", file); err != nil {
-		return "", false, err
-	}
-	_, err = run(ctx, dir, "cat-file", "-e", hash)
-	return hash, err == nil, nil
-}
 
 // Fetch updates a branch of the bare repo in dir from url, and adds a commit to it. It creates the repo if needed. header
 // is sent with every HTTP request, and stays out of the repo and the process list.
@@ -218,6 +211,9 @@ type UnusableError struct {
 	Details string
 	// Conflict means that the commit and the branch can't be merged.
 	Conflict bool
+	// State means that there is an unsaved state among the files. Nothing was checked out then, so that it can't be taken for one
+	// that a plan left.
+	State bool
 }
 
 func (e *UnusableError) Error() string { return e.Reason + ": " + e.Details }
@@ -229,8 +225,8 @@ var ErrBranch = errors.New("the branch can't be checked out")
 var ErrSpace = errors.New("not enough space for the branch")
 
 // CheckOutMerged merges commit into a branch of the bare repo in dir and checks the result out in checkout, replacing
-// what is there. If anything has run in there, call disk.RemoveAll first, so that no state is lost. The branch itself doesn't change. The error is an UnusableError if the commit is to blame. After any
-// other, trying again can help.
+// what is there. If anything has run in there, save its unsaved states first. The branch itself doesn't change. The error is an
+// UnusableError if the commit is to blame. After any other, trying again can help.
 //
 // git doesn't say whose fault a failure is, and what it prints contains names from the commit. So this finds out by
 // trying what doesn't involve the commit.
@@ -301,10 +297,33 @@ func mergeTree(ctx context.Context, dir, branch, commit string) (string, error) 
 	return tree, err
 }
 
+// refuseStates returns an UnusableError if a tree has a file or link with the name of an unsaved state at any depth.
+func refuseStates(ctx context.Context, dir, tree string) error {
+	const enough = 20
+	var found []string
+	err := eachRecord(command(ctx, dir, "ls-tree", "-r", "-z", "--name-only", tree), 0, func(file string) error {
+		if path.Base(file) == block.StateFile && len(found) < enough {
+			found = append(found, file)
+		}
+		return nil
+	})
+	if err != nil || len(found) == 0 {
+		return err
+	}
+	return &UnusableError{Reason: "the commit contains an " + block.StateFile, State: true,
+		Details: fmt.Sprintf("Recover the states in these files and remove them from the commit: %q", found)}
+}
+
 func checkOutMerged(ctx context.Context, dir, checkout, branch, commit string) error {
 	tree, err := mergeTree(ctx, dir, branch, commit)
 	if err != nil {
 		return err
+	}
+	if commit != branch {
+		// Nobody can blame a commit for what the branch alone has.
+		if err := refuseStates(ctx, dir, tree); err != nil {
+			return err
+		}
 	}
 	merged, err := run(ctx, dir, "-c", "user.name=gruntled", "-c", "user.email=gruntled@localhost",
 		"commit-tree", "-p", branch, "-p", commit, "-m", "Merge "+commit, tree)

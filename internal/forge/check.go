@@ -31,6 +31,11 @@ var whyUnplanned = map[result.NotPlanned]unplanned{
 		conclusion: "failure", title: "Merge conflict", hasRun: true,
 		text: "This pull request conflicts with the branch it targets, so nothing was planned. Resolve the conflict and push the result.",
 	},
+	result.CommittedState: {
+		conclusion: "failure", title: "Unsaved state in the commit", hasRun: true,
+		text: "This pull request contains an `errored.tfstate`, so nothing was planned. OpenTofu writes that file if it can't save a state. " +
+			"Recover the state, remove the file from the pull request and push the result.",
+	},
 	result.GaveUp: {
 		conclusion: "failure", title: "Gave up", hasRun: true,
 		text: fmt.Sprintf("gruntled gave up after %d attempts, so nothing was planned. Push a new commit to try again.", result.MaxAttempts),

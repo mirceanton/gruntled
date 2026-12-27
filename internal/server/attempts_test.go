@@ -2,6 +2,7 @@ package server_test
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -11,6 +12,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/mirceanton/gruntled/internal/block"
+	"github.com/mirceanton/gruntled/internal/run"
 )
 
 type attempt struct {
@@ -247,54 +251,270 @@ func TestCloneThatFillsTheVolume(t *testing.T) {
 	}
 }
 
-func TestUnsavedStateIsKept(t *testing.T) {
-	e := setUp(t)
-	e.github.Checkout(t, "committed")
-	write(t, filepath.Join(e.github.Work, "infrastructure", "errored.tfstate"), "committed")
-	commit := e.github.Push(t)
-	e.github.SetPullRequest(1, commit)
-	stop := e.start(t)
-	e.check(t, commit)
-	stop()
-	write(t, filepath.Join(e.work, "plan", "infrastructure", ".terragrunt-cache", "x", "errored.tfstate"), marker)
-	e.start(t)
-	e.check(t, e.open(t, 2))
-	kept, err := filepath.Glob(filepath.Join(e.work, "unsaved-state", "*"))
-	if err != nil || len(kept) != 1 {
-		t.Fatalf("got %v, %v, want one state", kept, err)
+// unsaved returns the paths of the states that plans left, below the directory where they are kept.
+func (e *environment) unsaved(t *testing.T) []string {
+	t.Helper()
+	root := filepath.Join(e.work, "unsaved-state")
+	files, err := filepath.Glob(filepath.Join(root, "*", "*", "errored.tfstate"))
+	if err != nil {
+		t.Fatal(err)
 	}
-	if data, err := os.ReadFile(kept[0]); err != nil || string(data) != marker {
-		t.Errorf("got %q, %v", data, err)
+	for i, file := range files {
+		files[i], _ = filepath.Rel(root, file)
 	}
-	if !strings.Contains(e.log.String(), "a plan left a state that OpenTofu couldn't save") {
-		t.Error("the log doesn't mention it")
+	return files
+}
+
+// blocks returns the blocks in the server's state directory. They must all be about the whole work directory.
+func (e *environment) blocks(t *testing.T) []block.Block {
+	t.Helper()
+	blocks, err := block.List(filepath.Join(filepath.Dir(e.work), "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, b := range blocks {
+		if b.Dir != e.work || !b.IsHere(e.work) {
+			t.Errorf("got block %+v", b)
+		}
+	}
+	return blocks
+}
+
+func (e *environment) unblock() error {
+	_, err := run.Unblock(run.Config{Repo: filepath.Join(e.work, "plan"), State: filepath.Join(filepath.Dir(e.work), "state")})
+	return err
+}
+
+// A hook can apply something. Wherever OpenTofu leaves the state then, applies are blocked, and other pull requests get plans.
+func TestUnsavedStateOfAHook(t *testing.T) {
+	const findDownloads = "for word; do [ \"$last\" != --download-dir ] || downloads=$word; last=$word; done; mkdir -p \"$downloads/x\"; "
+	for name, test := range map[string]struct {
+		hook string
+		file bool
+	}{
+		"downloads": {findDownloads + "echo lost >$downloads/x/errored.tfstate", true},
+		"source":    {"echo lost >network/errored.tfstate", true},
+		"root":      {"echo lost >../errored.tfstate", true},
+		"printed":   {"echo '| Error: Failed to create local state file'", false},
+		"failed":    {"echo lost >network/errored.tfstate; kill -9 $$", true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := setUp(t)
+			write(t, filepath.Join(e.calls, "broken"), test.hook)
+			e.start(t)
+			first := e.open(t, 7)
+			if check := e.check(t, first); check.Conclusion != "failure" {
+				t.Errorf("got check %+v", check)
+			}
+			if test.file {
+				eventually(t, "the state to be moved, also without another plan", func() bool { return len(e.unsaved(t)) == 1 })
+			}
+			if err := os.Remove(filepath.Join(e.calls, "broken")); err != nil {
+				t.Fatal(err)
+			}
+			if check := e.check(t, e.open(t, 8)); check.Conclusion != "success" {
+				t.Errorf("got check %+v for another pull request", check)
+			}
+			if got := strings.Count(e.log.String(), "msg=planning pr=7 "); got != 1 {
+				t.Errorf("the commit was planned %d times", got)
+			}
+			if blocks := e.blocks(t); len(blocks) != 1 || !strings.Contains(blocks[0].RunID, "pr7") {
+				t.Errorf("got blocks %+v, want one that names the run", blocks)
+			}
+			kept := e.unsaved(t)
+			if !test.file {
+				if err := e.unblock(); len(kept) != 0 || err != nil {
+					t.Errorf("got %q and error %v", kept, err)
+				}
+				return
+			}
+			if len(kept) != 1 || !strings.HasPrefix(kept[0], "pr-7/") {
+				t.Fatalf("got %q, want one state", kept)
+			}
+			file := filepath.Join(e.work, "unsaved-state", kept[0])
+			if data, err := os.ReadFile(file); err != nil || string(data) != "lost\n" {
+				t.Errorf("got %q, %v", data, err)
+			}
+			if about, err := os.ReadFile(filepath.Join(filepath.Dir(file), "about.txt")); err != nil || !strings.Contains(string(about), filepath.Join(e.work, "plan")) {
+				t.Errorf("got %q, %v", about, err)
+			}
+			if err := e.unblock(); !errors.As(err, new(*run.StillUnsavedError)) {
+				t.Errorf("got error %v although the state is still there", err)
+			}
+			if err := errors.Join(os.Remove(file), e.unblock()); err != nil || len(e.blocks(t)) != 0 {
+				t.Errorf("got error %v", err)
+			}
+		})
+	}
+}
+
+// Whenever the server is killed, the next one keeps a state that a plan left, and doesn't block because of anything else.
+func TestKilledAroundAnUnsavedState(t *testing.T) {
+	for name, test := range map[string]struct {
+		file string
+		want string
+	}{
+		"before the checkout":                 {"", ""},
+		"before Terragrunt starts":            {"plan/infrastructure/network/terragrunt.hcl", ""},
+		"during the plan":                     {"plan/infrastructure/.terragrunt-cache/x/errored.tfstate", "pr-1/"},
+		"between the move and the block":      {"unsaved-state/pr-3/hash/errored.tfstate", "pr-3/hash/"},
+		"after a move that failed, like this": {".gruntled-unsaved-pr-4/errored.tfstate", "pr-4/"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := setUp(t)
+			stop := e.start(t)
+			e.check(t, e.open(t, 1))
+			stop()
+			if test.file != "" {
+				write(t, filepath.Join(e.work, test.file), marker)
+			}
+			e.start(t)
+			if check := e.check(t, e.open(t, 2)); check.Conclusion != "success" {
+				t.Errorf("got check %+v", check)
+			}
+			kept, blocks := e.unsaved(t), e.blocks(t)
+			if test.want == "" {
+				if len(kept) != 0 || len(blocks) != 0 {
+					t.Errorf("got states %q and blocks %+v", kept, blocks)
+				}
+				return
+			}
+			if len(kept) != 1 || !strings.HasPrefix(kept[0], test.want) || len(blocks) != 1 {
+				t.Fatalf("got states %q and blocks %+v", kept, blocks)
+			}
+			if data, err := os.ReadFile(filepath.Join(e.work, "unsaved-state", kept[0])); err != nil || string(data) != marker {
+				t.Errorf("got %q, %v", data, err)
+			}
+		})
+	}
+}
+
+// Nothing is lost with a file that is committed, so it only fails the pull request.
+func TestCommittedState(t *testing.T) {
+	for name, commit := range map[string]func(dir string) error{
+		"file": func(dir string) error { return os.WriteFile(filepath.Join(dir, "errored.tfstate"), nil, 0o600) },
+		"link": func(dir string) error { return os.Symlink("elsewhere", filepath.Join(dir, "errored.tfstate")) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := setUp(t)
+			e.github.Checkout(t, "feature")
+			dir := filepath.Join(e.github.Work, "infrastructure", "secret-name", ".terragrunt-cache", "a", "b")
+			if err := errors.Join(os.MkdirAll(dir, 0o700), commit(dir)); err != nil {
+				t.Fatal(err)
+			}
+			head := e.github.Push(t)
+			e.github.SetPullRequest(1, head)
+			e.start(t)
+			check := e.check(t, head)
+			if check.Conclusion != "failure" || !strings.Contains(check.Output.Summary, "contains an `errored.tfstate`") ||
+				strings.Contains(fmt.Sprint(check), "secret-name") {
+				t.Errorf("got check %+v", check)
+			}
+			if kept, blocks := e.unsaved(t), e.blocks(t); len(kept) != 0 || len(blocks) != 0 || exists(filepath.Join(e.work, "plan")) {
+				t.Errorf("got states %q and blocks %+v", kept, blocks)
+			}
+		})
 	}
 }
 
 // Otherwise a pull request could fill the volume for good with files that nobody deletes.
-func TestKeptStateIsLimited(t *testing.T) {
+func TestKeptStatesAreLimited(t *testing.T) {
 	e := setUp(t)
 	stop := e.start(t)
 	e.check(t, e.open(t, 1))
 	stop()
-	for n, size := range []int64{40 << 20, 30 << 20, 1 << 40} {
-		file := filepath.Join(e.work, "plan", fmt.Sprint("left-", n), "errored.tfstate")
-		write(t, file, fmt.Sprint(n))
-		// The files are sparse.
-		if err := os.Truncate(file, size); err != nil {
-			t.Fatal(err)
-		}
+	for owner := range 4 {
+		sparse(t, filepath.Join(e.work, "unsaved-state", fmt.Sprint("pr-", owner+10), "hash", "errored.tfstate"), 13<<20)
+	}
+	for n, size := range []int64{8 << 20, 8 << 20, 5 << 20, 17 << 20, 1 << 40} {
+		sparse(t, filepath.Join(e.work, "plan", fmt.Sprint("left-", n), "errored.tfstate"), size)
+	}
+	if err := os.Symlink("nowhere", filepath.Join(e.work, "plan", "errored.tfstate")); err != nil {
+		t.Fatal(err)
 	}
 	e.start(t)
 	if check := e.check(t, e.open(t, 2)); check.Conclusion != "success" {
 		t.Errorf("got check %+v", check)
 	}
-	kept, err := filepath.Glob(filepath.Join(e.work, "unsaved-state", "*"))
-	if err != nil || len(kept) != 1 {
-		t.Errorf("got %v, %v, want one state", kept, err)
+	// The order in which files are found isn't defined, so either size of the ones that fit can be kept.
+	var own []string
+	size := int64(0)
+	for _, file := range e.unsaved(t) {
+		if strings.HasPrefix(file, "pr-1/") {
+			own = append(own, file)
+			info, err := os.Lstat(filepath.Join(e.work, "unsaved-state", file))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(file, "not-kept") && info.Mode().IsRegular() && info.Size() != 0 {
+				t.Errorf("got %d bytes in place of the files that don't fit", info.Size())
+			} else if info.Mode().IsRegular() {
+				size += info.Size()
+			}
+		}
 	}
-	if got := strings.Count(e.log.String(), "a state that OpenTofu couldn't save was deleted"); got != 2 {
-		t.Errorf("the log mentions %d deleted states, want 2", got)
+	if len(own) != 2 || size != 8<<20 && size != 5<<20 {
+		t.Errorf("got %q with %d bytes, want one of the states and an empty file", own, size)
+	}
+	about, err := os.ReadFile(filepath.Join(e.work, "unsaved-state", "pr-1", "not-kept", "about.txt"))
+	if err != nil || strings.Count(string(about), "\n") != 1 || !strings.Contains(string(about), "files with this name weren't kept") {
+		t.Errorf("got %q, %v", about, err)
+	}
+	if blocks := e.blocks(t); len(blocks) != 1 {
+		t.Errorf("got blocks %+v", blocks)
+	}
+	if got := strings.Count(e.log.String(), "a state that OpenTofu couldn't save was deleted"); got != 1 {
+		t.Errorf("the log mentions deleted states %d times", got)
+	}
+}
+
+func sparse(t *testing.T, file string, size int64) {
+	t.Helper()
+	write(t, file, "")
+	if err := os.Truncate(file, size); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Then the whole checkout stays, and doesn't keep others from being planned. It is dealt with once that works again.
+func TestStateThatCannotBeMoved(t *testing.T) {
+	e := setUp(t)
+	stop := e.start(t)
+	e.check(t, e.open(t, 1))
+	stop()
+	unsaved := filepath.Join(e.work, "unsaved-state")
+	if err := os.RemoveAll(unsaved); err != nil {
+		t.Fatal(err)
+	}
+	write(t, unsaved, "in the way")
+	write(t, filepath.Join(e.work, "plan", "infrastructure", "errored.tfstate"), marker)
+	stop = e.start(t)
+	for number := 2; number < 4; number++ {
+		if check := e.check(t, e.open(t, number)); check.Conclusion != "success" {
+			t.Errorf("got check %+v", check)
+		}
+	}
+	stop()
+	aside := filepath.Join(e.work, ".gruntled-unsaved-pr-1")
+	if data, err := os.ReadFile(filepath.Join(aside, "infrastructure", "errored.tfstate")); err != nil || string(data) != marker {
+		t.Errorf("got %q, %v", data, err)
+	}
+	if blocks := e.blocks(t); len(blocks) != 1 {
+		t.Errorf("got blocks %+v", blocks)
+	}
+	if err := e.unblock(); !errors.As(err, new(*run.StillUnsavedError)) {
+		t.Errorf("got error %v although the state is still there", err)
+	}
+	if err := os.Remove(unsaved); err != nil {
+		t.Fatal(err)
+	}
+	e.start(t)
+	e.check(t, e.open(t, 4))
+	if kept := e.unsaved(t); len(kept) != 1 || !strings.HasPrefix(kept[0], "pr-1/") || exists(aside) {
+		t.Errorf("got %q", kept)
+	}
+	if blocks := e.blocks(t); len(blocks) != 1 {
+		t.Errorf("got blocks %+v", blocks)
 	}
 }
 

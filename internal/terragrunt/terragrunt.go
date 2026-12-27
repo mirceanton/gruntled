@@ -120,8 +120,9 @@ func ToolVersions(ctx context.Context, dir string, env []string, log io.Writer) 
 	return Versions{Terragrunt: terragrunt, OpenTofu: tofu}, errors.Join(terragruntErr, tofuErr)
 }
 
-// ErrUnsavedByHook means that a plan's downloads have a state, or may have one, that a hook couldn't save.
-var ErrUnsavedByHook = errors.New("a hook may have left a state that couldn't be saved, so the downloaded sources stay in the working directory")
+// ErrUnsavedByHook means that a plan left a state that couldn't be saved, or may have. A plan saves none itself, but a hook in it can
+// apply something. If the state is in the downloads, they stay.
+var ErrUnsavedByHook = errors.New("a hook may have left a state that couldn't be saved")
 
 // PlanAll plans every unit under dir and returns them sorted by name. A unit that fails to plan is not an error.
 //
@@ -147,7 +148,6 @@ func PlanAll(ctx context.Context, dir string, env []string, scratch string, miss
 		return nil, errors.New("can't create a directory for downloads in the working directory")
 	}
 	defer func() {
-		// A plan saves no state, but a hook can apply something.
 		if files, searchErr := UnsavedState(downloads); len(files) > 0 || searchErr != nil {
 			fmt.Fprintln(log, "A state couldn't be saved, or the search for it failed:", files, searchErr)
 			err = errors.Join(err, ErrUnsavedByHook)

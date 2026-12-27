@@ -481,7 +481,7 @@ func checkApply(scratch, unit, file string, args []string, stopped func() bool) 
 }
 
 // unsavedState is the file in which OpenTofu keeps state that it couldn't save.
-const unsavedState = "errored.tfstate"
+const unsavedState = block.StateFile
 
 // checkApplyArguments returns an error unless a tofu apply command locks the state and is known to apply the whole unit
 // without a saved plan. env is used like in command.

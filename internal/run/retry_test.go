@@ -458,31 +458,72 @@ func TestUnblockInNewCheckout(t *testing.T) {
 	}
 }
 
-// A hook of the plan before an apply can leave a state too, and nothing about that is temporary.
+// A hook of any plan can leave a state too, and nothing about that is temporary.
 func TestUnsavedStateOfAHookBlocksApplies(t *testing.T) {
-	for name, hook := range map[string]string{
-		"found": `echo state >"$downloads/errored.tfstate"`, "search failed": `mkdir "$downloads/closed"; chmod 0 "$downloads/closed"`,
+	old := maxLog
+	maxLog = 2000
+	t.Cleanup(func() { maxLog = old })
+	const long = `i=0; while [ $i -lt 200 ]; do echo "a line that is long enough"; i=$((i+1)); done; `
+	for name, test := range map[string]struct {
+		hook  string
+		kinds []result.Kind
+	}{
+		"found":         {`echo state >"$downloads/errored.tfstate"`, []result.Kind{result.KindPlan, result.KindApply}},
+		"search failed": {`mkdir "$downloads/closed"; chmod 0 "$downloads/closed"`, []result.Kind{result.KindApply}},
+		// Other plans can't tell it from an old one, and the next apply finds it.
+		"in the source": {`echo state >errored.tfstate`, []result.Kind{result.KindApply}},
+		"printed": {long + `printf "Error: Failed to create local"; sleep 0.2; echo " state file"; ` + long,
+			[]result.Kind{result.KindPlan, result.KindDrift, result.KindApply}},
 	} {
-		t.Run(name, func(t *testing.T) {
-			if os.Getuid() == 0 && name != "found" {
-				t.Skip("root can search everything")
-			}
-			p := newProject(t, succeed)
-			replace(t, filepath.Join(filepath.Dir(p.config.Repo), "bin", "terragrunt"), "  *\" apply \"*)", `  *" plan "*)
+		for _, kind := range test.kinds {
+			t.Run(name+" "+string(kind), func(t *testing.T) {
+				if os.Getuid() == 0 && name == "search failed" {
+					t.Skip("root can search everything")
+				}
+				p := newProject(t, succeed)
+				replace(t, filepath.Join(filepath.Dir(p.config.Repo), "bin", "terragrunt"), "  *\" apply \"*)", `  *" plan "*)
     while [ "$1" != --download-dir ]; do shift; done
     downloads=$2
-    `+hook+` ;;
+    `+test.hook+` ;;
   *" apply "*)`)
-			attempts := 0
-			_, err := Apply(t.Context(), p.config, quick, func(Attempt) { attempts++ })
-			if !errors.Is(err, terragrunt.ErrUnsavedByHook) || attempts != 1 || p.applies(t) != 0 {
-				t.Errorf("got error %v after %d attempts", err, attempts)
-			}
-			if blocks, err := block.List(p.config.State); err != nil || len(blocks) != 1 {
-				t.Errorf("got blocks %+v and error %v, want one", blocks, err)
-			}
-			_ = exec.Command("chmod", "-R", "700", p.config.Repo).Run()
-		})
+				excused := false
+				p.config.Excuse = func(error) error { excused = true; return errors.New("excused") }
+				attempts := 1
+				var err error
+				if kind == result.KindApply {
+					attempts = 0
+					_, err = Apply(t.Context(), p.config, quick, func(Attempt) { attempts++ })
+				} else {
+					_, err = Execute(t.Context(), p.config, kind)
+				}
+				if !errors.Is(err, terragrunt.ErrUnsavedByHook) || attempts != 1 || p.applies(t) != 0 || excused {
+					t.Errorf("got error %v after %d attempts, excused: %t", err, attempts, excused)
+				}
+				if blocks, err := block.List(p.config.State); err != nil || len(blocks) != 1 {
+					t.Errorf("got blocks %+v and error %v, want one", blocks, err)
+				}
+				_ = exec.Command("chmod", "-R", "700", p.config.Repo).Run()
+				if _, err := Execute(t.Context(), p.config, result.KindApply); !errors.Is(err, ErrBlocked) {
+					t.Errorf("got error %v from the next apply", err)
+				}
+			})
+		}
+	}
+}
+
+// A server can be killed before it has a record of what a plan left.
+func TestStateInTheWorkDirectoryBlocksApplies(t *testing.T) {
+	p := newProject(t, succeed)
+	p.config.WorkDir = filepath.Dir(p.config.Repo)
+	file := filepath.Join(p.config.WorkDir, "unsaved-state", "pr-1", "hash", "errored.tfstate")
+	if err := errors.Join(os.MkdirAll(filepath.Dir(file), 0o700), os.WriteFile(file, nil, 0o600)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Execute(t.Context(), p.config, result.KindApply); !errors.Is(err, ErrBlocked) || p.applies(t) != 0 {
+		t.Errorf("got error %v", err)
+	}
+	if blocks, err := block.List(p.config.State); err != nil || len(blocks) != 1 || !blocks[0].IsHere(p.config.WorkDir) {
+		t.Errorf("got blocks %+v and error %v", blocks, err)
 	}
 }
 

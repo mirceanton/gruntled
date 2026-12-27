@@ -118,8 +118,12 @@ if [[ $(wc -l <<<"$processes") -ne 1 ]]; then
   echo "FAIL: plans left processes behind: $processes" >&2
   failed=1
 fi
-# Nothing tells gruntled unblock where the server keeps its blocks.
-docker exec "${prefix}runner" sh -c 'mkdir -p /data/state/blocked && echo "{\"schema\": 1, \"dir\": \"/data/work\", \"checkout\": \"any\"}" >/data/state/blocked/test.json'
+# The tests have left two unsaved states. Nothing tells gruntled unblock where the server keeps its blocks.
+if output=$(docker exec "${prefix}runner" gruntled unblock 2>&1) || [[ $output != *"there is still a file with an unsaved state"* ]]; then
+  echo "FAIL: unblock ignored the unsaved states: $output" >&2
+  failed=1
+fi
+docker exec "${prefix}runner" find /data/work -name errored.tfstate -delete
 if ! output=$(docker exec "${prefix}runner" gruntled unblock 2>&1) || [[ $output != *"Applies can start again."* ]]; then
   echo "FAIL: unblock didn't find the server's block: $output" >&2
   failed=1

@@ -94,7 +94,7 @@ func configFromEnv(ctx context.Context) (config, error) {
 	if c.run, err = run.ConfigFromEnv(filepath.Join(c.workDir, planDir)); err != nil {
 		return c, err
 	}
-	c.run.State = c.stateDir
+	c.run.State, c.run.WorkDir = c.stateDir, c.workDir
 	c.infraSetting = setting("INFRA_PATHS", defaultInfraPaths)
 	c.infraPaths, err = parseInfraPaths(c.infraSetting, c.run.WorkingDir)
 	return c, err

@@ -337,7 +337,8 @@ var recovery = []recoveryStep{
 	{1, "Open a shell in the runner container and find the saved file. If there are several, do steps 2 and 3 for each. Go to the unit’s " +
 		"directory in the same checkout. If the file is empty or missing, OpenTofu may have printed the state into a .stderr file " +
 		"instead, which the second command finds. Then copy its line that starts with { to a new file in /scratch, and use that. " +
-		"Delete nothing before you have looked there.",
+		"Delete nothing before you have looked there. An about.txt next to the file says where a pull request’s plan left it. Then use " +
+		"a checkout of that pull request. If it says that files weren’t kept, compare the real resources with the stored state.",
 		commands("find /data/work -name errored.tfstate", "grep -l '^{' /data/state/blocked/*.stderr", `file="<path of the file>"`)},
 	{2, "Decrypt a copy in memory, and compare it with the stored state. Continue only if the copy’s serial is higher and the lineage " +
 		"is the same. Only after a unit’s first apply is another lineage fine.",

@@ -568,6 +568,8 @@ func (s *server) do(ctx context.Context, item queue.Item) {
 	switch item.Kind {
 	case queue.Plan:
 		s.planCommit(ctx, item)
+		// A state that the plan left should soon be where it stays. If this fails, the next plan reports it.
+		_ = s.cleanUp(ctx)
 	default:
 		s.log.Error("the server can't do this kind of work yet", "kind", int(item.Kind))
 	}
@@ -713,6 +715,7 @@ func (s *server) plan(ctx context.Context, pr store.PullRequest) error {
 		}
 		config.RemovedUnits = removedUnits(config.WorkingDir, changes)
 	}
+	s.rememberPlan(pr)
 	// If the comparison failed, this normally fails too, and finds out why.
 	err = git.CheckOutMerged(limited, repo, config.Repo, s.config.branch, pr.Head)
 	var unusable *git.UnusableError
@@ -721,8 +724,11 @@ func (s *server) plan(ctx context.Context, pr store.PullRequest) error {
 		return errors.Join(ctx.Err(), err)
 	case errors.As(err, &unusable):
 		var why result.NotPlanned
-		if unusable.Conflict {
+		switch {
+		case unusable.Conflict:
 			why = result.MergeConflict
+		case unusable.State:
+			why = result.CommittedState
 		}
 		return errors.Join(reason.Wrap(unusable.Reason, err), s.saveFailed(pr, why, unusable.Details))
 	case limited.Err() != nil:

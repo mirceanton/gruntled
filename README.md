@@ -218,6 +218,10 @@ printed. Then delete the file, and go on like without a printed state below.
 If the line is cut off, `tofu` can't read it, and what follows below is all that is left. At the end, delete the `.stderr` file too.
 Don't delete anything before you have looked at both files and the log.
 
+**If the server moved the file,** it is in `/data/work/unsaved-state`, because a hook in a pull request's plan applied something. The
+`about.txt` next to it says which pull request that was and where the file was. Run the commands above in that directory of a checkout of
+the pull request. An empty file in a directory called `not-kept` stands for files that were too large or too many to keep.
+
 **If nothing printed a state either,** something killed OpenTofu or `gruntled`. Compare the real resources with the stored state,
 and import or delete what is missing there. Then run `gruntled unblock`.
 

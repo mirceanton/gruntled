@@ -422,8 +422,11 @@ func Clean(state string) error {
 	return problems
 }
 
-// printedState is what OpenTofu says when it can't write an errored.tfstate and prints the state instead.
-var printedState = []byte("Failed to create local state file")
+// StateFile is the name of the file in which OpenTofu keeps a state that it couldn't save.
+const StateFile = "errored.tfstate"
+
+// PrintedMessage is what OpenTofu says when it can't write that file either and prints the state instead.
+var PrintedMessage = []byte("Failed to create local state file")
 
 // PrintedState returns the outputs of a block that hold a printed state, or may hold a part of one. Nobody but the user can
 // tell whether it was recovered, so the files must stay until the user deletes them.
@@ -439,7 +442,7 @@ func (b *Block) PrintedState() ([]string, error) {
 		}
 		// OpenTofu prints the state in one line, and says why only after that. It may not have come so far.
 		started := strings.HasSuffix(file, stderrSuffix) && (bytes.HasPrefix(text, []byte("{")) || bytes.Contains(text, []byte("\n{")))
-		if started || bytes.Contains(text, printedState) {
+		if started || bytes.Contains(text, PrintedMessage) {
 			found = append(found, file)
 		}
 	}
