@@ -36,14 +36,21 @@ type Counts struct {
 	Output  int `json:"output"`
 }
 
-// Unit is the result of one unit. Counts are only meaningful when Status is planned.
+// Unit is the result of one unit. Counts are only meaningful if it was planned.
 type Unit struct {
 	Name   string
 	Status Status
 	Counts Counts
+	// BeforeApply is the unit's status in the plan before an apply. It is empty in other runs.
+	BeforeApply Status
 	// Provisional means that a unit this one depends on, directly or not, has changes in the same plan. This unit's real
 	// changes may differ once those are applied, even if it has none now.
 	Provisional bool
+}
+
+// planned reports whether the unit was planned successfully, which says nothing about its apply.
+func (u Unit) planned() bool {
+	return u.Status.Planned() || u.BeforeApply.Planned()
 }
 
 // Classify returns the result of each unit, in the same order.
@@ -64,6 +71,24 @@ func Classify(planned []terragrunt.Unit) []Unit {
 		units[i] = unit
 	}
 	markProvisional(units, planned)
+	return units
+}
+
+// ClassifyApply returns the result of each unit of an apply, in the same order. The status comes only from the apply, and
+// everything else from the plan before it.
+func ClassifyApply(applied []terragrunt.Unit) []Unit {
+	units := Classify(applied)
+	for i, a := range applied {
+		units[i].BeforeApply, units[i].Status = units[i].Status, Unknown
+		switch a.Applied {
+		case terragrunt.Succeeded:
+			units[i].Status = Applied
+		case terragrunt.Failed:
+			units[i].Status = Failed
+		case terragrunt.EarlyExit:
+			units[i].Status = Blocked
+		}
+	}
 	return units
 }
 

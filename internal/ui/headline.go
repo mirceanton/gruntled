@@ -94,6 +94,9 @@ func (v *view) incomplete(run *store.SavedRun) string {
 	case store.Unknown:
 		return "The saved files can’t be relied on: " + oneLine(run.Problem) + "."
 	}
+	if run.AllApplied {
+		return "Every unit was applied, but something went wrong after that. The log may say why."
+	}
 	var parts []string
 	for _, kind := range []struct {
 		status result.Status

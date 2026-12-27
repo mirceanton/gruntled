@@ -30,16 +30,31 @@ var coverageSettings = []string{
 	"MODULES_THAT_INCLUDE", "STRICT_INCLUDE",
 }
 
-// withoutCoverageSettings returns an environment without those variables, and without TF_DATA_DIR, which can make OpenTofu
+// applySettings holds more variables like that, which are removed only for an apply. They make it use saved plans or mock
+// values, ignore failed dependencies or the order, or delete state that couldn't be saved.
+var applySettings = []string{
+	"OUT_DIR", "JSON_OUT_DIR", "NO_DEPENDENCY_OUTPUTS", "QUEUE_IGNORE_ERRORS", "QUEUE_IGNORE_DAG_ORDER", "SOURCE_UPDATE",
+	// These exist only with the TERRAGRUNT_ prefix.
+	"IGNORE_DEPENDENCY_ERRORS", "IGNORE_DEPENDENCY_ORDER",
+}
+
+// withoutCoverageSettings returns an environment without coverageSettings, and without TF_DATA_DIR, which can make OpenTofu
 // use modules that it installed in an earlier run.
 func withoutCoverageSettings(environment []string) []string {
+	return slices.DeleteFunc(withoutSettings(environment, coverageSettings), func(variable string) bool {
+		return strings.HasPrefix(variable, "TF_DATA_DIR=")
+	})
+}
+
+// withoutSettings returns an environment without the given Terragrunt settings, whichever prefix they have.
+func withoutSettings(environment, settings []string) []string {
 	return slices.DeleteFunc(slices.Clone(environment), func(variable string) bool {
 		name, _, _ := strings.Cut(variable, "=")
 		setting, found := strings.CutPrefix(name, "TG_")
 		if !found {
 			setting, found = strings.CutPrefix(name, "TERRAGRUNT_")
 		}
-		return found && slices.Contains(coverageSettings, setting) || name == "TF_DATA_DIR"
+		return found && slices.Contains(settings, setting)
 	})
 }
 

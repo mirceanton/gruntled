@@ -84,7 +84,7 @@ func TestOutcome(t *testing.T) {
 			}
 		}
 	}
-	asApply := both(replace("summary.json", `"counts"`, `"planned_counts"`), replace("summary.json", `"changes"`, `"applied"`), replace("summary.json", `"incomplete"`, `"complete"`),
+	asApply := both(replace("summary.json", `"changes"`, `"applied"`), replace("summary.json", `"incomplete"`, `"complete"`),
 		replace("summary.json", `"no_changes"`, `"applied"`))
 	for name, test := range map[string]struct {
 		kind   result.Kind
@@ -316,6 +316,38 @@ func TestServerStatus(t *testing.T) {
 		}
 		if status, err := store.ReadServerStatus(root); status != nil || err == nil {
 			t.Errorf("%s: got %v, %v", damaged, status, err)
+		}
+	}
+}
+
+// A failed apply may only claim that every unit was applied if the summary's result says so too. Otherwise it may have units
+// that aren't listed.
+func TestAllApplied(t *testing.T) {
+	for _, test := range []struct {
+		status             store.Status
+		completion, second string
+		want               bool
+	}{
+		{store.Failed, "complete", "applied", true},
+		{store.Failed, "incomplete", "applied", false},
+		{store.Failed, "complete", "failed", false},
+		{store.Interrupted, "complete", "applied", false},
+		{store.Succeeded, "complete", "applied", false},
+	} {
+		root := t.TempDir()
+		run := planned(t, root, result.KindApply, test.status)
+		summary := `{"schema": 1, "run_id": "` + run.ID + `", "kind": "apply", "commit": "` + run.Commit() + `", "result": "` + test.completion +
+			`", "risk": "high", "units": [{"name": "a", "status": "applied", "provisional": false}, {"name": "b", "status": "` + test.second + `", "provisional": false}]}`
+		if err := os.WriteFile(filepath.Join(run.Dir, "summary.json"), []byte(summary), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runs, err := store.OpenRuns(root, clock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		saved, err := runs.Get(run.ID)
+		if err != nil || saved.Problem != "" || saved.AllApplied != test.want {
+			t.Errorf("%+v: got %+v, %v", test, saved, err)
 		}
 	}
 }

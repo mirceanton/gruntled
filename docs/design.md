@@ -2,8 +2,8 @@
 
 A private GitOps runner for Terragrunt and OpenTofu.
 
-Status: agreed design, being built in the order of section 12. First versions of `gruntled plan`, `gruntled drift`,
-`gruntled serve` and `gruntled ui` exist. Date: 2026-12-26.
+Status: agreed design, being built in the order of section 12. First versions of `gruntled plan`, `gruntled apply`,
+`gruntled drift`, `gruntled serve` and `gruntled ui` exist. Date: 2026-12-26.
 
 ## 1. Summary
 
@@ -66,7 +66,10 @@ Tested locally with Terragrunt 1.2.0 and OpenTofu 1.13.2, using throwaway units 
 | Finding | Effect on the design |
 |---|---|
 | After SIGTERM or SIGINT mid-apply, Terragrunt **exited 0** while its report listed one unit as `failed` and one as `early exit` | The report decides the result. Exit code 0 is never enough |
-| In that test, the unit marked `failed` had in fact finished and saved its state | An interrupted unit is "unknown" and is fixed by applying again |
+| In that test, the unit marked `failed` had in fact finished and saved its state | An interrupted unit is reported as failed, but may have been applied. Applying again fixes it |
+| 30 seconds after an interrupt, Terragrunt kills OpenTofu, even while it saves state. OpenTofu stops without saving when it is interrupted twice | Never interrupt Terragrunt while something is being applied, see section 9 |
+| Terragrunt also reports `succeeded` for an apply whose error is ignored, and for one that an `exclude` block with `no_run` skipped | Record how OpenTofu's own apply ended |
+| Terragrunt fills in mocks during an apply if a dependency has no outputs, `skip_outputs` is set or the block is disabled. With a merge strategy it fills in single ones without a word | Evaluate the dependencies with and without mocks before each apply, see section 5 |
 | Failed and blocked units have no plan JSON file | A missing file is an error, never "no changes" |
 | When an `errors { ignore }` block matches a failed plan, the report says `succeeded` and the plan JSON has `errored: true` | A plan with `errored: true` is invalid, never "no changes" |
 | `terragrunt find` also lists stacks, and lists the units a stack generates only once a run has generated them | Skip stacks, and run `find` after the plan |
@@ -133,7 +136,8 @@ Both containers use the same image.
 
 A run also creates `.terragrunt-cache/gruntled-*` in the working directory for downloads, and deletes it like its scratch files.
 It isn't in scratch, because modules and providers can be too large for memory. If the server is killed, it stays in the plan
-checkout until the next plan replaces that.
+checkout until the next plan replaces that. The one of an apply is called `gruntled-apply-*` and stays unless every unit was
+applied, see section 5.
 
 The image sets `GRUNTLED_RESULTS_DIR=/data/results` and `GRUNTLED_SCRATCH_DIR=/scratch`. Without them, the CLI saves results
 in `$XDG_STATE_HOME/gruntled`, or `~/.local/state/gruntled`, and uses the system's temporary directory for scratch. Only the
@@ -141,7 +145,7 @@ owner can read run directories (0700) and their files (0600).
 
 Scratch files are deleted after success, failure and an interrupt (SIGINT, SIGTERM, SIGHUP or SIGQUIT). Nothing can delete them after
 SIGKILL or a power cut. Memory-backed scratch limits that to the life of the container, but on a laptop the plan JSON stays
-on disk until someone deletes it.
+on disk until someone deletes it. Terragrunt's environment has credentials, so an apply doesn't write it there, see section 5.
 
 Mount only `/data/results` into the UI container, read-only. Both containers use the same user, because only the owner can read
 the results. If an init container or a volume subpath is used for the mount, `/data/results` must exist before the UI starts.
@@ -153,6 +157,9 @@ works on a full volume. These always stay:
 - The last run of each kind with each outcome, such as the last apply that failed and the last one that was applied. So the one that
   is running stays, a damaged run never replaces a good one, and no metric about last runs changes because of a deletion.
 - The run that the server is running, whatever the clock says.
+- An apply that never said how it ended. `gruntled apply` may be running it on the same results directory, and it doesn't take the
+  server's lock. If its period is over, the log says that such applies are kept. Once crash recovery exists, it gives killed ones
+  an end.
 - A run that can't be read at the moment, or that another version of gruntled wrote, because it may be the last good one. If its
   period is over, the log says that such runs are kept. A run is damaged, and can be deleted, only if `run.json` or `summary.json`
   is missing, isn't JSON or contradicts something.
@@ -364,6 +371,7 @@ some of them:
 - If the server may be to blame, no run is recorded and the commit is tried again. A PR can cause these problems too, for
   example with a huge file, so a commit gets 5 attempts. The waits between them start at the poll interval and double, up
   to 15 minutes. The last attempt counts as the PR's own failure. The attempts are counted in memory.
+- None of this may ever delete an apply that has started. Its record and its downloads stay, whatever is to blame.
 
 If OpenTofu is killed but Terragrunt isn't, Terragrunt reports a failed unit, and that is the PR's failure.
 
@@ -413,7 +421,9 @@ sources or keep old ones. Existing caches aren't used or changed, so state that 
 **Plans.** A plan is full when OpenTofu refreshed and compared everything in the unit. Neither plan JSON nor `tofu show` says
 whether that is so. The saved plan records targets but not `-refresh=false`, and it can be encrypted. So `--tf-path` makes
 Terragrunt run `gruntled` in place of OpenTofu. It checks the arguments of each `plan`, including `TF_CLI_ARGS`,
-`TF_CLI_ARGS_plan` and those from `extra_arguments`, records the result in scratch and then becomes the real `tofu`.
+`TF_CLI_ARGS_plan` and those from `extra_arguments`, records the result in scratch and then becomes the real `tofu`. A record
+is written to a temporary name and then renamed, and a success is a word of its own. So a full scratch volume never leaves
+something behind that looks like a success. The records of an apply work the same way.
 
 | Arguments | Plan |
 |---|---|
@@ -426,6 +436,75 @@ A unit that succeeded without a plan known to be full is `unknown`, and its priv
 arguments are checked before it starts, so a version manager's shim or a wrapper script could add `-target` unnoticed.
 `gruntled` can't detect that. It only refuses to run when `tofu` is `gruntled` itself, which would never end.
 
+**Applies.** The same rules hold for an apply, and it looks for units again: a unit that was only planned is `unknown`, and one
+that only the apply found counts too, without planned counts. The stand-in for OpenTofu checks the arguments of each `apply` as
+well, including `TF_CLI_ARGS_apply`. It refuses to start an apply that isn't safe and full, so nothing changes and the unit has
+failed:
+
+| Refused | Why |
+|---|---|
+| Any argument that makes a plan not full, and any it doesn't recognise | The rest of the unit wouldn't be applied, or `-destroy` would destroy it |
+| A saved plan | It may contain a mock value |
+| `-lock=false` and `-state-out` | Another apply could run at the same time, or miss the state |
+| State in Terragrunt's cache, because the unit has no backend or a `local` one that saves there. The selected workspace counts too, whether a variable or a hook selected it | The cache is new in every run, so the next apply would create everything again |
+| State in memory, from the `inmem` backend | It is gone when OpenTofu ends |
+| An `errored.tfstate` where OpenTofu runs | Terragrunt can retry an apply by itself, which would create resources twice |
+| A mock value in the outputs of a dependency, see below | It would end up in the state and in real resources |
+
+`TG_OUT_DIR`, `TG_JSON_OUT_DIR`, `TG_NO_DEPENDENCY_OUTPUTS` and `TG_SOURCE_UPDATE` aren't passed on to an apply, because they make
+it use saved plans or mock values, or delete state. Neither are `TG_QUEUE_IGNORE_ERRORS` and `TG_QUEUE_IGNORE_DAG_ORDER`, which
+apply units after a failed dependency or before it.
+
+**Mock values.** Right before a unit's apply, when its dependencies are done, the stand-in runs `terragrunt render --json` for the
+unit to get its `dependency` blocks, with includes merged. The result goes to a file in scratch that is deleted right away,
+because the output of `run_cmd` would be mixed with it otherwise. The stand-in leaves out the blocks whose
+`mock_outputs_allowed_terraform_commands` forbid mocks for `apply`. It puts the others into a temporary configuration, renders that
+once with the mocks and once without, and refuses the unit if the outputs differ. So Terragrunt itself decides what its merge
+strategies and settings do. The error text names the dependency and the missing outputs, but no values. If a render fails, the
+unit is refused as well. `TG_NO_DEPENDENCY_FETCH_OUTPUT_FROM_STATE` is set for the apply, so that both read outputs the same way. The provider cache server is off for the
+render, because its port can be fixed and the apply already uses it.
+
+The render needs the environment that Terragrunt was started with, but the stand-in's has the inputs and credentials of its
+unit. So Terragrunt gets a second copy of each variable, called `GRUNTLED_APPLY_ENV_<n>`. OpenTofu that Terragrunt runs for a
+unit doesn't get the copies. Hooks do, and so does OpenTofu that a hook runs, with its providers and provisioners. The copies
+double the size of the environment, so one that is just small enough for a plan can be too large for an apply, which then fails
+before it changes anything. On Linux, a variable and its value must stay about 30 bytes below 128 KiB, and by default all of them
+together below about 1 MiB. On macOS it is about half of that.
+
+Blocks that the unit's `locals` read with `read_terragrunt_config` are checked in the same way. They are already evaluated, but for
+the command `render`, and their outputs don't say which of them are mocks. If their `config_path` is relative, nothing says to
+which file. So the stand-in gets the files that the unit reads from `terragrunt find --reading` and evaluates the block relative
+to each of them. Those whose outputs aren't the ones that Terragrunt found don't count. If none is left, the unit is refused.
+
+Terragrunt renders such a block as an object that always has the same ten keys, such as `name`, `outputs` and `skip`, even if they
+are null. The stand-in finds it by those, under whatever name `locals` keep it, as long as no key is missing. An object that lacks
+one of them is taken for an ordinary setting, even if it has a `config_path` and `mock_outputs`. It could also be a changed copy
+of a block, see the limits below. Only an object that someone writes with all ten, a name and the right types can't be told from
+a block, so it is checked like one and can be refused.
+
+A block with an `expansion` has other keys and no outputs, but the `inputs` of its configuration can have some of its mocks. The
+stand-in finds it only if `locals` keep the whole configuration with all of its keys, see the limits below. If they keep nothing but
+the block, no mock can get through.
+
+A project keeps working if its real outputs exist, even if it never sets `mock_outputs_allowed_terraform_commands`. Leaving
+`apply` out of that list avoids the refusal, except for a block with `enabled = false`, where Terragrunt ignores the list. Such a block must be enabled or lose its mocks. The check
+looks at what Terragrunt fills in, not at what the unit does with it, so it also refuses these:
+
+- A unit that never uses the mock that was filled in, for example of a disabled dependency.
+- An `expansion` block with mocks that are allowed for `apply`, because Terragrunt renders it without evaluating it.
+
+It can't see these:
+
+- Mocks of a configuration that is read with `read_terragrunt_config` anywhere but in the unit's own `locals`.
+- Mocks of a configuration of which the `locals` keep only a part, such as its `inputs`, or a block's `outputs` or a single one.
+- Mocks in a changed copy: a block or configuration that lost or renamed keys, for example those that are null, or that is kept as
+  text, for example with `jsonencode`.
+- A configuration whose mocks depend on `get_terraform_command()`, because that is `render` during the check.
+- What a hook applies by itself, or a made-up value that isn't in `mock_outputs`, such as the default of `try`.
+
+For parts and changed copies, a list in `mock_outputs_allowed_terraform_commands` that isn't empty and lacks `apply` still helps,
+because Terragrunt itself then fills in no mocks during an apply. The exception is again a block with `enabled = false`.
+
 Plans don't lock, so they can't leave a stale lock behind. After an apply changes `main`, open PRs are planned again.
 
 ### Apply
@@ -433,14 +512,35 @@ Plans don't lock, so they can't leave a stale lock behind. After an apply change
 1. Stop if `blocked.json` exists.
 2. Write `run.json` with status `running` and flush it to disk.
 3. Plan all units first, for the counts and a private record.
-4. Run `terragrunt run --all -- apply -auto-approve -lock-timeout=5m`. Saved plans are **not** used, because a dependent unit may have been planned with a mock value.
-5. Read the report and search the apply checkout for `errored.tfstate`.
+4. Delete the saved plans and plan JSON, and run the command below, even if some units couldn't be planned: a unit without mock
+   outputs can't be before its dependency is applied. Saved plans are **not** used, because a dependent unit may have been
+   planned with a mock value. `--out-dir` is an empty directory. It only makes Terragrunt add the unit's path to the arguments,
+   and the stand-in for OpenTofu removes it again.
+
+   ```
+   terragrunt run --all --non-interactive --no-filters-file --tf-path /scratch/<id>/apply/bin/tofu \
+     --download-dir <working directory>/.terragrunt-cache/gruntled-apply-<random> \
+     --out-dir /scratch/<id>/apply/applies \
+     --report-file /scratch/<id>/apply/report.json --report-format json \
+     -- apply -auto-approve -lock-timeout=5m
+   ```
+
+5. Read the report. A unit is `applied` only if the report says `succeeded` and the stand-in saw OpenTofu's last apply of that
+   unit succeed. Whatever the result, search the working directory for `errored.tfstate`, because a hook's own apply can leave one
+   too. If there is one, its unit has failed, and the private error text and log say where it is. If it belongs to no unit, the
+   run has failed. The downloads of earlier runs aren't searched.
 6. On full success, update `last-applied.json`. Otherwise follow section 9.
 
 An apply needs current sources too, but its download directory must stay until the run is resolved, because `errored.tfstate` is
-written there. Don't use `--source-update`.
+written there. `gruntled apply` deletes it only when every unit was applied and the search found nothing. Don't use `--source-update`.
 
-Counts on an apply are labelled "planned", since they come from step 3. This adds one plan to each apply.
+If another apply holds the lock of a unit's state for longer than 5 minutes, the unit has failed. Its private error text names
+the holder, as `user@host`. Public output only says that a state is locked and which run has the details.
+If the state can't be locked for another reason, such as denied access, the unit has failed too, but nothing says that it is
+locked.
+
+Counts on an apply are labelled "planned", since they come from step 3. A unit that couldn't be planned has none.
+This adds one plan to each apply.
 
 ### Drift
 
@@ -473,11 +573,12 @@ With no `last-applied.json`, the runner records current `main` as the starting p
 | `changes` | Report says `succeeded`, plan JSON exists, at least one count is above zero |
 | `failed` | Report says `failed` |
 | `blocked` | Report says `early exit` |
+| `applied` | Applies only: the report says `succeeded`, and so did OpenTofu |
 | `unknown` | Not in the report exactly once, missing or invalid plan JSON (including `errored: true`), a plan that can't be shown or isn't known to be full, or an unrecognised value |
 
-For an apply, `succeeded` becomes `applied`. The expected unit list comes from `terragrunt find`, plus the
-`terragrunt.hcl` files on disk, so a unit missing from the report is noticed. Stacks in that list are skipped, because
-only the units they generate are planned.
+For an apply, `applied` replaces the first two, and the plan before it has no influence on the status. The expected unit list
+comes from `terragrunt find`, plus the `terragrunt.hcl` files on disk, so a unit missing from the report is noticed. Stacks in
+that list are skipped, because only the units they generate are planned.
 
 ### Counting
 
@@ -503,6 +604,8 @@ only the units they generate are planned.
 | Medium | Any update, import or move |
 | Low | Only creates or output changes |
 | None | No changes |
+
+An apply's level comes from its planned counts. It is high if a unit wasn't applied or couldn't be planned.
 
 A resource that is forgotten and then created again is high risk because of the forget.
 
@@ -544,6 +647,10 @@ A resource that is forgotten and then created again is high risk because of the 
   is no git repo or there are uncommitted changes, including untracked files.
 - An interrupted run has no `summary.json`, only a `run.json` with status `interrupted` and the private log. The same goes
   for a run that couldn't list its units, with status `failed`.
+- An apply that is interrupted after its plan does have a `summary.json`, because some units may have been applied. Its status is
+  `interrupted`, unless every unit was applied anyway. The same goes for one that couldn't list its units afterwards.
+- If every unit was applied but the scratch files or downloads can't be deleted, the status is `failed` and `result` is still
+  `complete`.
 - A signal that arrives while the results are being saved is ignored. Every unit is planned and the scratch files are gone
   by then, so the run finishes normally.
 
@@ -560,7 +667,7 @@ private/log.txt              full Terragrunt log
 ### `run.json`
 
 Holds the run's kind, commit, attempt number, start and end times, status and the lock identity used. A PR run also has
-`pr`, the PR's `title`, `head` with the full hash of the PR's commit, and `posted_at` once GitHub has the result. Plans take no lock, so theirs has no lock identity. Status is `running`, `succeeded`, `failed`, `interrupted` or `blocked`. A drift check that finds drift has `succeeded`. Files are written to a temporary name and then renamed, so the UI never reads half a file.
+`pr`, the PR's `title`, `head` with the full hash of the PR's commit, and `posted_at` once GitHub has the result. Plans take no lock, so theirs has no lock identity. An apply's is the `user@host` that OpenTofu writes into its locks. Status is `running`, `succeeded`, `failed`, `interrupted` or `blocked`. A drift check that finds drift has `succeeded`. Files are written to a temporary name and then renamed, so the UI never reads half a file.
 
 A run's directory is created and deleted under a name that starts with `.tmp-` and renamed, so readers find a run with its
 `run.json` or not at all. If gruntled is killed in between, readers ignore what is left, and a later run deletes it once it is an hour old.
@@ -611,7 +718,8 @@ clean or drifted only if all of this is true:
 - The result and the risk are the ones that these units lead to. The risk of an apply only has to be a known one.
 
 Otherwise the run is failed, interrupted, blocked or running if `run.json` says so, and unknown if not. The page says what is wrong
-with an unknown run. A run that says `running` although a newer one has started is "Not finished", which is a result of its own in
+with an unknown run. An apply whose status is `failed` although its `result` is `complete` is shown as failed, but the page says
+that every unit was applied, if the units say so too. A run that says `running` although a newer one has started is "Not finished", which is a result of its own in
 lists and filters.
 
 A plan is compared with the newest commit of its PR, so the plan of an older commit never stands for the PR. If a newer plan is so
@@ -685,7 +793,7 @@ Applies post a check on the `main` commit. Failed units never include the error 
 
 ### Secrets
 
-- `/secrets/terragrunt/`: one file per environment variable. Only these are passed to Terragrunt, along with `HOME`, `PATH` and fixed `TG_*` settings, which a secret can't replace. Settings that section 5 removes are removed here too. OpenTofu gets the same, plus the marker `GRUNTLED_STAND_IN` when Terragrunt starts it. One line end at the end of a file is ignored, and so are hidden files.
+- `/secrets/terragrunt/`: one file per environment variable. Only these are passed to Terragrunt, along with `HOME`, `PATH` and fixed `TG_*` settings, which a secret can't replace. Settings that section 5 removes are removed here too. OpenTofu gets the same, plus the marker `GRUNTLED_STAND_IN` when Terragrunt starts it. During an apply, Terragrunt gets a second copy of each, see section 5. One line end at the end of a file is ignored, and so are hidden files.
 - `/secrets/app/private-key.pem`: the GitHub App key. It is never placed in a child environment.
 - Files are re-read before every run. `cloud-terraform` replaces the TrueNAS and MikroTik state keys every 7 days, so a value read once at startup would stop working.
 - Mount the whole directory, not single files. Kubernetes `subPath` mounts and Docker single-file mounts can keep showing the old file after a secret is replaced.
@@ -709,7 +817,29 @@ Default retries are 3 attempts, waiting 1 minute and then 2, doubling up to 15 m
 
 1. On SIGTERM, stop polling and taking new work. Cancel a running plan.
 2. Let a running apply finish. Terragrunt runs in its own process group so it doesn't receive the container's signal.
-3. One minute before the grace period ends, send SIGINT to Terragrunt so OpenTofu can stop and save state.
+3. One minute before the grace period ends, stop the apply as described below, so OpenTofu can stop and save state.
+
+`gruntled apply` has no queue, so it skips to step 3 after the first SIGINT, SIGTERM, SIGHUP or SIGQUIT. An apply stops like this:
+
+1. The stand-ins for OpenTofu start no more applies. Each sends its OpenTofu one SIGINT and ignores every other signal, because a
+   second one makes OpenTofu stop without saving its state.
+2. `gruntled` waits until they are done, without a limit. It tells by a lock on a file that OpenTofu shares with its stand-in, so
+   it also waits if something killed only the stand-in. That OpenTofu gets no interrupt and finishes its apply. If `gruntled`
+   can't stop the applies or can't check the lock, it keeps trying.
+3. Only then does it send SIGINT to Terragrunt, and SIGKILL after 40 seconds. Terragrunt would have killed OpenTofu 30 seconds
+   after an interrupt.
+
+If Terragrunt ends by itself while something is still being applied, for example because the system killed it, steps 1 and 2 are
+the same. So a stand-in that Terragrunt had just started can't begin an apply after `gruntled` has stopped waiting. The private
+log says that this happened, and has what OpenTofu printed.
+
+Two things aren't covered:
+
+- OpenTofu that a hook runs itself. It isn't the stand-in, so `gruntled` doesn't wait for it before it stops Terragrunt, and
+  it can be killed before it has saved its state.
+- Processes that a provisioner leaves in the background. They are killed when OpenTofu ends.
+
+More signals to `gruntled` change nothing. A plan changes nothing, so it is killed 5 seconds after an interrupt.
 
 Set the container's stop timeout above the longest normal apply, starting with 15 minutes. Docker's default is only 10 seconds.
 
@@ -795,9 +925,11 @@ the other runs listed in section 4.
 | `gruntled health serve`, `gruntled health ui` | 0 if it is healthy, 1 otherwise |
 | `gruntled version` | 0 when gruntled, Terragrunt and OpenTofu all gave a version, 1 otherwise |
 
+`apply` takes no confirmation, like the server.
+
 Wrong arguments, an interrupt and any other error also exit 1. Only a run whose status is `succeeded` can exit 0 or 2. `drift` prints its result above the risk level.
 
-`plan` and `drift` print the full readable plan and any errors only when their standard output is an interactive
+`plan`, `apply` and `drift` print the full readable plan and any errors only when their standard output is an interactive
 terminal, or when `--output full` is given. Otherwise they print only the public summary, so a pipe, a file, a CI log
 and `docker run` without `-t` are safe without any setting. As an extra safeguard, the summary is also the default on a
 terminal when `CI` has any value other than `false`. An empty `CI` counts as not set.
@@ -831,6 +963,9 @@ What the pages do where the mocks leave it open, or show something that isn't sa
 - A PR that is never planned doesn't need attention, even if it was planned before its target changed.
 - A PR with a plan that isn't complete needs attention too, because its risk is high.
 - A run that isn't complete also shows the end of its private log.
+- An apply shows the plan from just before it and labels it as that. If a unit couldn't be planned, the page says that what changed
+  isn't known.
+- Who holds a lock is only in a unit's error text. The `lock_identity` of a run isn't shown.
 - A provisional unit doesn't name the unit it depends on, and a PR's run doesn't name the commit of `main` it was merged into.
 - One plan or error is shown up to 1 MiB, and all of them on a page up to 16 MiB of HTML. The page says when something is left out.
 - A connection that takes no more data for 2 minutes is cut off, so a slow reader gets the whole page. Operating systems accept data in
@@ -889,7 +1024,8 @@ are left out until it does, because zeros would look as if all were well.
 - Duration and units are those of the last run that is over, apart from interrupted ones. `status` is a unit status from section 6.
 - `volume` is `work`, `cache`, `scratch` or `results`. A volume counts as full below the 1 MiB from section 5, and also if it can't be asked.
 - A run that says it is running is `not_finished` if the server isn't running it. This shows up to 2 minutes after a restart, and only
-  in the metrics: the UI can't know until another run has started.
+  in the metrics: the UI can't know until another run has started. A run that someone starts with the CLI on the same results
+  directory shows the same way until 5 minutes after it has ended.
 - The queue length is the number of commits that wait for a plan to start. Each counts once, also while its download is under way, while it
   waits for another attempt, and while the server can't plan anything. It is missing until GitHub has listed the PRs. Applies and drift
   checks have to be added to it once they exist.

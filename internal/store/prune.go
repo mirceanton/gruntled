@@ -68,6 +68,7 @@ const (
 // These are always kept:
 //   - the one that this server is running
 //   - the last run of each kind with each outcome. So everything stays that the UI and the metrics say about last runs.
+//   - any apply that never said how it ended. The CLI may be running it, and nothing tells that apart from a killed one.
 //   - any run that can't be read now or is from another version of gruntled, because it may be one of those
 //   - for each open pull request, its last run and the plan of its newest commit, without which the commit would be planned
 //     again. That is also the only plan that can still have to be posted.
@@ -193,6 +194,10 @@ func (h *History) expired(ctx context.Context, runs *Runs, keep Retention, open 
 		if digest.undecided != "" {
 			problems.add("saved runs can't be read or are from another version of gruntled, so they aren't deleted",
 				fmt.Errorf("%s: %s", id.name, digest.undecided))
+			continue
+		}
+		if digest.unended && id.kind == result.KindApply {
+			problems.add("saved applies never said how they ended, so they aren't deleted", errors.New(id.name))
 			continue
 		}
 		expired = append(expired, id.name)

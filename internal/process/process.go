@@ -12,7 +12,7 @@ import (
 func Run(cmd *exec.Cmd) error {
 	err := cmd.Run()
 	if cmd.Process != nil {
-		killGroup(cmd.Process.Pid)
+		KillGroup(cmd.Process.Pid)
 	}
 	return err
 }
@@ -29,8 +29,8 @@ func Killed(err error) bool {
 	return !exit.Exited() || exit.ExitCode() > 128 && exit.ExitCode() <= 128+signals
 }
 
-// killGroup kills what is left of a process group and waits until it is gone.
-func killGroup(group int) {
+// KillGroup kills what is left of a process group and waits until it is gone.
+func KillGroup(group int) {
 	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
 		if syscall.Kill(-group, syscall.SIGKILL) != nil {
 			return
