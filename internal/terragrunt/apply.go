@@ -70,6 +70,18 @@ type Unsaved struct {
 type Blocks struct {
 	// State is a directory, and RunID the run that applies.
 	State, RunID string
+	// Journal means that block.StartJournal was called for the run, so the stand-in also records what it applies there.
+	Journal bool
+	// Left holds the locks that earlier runs may have left, and that the stand-in can clear.
+	Left []LeftLocks
+}
+
+// journal returns what one more apply writes to, or nil if the run has no journal.
+func (b Blocks) journal() *block.Journal {
+	if !b.Journal {
+		return nil
+	}
+	return block.OpenJournal(b.State, b.RunID)
 }
 
 // ApplyAll applies every unit under dir in the order of their dependencies. planned holds what PlanAll returned, with the

@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -110,7 +111,7 @@ func lockJournal(state, runID string) (*os.File, []byte, error) {
 	err = syscall.Flock(int(file.Fd()), syscall.LOCK_EX)
 	var text []byte
 	if err == nil {
-		text, err = os.ReadFile(name)
+		text, err = io.ReadAll(file)
 	}
 	if err == nil && !bytes.HasPrefix(text, []byte(journalRun+" "+runID+"\n")) {
 		err = errors.New("the journal of the apply belongs to another run")

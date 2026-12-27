@@ -154,10 +154,26 @@ func runApply(scratch, tofu string, args []string) error {
 	// Terragrunt may be gone before OpenTofu has saved its state, so writing to it must not be deadly either. Ignoring the
 	// signal would do the same here, but OpenTofu and everything it runs would inherit that.
 	signal.Notify(make(chan os.Signal, 1), syscall.SIGPIPE)
+	journal := project.Blocks.journal()
+	// begin records that OpenTofu may change something from now on, whatever happens to this process.
+	begin := func(pending *block.Pending) error {
+		if err := journal.Applies(); err != nil {
+			return fmt.Errorf("gruntled refused to apply this, because it couldn't record that it starts: %w", err)
+		}
+		return pending.Start()
+	}
 	pending, err := block.Prepare(project.Blocks.State, about)
 	if err != nil {
 		err = fmt.Errorf("gruntled refused to apply this, because it couldn't record that a state may not be saved: %w", err)
 		return errors.Join(err, saveResult(err))
+	}
+	finish := func(saved, keepOutput bool) error {
+		if err := pending.Finish(saved, keepOutput); err != nil || !saved {
+			return err
+		}
+		// Without this, the state only counts as lost if gruntled is killed before the run ends, so it isn't an error here.
+		_ = journal.Saved()
+		return nil
 	}
 	// OpenTofu shares these locks. So gruntled waits for it even without this process, and so do other applies of the unit.
 	shared := []*os.File{running}
@@ -167,6 +183,11 @@ func runApply(scratch, tofu string, args []string) error {
 			return errors.Join(err, saveResult(err), pending.Finish(true, false))
 		}
 		shared = append(shared, unit)
+		if err := journal.Opened(about.Unit); err != nil {
+			err = fmt.Errorf("gruntled refused to apply this, because it couldn't record that the state is locked: %w", err)
+			return errors.Join(err, saveResult(err), pending.Finish(true, false))
+		}
+		withPermit(stopped, func(ctx context.Context) { clearLeftLock(ctx, tofu, about.Unit, project.Blocks.Left, os.Stderr) })
 	}
 	cmd := exec.Command(tofu, append([]string{"apply"}, args...)...)
 	cmd.Env = standInEnvironment()
@@ -193,12 +214,15 @@ func runApply(scratch, tofu string, args []string) error {
 	} else {
 		// A hook may not ask, so there is no later point for this.
 		cmd.Stdin = os.Stdin
-		if err := errors.Join(mayStart(project, about, scratch, stopped), pending.Start()); err != nil {
+		if err := mayStart(project, about, scratch, stopped); err != nil {
 			return errors.Join(err, pending.Finish(true, false))
+		}
+		if err := begin(pending); err != nil {
+			return errors.Join(err, finish(true, false))
 		}
 	}
 	if err := cmd.Start(); err != nil {
-		return errors.Join(err, saveResult(err), pending.Finish(true, false))
+		return errors.Join(err, saveResult(err), finish(true, false))
 	}
 	exited := make(chan error, 1)
 	go func() { exited <- cmd.Wait() }()
@@ -217,7 +241,7 @@ func runApply(scratch, tofu string, args []string) error {
 			return interrupted || stopped()
 		})
 		if refused == nil {
-			refused = pending.Start()
+			refused = begin(pending)
 		}
 		if refused == nil {
 			_, _ = io.WriteString(answer, "yes\n")
@@ -244,7 +268,7 @@ func runApply(scratch, tofu string, args []string) error {
 			if problem == nil && !cmd.ProcessState.Success() {
 				problem = fmt.Errorf("OpenTofu's apply failed: %s", cmd.ProcessState)
 			}
-			err := errors.Join(saveResult(problem), pending.Finish(saved, !forwarded))
+			err := errors.Join(saveResult(problem), finish(saved, !forwarded))
 			// OpenTofu can leave a process behind that shares the locks too. This unlocks them for all of them. The one that gruntled
 			// waits for comes last.
 			for _, file := range slices.Backward(shared) {
@@ -463,6 +487,12 @@ func checkApply(scratch, unit, file string, args []string, stopped func() bool) 
 	if err := checkStateLocation(dir); err != nil {
 		return err
 	}
+	withPermit(stopped, func(ctx context.Context) { err = checkMocks(ctx, scratch, unit) })
+	return err
+}
+
+// withPermit calls do with a context that is cancelled once stopped returns true.
+func withPermit(stopped func() bool, do func(context.Context)) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go func() {
@@ -471,7 +501,34 @@ func checkApply(scratch, unit, file string, args []string, stopped func() bool) 
 		}
 		cancel()
 	}()
-	return checkMocks(ctx, scratch, unit)
+	do(ctx)
+}
+
+// recordOther records in the journal that something other than an apply may change a state, such as an import that a hook runs. Nobody
+// waits for the end of that, so its state never counts as saved. scratch is where the stand-in is.
+func recordOther(scratch string, args []string) error {
+	command := slices.DeleteFunc(slices.Clone(args), func(arg string) bool { return strings.HasPrefix(arg, "-") })
+	if len(command) == 0 {
+		return nil
+	}
+	switch command[0] {
+	case "apply", "destroy", "import", "refresh", "taint", "untaint":
+	case "state":
+		if len(command) > 1 && slices.Contains([]string{"list", "pull", "show"}, command[1]) {
+			return nil
+		}
+	default:
+		return nil
+	}
+	project, err := readApplyContext(scratch)
+	if errors.Is(err, fs.ErrNotExist) {
+		// Nothing is being applied, only planned.
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return project.Blocks.journal().Applies()
 }
 
 // unsavedState is the file in which OpenTofu keeps state that it couldn't save.

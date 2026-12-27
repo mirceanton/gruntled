@@ -65,8 +65,12 @@ func StandIn(args []string) error {
 	if os.Getenv(standInMarker) != "" {
 		return errStandInLoop
 	}
+	scratch := filepath.Dir(filepath.Dir(args[0]))
 	if len(args) > 1 && args[1] == "apply" {
-		return runApply(filepath.Dir(filepath.Dir(args[0])), tofu, args[2:])
+		return runApply(scratch, tofu, args[2:])
+	}
+	if err := recordOther(scratch, args[1:]); err != nil {
+		return fmt.Errorf("gruntled refused to run this, because it couldn't record that a state may change: %w", err)
 	}
 	return syscall.Exec(tofu, append([]string{tofu}, args[1:]...), standInEnvironment())
 }
