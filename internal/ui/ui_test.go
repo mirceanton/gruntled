@@ -317,6 +317,20 @@ func TestHistoryFiltersWithoutJavaScript(t *testing.T) {
 }
 
 // Everything in a run can come from a pull request or a provider.
+func TestHistorySaysHowLongRunsAreKept(t *testing.T) {
+	const day = 24 * 60 * 60
+	for want, periods := range map[string][]any{
+		"Runs Applies are kept for 90 days, and other runs for 30. Kind":       {"retain_applies", 90 * day, "retain_runs", 30 * day},
+		"Runs Applies are kept for 1 day, and other runs for 36 hours. Kind":   {"retain_applies", day, "retain_runs", 36 * 60 * 60},
+		"Runs Applies are kept for 90 minutes, and other runs for 1 second. K": {"retain_applies", 90 * 60, "retain_runs", 1},
+		"Runs Newest first. Kind": {"retain_runs", 30 * day},
+	} {
+		r, _, _ := mocks(t)
+		r.serverStatus(t, now, nil, periods...)
+		inOrder(t, r.get(t, "/runs", 200), want)
+	}
+}
+
 func TestUntrustedTextIsEscaped(t *testing.T) {
 	r := newResults(t)
 	const attack = `</pre><script>alert(1)</script><img src=x onerror=alert(1)>" onclick="x`

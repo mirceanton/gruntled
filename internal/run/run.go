@@ -32,6 +32,8 @@ type Config struct {
 	// other than the project is to blame, so the run is deleted and that error is returned. It can be nil.
 	// It isn't asked about an apply that has started, whose record and downloads must stay whatever is to blame.
 	Excuse func(error) error
+	// Started is told the ID of the run as soon as it is on disk. It can be nil.
+	Started func(id string)
 	// Applying is called when the plan is done and an apply is about to start. It can be nil.
 	Applying func()
 }
@@ -47,6 +49,9 @@ func start(ctx context.Context, config Config, kind result.Kind) (*store.Run, er
 		commit = git.Commit(ctx, config.Repo)
 	}
 	saved, err := store.Start(config.Results, kind, commit, config.PullRequest, time.Now())
+	if err == nil && config.Started != nil {
+		config.Started(saved.ID)
+	}
 	if err == nil && config.Title != "" {
 		saved.SetTitle(config.Title)
 	}

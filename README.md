@@ -76,7 +76,7 @@ log, it prints only the summary. It does the same on a terminal when `CI` is set
 Outside a container, runs are saved in `$XDG_STATE_HOME/gruntled`, or `~/.local/state/gruntled`, and plan files go to the
 system's temporary directory. Set `GRUNTLED_RESULTS_DIR` and `GRUNTLED_SCRATCH_DIR` to change that. Plan files are deleted
 even after a failure or Ctrl-C, but not if `gruntled` is killed with SIGKILL or the power goes out. If that happens, delete
-the directory named after the run, such as `20261226T140312Z-plan`, yourself. Old runs aren't deleted automatically yet.
+the directory named after the run, such as `20261226T140312Z-plan`, yourself. Only `gruntled serve` deletes old runs.
 
 The summary shows each unit's status with a count for every kind of change, then the risk level of the whole run. A unit
 is provisional when one it depends on also has changes, because applying those can change its own plan. The command
@@ -175,9 +175,21 @@ Then open <http://localhost:8080>. With the binary, run `gruntled ui`, which lis
   let the proxy pass on the `Host` header. Under any other name than that, `localhost` or an IP address, the UI refuses to
   answer, because a website could otherwise read it through your browser.
 - `GRUNTLED_UI_ADDRESS` changes where it listens, and `TZ`, such as `Europe/Bucharest`, the time zone it shows.
-- `/healthz` is for health checks.
+- `/healthz` is for health checks. In Docker, add `--health-cmd "gruntled health ui"`.
 
 Nothing in the UI can change anything. The pages also work without JavaScript.
+
+## Server
+
+`gruntled serve` isn't ready for real use yet, and its deployment isn't documented. This is how to watch it and limit what it stores:
+
+- `GRUNTLED_METRICS_ADDRESS` is where it answers `/metrics` for Prometheus and `/healthz` for health checks: `127.0.0.1:8081`, or
+  `:8081` in the image. Nothing private is served there, but there is no login either, so don't publish the port. The
+  [design](docs/design.md#metrics) lists the metrics.
+- `--health-cmd "gruntled health serve"` lets Docker check it. It is healthy as long as it keeps polling, even without GitHub.
+- `GRUNTLED_RETAIN_APPLIES` (`90d`) and `GRUNTLED_RETAIN_RUNS` (`30d`) say how long applies and other runs are kept. The last run of
+  each kind with each result always stays, and so does that of each open pull request. So does an apply that never said how it
+  ended, because someone may be running it with `gruntled apply`.
 
 ## Development
 

@@ -59,12 +59,21 @@ func readJSON(dir, name string, value any) error {
 	case errors.Is(err, fs.ErrNotExist):
 		return missing(name)
 	case err != nil:
-		return fmt.Errorf("%s can't be read", name)
-	case size > int64(len(data)), json.Unmarshal(data, value) != nil:
-		return fmt.Errorf("%s is damaged or from another version of gruntled", name)
+		return undecided(name + " can't be read")
+	case size > int64(len(data)):
+		return undecided(name + " is too large for this version of gruntled")
+	case !json.Valid(data):
+		return fmt.Errorf("%s is damaged", name)
+	case json.Unmarshal(data, value) != nil:
+		return undecided(name + " is damaged or from another version of gruntled")
 	}
 	return nil
 }
+
+// undecided is the error for a file that may be fine, but not now or not for this version.
+type undecided string
+
+func (u undecided) Error() string { return string(u) }
 
 // missing is the error for a file that isn't there.
 type missing string
