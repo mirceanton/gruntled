@@ -201,10 +201,15 @@ func CheckOutMerged(ctx context.Context, dir, checkout, branch, commit string) e
 	case damaged(ctx, dir):
 		return errors.Join(fmt.Errorf("%w: %w", ErrDamaged, err), os.RemoveAll(dir))
 	}
-	if branchErr := checkOutMerged(ctx, dir, checkout, branch, branch); branchErr != nil {
+	branchErr := checkOutMerged(ctx, dir, checkout, branch, branch)
+	fit := fits(ctx, dir, commit)
+	switch {
+	// Then neither says anything about the branch or the commit.
+	case ctx.Err() != nil:
+		return errors.Join(ctx.Err(), err)
+	case branchErr != nil:
 		return fmt.Errorf("%w: %w", ErrBranch, branchErr)
-	}
-	if !fits(ctx, dir, commit) {
+	case !fit:
 		return fmt.Errorf("not enough space for the commit: %w", err)
 	}
 	return &UnusableError{"the merged commit can't be checked out", err.Error()}

@@ -237,14 +237,16 @@ func TestPlanThatIsNotFull(t *testing.T) {
 	}
 }
 
-// shell runs commands in dir. Git may use local repos as submodules.
+// shell runs commands in dir. Git may use local repos as submodules, and does no maintenance, which would go on in the
+// background and change files that are being copied or deleted.
 func shell(t *testing.T, dir, commands string, env ...string) {
 	t.Helper()
 	command := exec.Command("sh", "-ec", commands)
 	command.Dir = dir
 	command.Env = append(os.Environ(), append(env,
 		"GIT_AUTHOR_NAME=test", "GIT_AUTHOR_EMAIL=test@example.invalid", "GIT_COMMITTER_NAME=test", "GIT_COMMITTER_EMAIL=test@example.invalid",
-		"GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=protocol.file.allow", "GIT_CONFIG_VALUE_0=always")...)
+		"GIT_CONFIG_COUNT=2", "GIT_CONFIG_KEY_0=protocol.file.allow", "GIT_CONFIG_VALUE_0=always",
+		"GIT_CONFIG_KEY_1=maintenance.auto", "GIT_CONFIG_VALUE_1=false")...)
 	if output, err := command.CombinedOutput(); err != nil {
 		t.Fatalf("%v\n%s", err, output)
 	}

@@ -85,9 +85,14 @@ func (o *Outcome) Locked() bool {
 	return slices.ContainsFunc(o.Units, func(u terragrunt.Unit) bool { return u.Lock != nil })
 }
 
+// ErrTimeLimit means that a run was stopped because the deadline of its context had passed.
+var ErrTimeLimit = errors.New("the run was stopped at its time limit")
+
 // Execute plans every unit, applies them all if kind is an apply, and saves the run. A unit that isn't planned or applied
 // makes the run's status failed, but isn't an error, and neither is drift. If ctx is cancelled, Execute stops Terragrunt,
-// deletes the scratch files and records the run as interrupted.
+// deletes the scratch files and records the run as interrupted. If the deadline of ctx passes, it does the same but records
+// the run as failed, because an interrupted run is worth repeating and this one would only take as long again. Excuse isn't
+// asked about it.
 //
 // Once an apply has started, Execute always returns what is known about the units, even along with an error.
 func Execute(ctx context.Context, config Config, kind result.Kind) (*Outcome, error) {
@@ -110,6 +115,7 @@ func Execute(ctx context.Context, config Config, kind result.Kind) (*Outcome, er
 		Dir:     saved.Dir,
 		LogFile: saved.LogFile(),
 	}
+	tooLong := errors.Is(err, ErrTimeLimit)
 	switch {
 	case applied:
 		// Something may have changed, so what is known must be saved whatever else happened.
@@ -123,7 +129,8 @@ func Execute(ctx context.Context, config Config, kind result.Kind) (*Outcome, er
 		if err == nil && outcome.Summary.Result == result.Complete {
 			outcome.Status = store.Succeeded
 		}
-	case ctx.Err() != nil:
+	case tooLong:
+	case errors.Is(ctx.Err(), context.Canceled):
 		outcome.Status, err = store.Interrupted, errors.New("interrupted")
 	case err == nil:
 		err = saved.SaveResults(units, outcome.Summary)
@@ -131,7 +138,7 @@ func Execute(ctx context.Context, config Config, kind result.Kind) (*Outcome, er
 			outcome.Status = store.Succeeded
 		}
 	}
-	if outcome.Status == store.Failed && config.Excuse != nil && !applied {
+	if outcome.Status == store.Failed && config.Excuse != nil && !applied && !tooLong {
 		if problem := config.Excuse(err); problem != nil {
 			return nil, errors.Join(problem, err, saved.Discard())
 		}
@@ -163,6 +170,9 @@ func runUnits(ctx context.Context, config Config, kind result.Kind, saved *store
 		return done, tools, err
 	}
 	defer func() {
+		if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			err = fmt.Errorf("%w: %w", ErrTimeLimit, err)
+		}
 		if err != nil {
 			fmt.Fprintln(log, err)
 		}

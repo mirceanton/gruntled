@@ -113,7 +113,7 @@ Both containers use the same image.
 |---|---|---|
 | Credentials | Infrastructure secrets, GitHub App key | None |
 | `/data/results` | Read and write | Read-only |
-| `/data/work`, `/data/cache` | Read and write | Not mounted |
+| `/data/work`, `/data/cache`, `/data/state` | Read and write | Not mounted |
 | `/scratch` (memory-backed) | Read and write | Not mounted |
 | Port | Metrics and health | HTTP UI and health |
 
@@ -128,6 +128,7 @@ Both containers use the same image.
 /data/work/last-problem.txt        details of the server's last problem, private
 /data/work/.gruntled               says that gruntled created the files above and can delete them
 /data/cache/providers              provider cache
+/data/state/runner.lock            locked while a server runs, see "Deployment"
 /data/state/last-applied.json      last commit applied successfully
 /data/state/blocked.json           present when applies are blocked
 /scratch/<run-id>/                 saved plans and plan JSON
@@ -158,15 +159,32 @@ The app needs environment variables, a secrets directory, a persistent volume an
 | Need | Docker Compose | Kubernetes |
 |---|---|---|
 | Two containers | Two services | One pod, two containers |
-| Persistent volume | Named volume or bind mount | `openebs-zfs` PVC |
+| Persistent volume | Named volume. A bind mount works on Linux, but not for `/data/state` in Docker Desktop | `openebs-zfs` PVC |
 | Scratch | `tmpfs` | Memory `emptyDir` |
 | Secrets | Read-only directory mount | ExternalSecret mounted as a directory |
 | Single instance | Fixed container name | One replica, `Recreate` |
 | Time to shut down | `stop_grace_period: 15m` | `terminationGracePeriodSeconds: 900` |
 | UI access | Published on `127.0.0.1`, or behind a proxy with login | OIDC at the ingress, plus a NetworkPolicy |
 
-The runner also takes an exclusive file lock on `/data/state` at startup and exits if another runner holds it. This
-protects the volume on any platform.
+The runner also takes an exclusive lock on the file `runner.lock` in `/data/state` at startup, before it touches anything
+else, and exits with an error if another runner holds it or the file can't be locked. The kernel holds the lock (`flock`) and
+releases it when the runner ends, even after SIGKILL. So containers that can't see each other's processes still notice each
+other, and a runner that was killed never blocks the next one. The file itself stays and means nothing.
+
+The lock is only as good as the file system:
+
+- It works on a named volume, and on a bind mount on Linux.
+- It doesn't work on a bind mount in Docker Desktop. Its file system there, `fakeowner`, says that the lock was granted, but
+  grants it to other containers as well. The runner recognises that file system, and also any other on which it can lock the
+  same file twice itself. It then exits and asks for a named volume. Only `/data/state` needs one, so results can stay in a
+  directory of the host.
+- Between hosts, it depends on whether the file system passes `flock` on, as NFS usually does. The runner can't check that.
+
+Only `/data/state` is locked, but two runners must not share a results, work or cache directory either, because they would
+overwrite each other's files or take each other's results for their own. So give each runner its own volume.
+
+In a container of its own, a runner that is killed takes the tools it started with it. If it shares a PID namespace with
+other containers, or runs outside one, Terragrunt and OpenTofu can go on after SIGKILL while the next runner already starts.
 
 ### Releases
 
@@ -192,8 +210,8 @@ published, without another build. Pull requests run every step except publishing
 | `store` | Writes and prunes run directories, and owns their layout |
 | `run` | Carries out a run: scratch files, Terragrunt, classification, saving and the run's status |
 | `forge` | Interface plus the GitHub implementation |
-| `queue` | Ordering, replacement, retries and shutdown |
-| `server`, `ui` | Polling and schedules; read-only web pages |
+| `queue` | Ordering, replacement, cancelling and shutdown |
+| `server`, `ui` | Polling, schedules, retries and the volume's lock; read-only web pages |
 
 All GitHub access goes through the `forge` package, including git fetches, because they need the App's token. It accepts results only as the `PublicSummary` type. That type has no field for error text, resource names or plan contents, so private data can't be passed to GitHub by mistake.
 
@@ -233,7 +251,43 @@ Comparing `main` with the *last successful apply*, not the previous commit, mean
 - Order: applies, then PR plans, then drift checks.
 - Each PR has at most one queued plan, always for its newest commit.
 - At most one apply is queued, always for the newest `main`.
-- A running apply is never cancelled. A running plan is cancelled if its PR gets a new commit or is closed.
+- A running apply is never cancelled by new work, and neither is a drift check. A running plan is cancelled if its PR gets a
+  new commit, is closed or targets another branch.
+- A PR that gets a new commit keeps its place in the queue while its plan waits. If its plan was already running, the PR had
+  its turn, so the new plan goes behind the other PRs. Otherwise many commits in a row would keep them waiting.
+
+Polling goes on while something runs, because that is how the server notices that a plan is outdated. As long as listing PRs
+works, it keeps to the normal interval, whatever else fails. Only when a list finds GitHub unavailable do the waits between
+polls double, up to 15 minutes, until a list works again. Meanwhile, nothing is cancelled.
+
+A cancelled plan posts nothing and doesn't count as a failed attempt. It stops like after an interrupt: its scratch files,
+downloads and processes are gone before the next run starts. Its run stays on disk as `interrupted`, so the commit is planned
+again if it becomes the PR's newest one again.
+
+When a plan ends with a result, the server polls right away instead of waiting for the interval. If that poll fails, the next
+one comes when it would have come anyway. A plan that was cancelled, or an attempt without a result, causes no extra poll: the
+poll that cancelled a plan has already queued what follows, and an attempt that failed has to wait.
+
+Results are posted one after another next to polling, so a slow GitHub doesn't delay cancelling. The PRs are listed again
+before each post, and a result whose commit is no longer the PR's newest isn't posted. A commit that is pushed during the
+post itself can't be noticed any more.
+
+A download or post that fails is tried again on its own. The waits belong to one commit of one PR, start at the poll interval
+and double, up to 15 minutes. They don't hold up other PRs: a result that hasn't failed goes before those that have, so at
+most it waits for the request that is under way. A download uses the queue, so one that hangs blocks it until its limit, see
+"Plan" below. If listing the PRs fails while results are being posted, posting stops and the next poll that works finds them
+again. So once the queued plans have failed to download, an outage leaves only polls, less and less often. The waits are kept in memory, but the results are on
+disk, so a restart loses none and tries them right away.
+
+**Time limit.** An attempt that takes longer than `RUN_TIMEOUT` is stopped, so nothing blocks the queue forever. For a plan:
+
+- If Terragrunt was running, the run is recorded as `failed`, not `interrupted`, because an interrupted plan is repeated and
+  this one would only take as long again. The check fails like that of any run without units ("The run failed"), and only the
+  private log and the server's log name the time limit. The commit isn't planned again. A new commit starts another plan.
+- If the commit was still being fetched or checked out, it counts as one of its 5 attempts, see below.
+- If the server was still checking itself, no PR is to blame, and the next poll tries again.
+- If the plan failed before the limit, the server's check whether it is to blame itself gets the same limit again. Otherwise
+  the check could be cut short, and the server would blame itself.
 
 ### Plan
 
@@ -260,8 +314,8 @@ Comparing `main` with the *last successful apply*, not the previous commit, mean
 7. Delete `/scratch/<id>` and the download directory, including after a failure.
 8. Write `summary.json`, then update the check and comment.
 
-A commit is planned once. The run records on disk say which commits are done, so a restart repeats nothing except an
-interrupted plan.
+A commit is planned once. The run records on disk say which commits are done, so a restart repeats nothing except a plan
+that was cancelled or interrupted.
 
 A plan can also fail because of the server. The two are told apart without looking at error texts, because a PR controls
 some of them:
@@ -601,12 +655,12 @@ Applies post a check on the `main` commit. Failed units never include the error 
 
 | Failure | Response |
 |---|---|
-| Plan fails | Check fails. No automatic retry; a new commit starts another plan |
+| Plan fails or takes too long | Check fails. No automatic retry; a new commit starts another plan |
 | Apply fails | Retry with backoff, re-reading secrets and using the newest `main` |
 | All apply attempts fail | Alert once. The next push or schedule tries again |
 | State can't be saved | No retry. Write `blocked.json`, keep the checkout, alert |
 | Lock held by someone else | Counts as a failed attempt, so it retries |
-| GitHub unavailable | Keep the result on disk and post it later, unless the PR has been closed or has a new commit. Polling backs off, up to 15 minutes. A commit that can't be downloaded counts as GitHub being unavailable, unless GitHub says that it doesn't exist or the download is only too slow. A problem with one PR or on the server itself doesn't slow polling down |
+| GitHub unavailable | Keep the result on disk and post it later, unless the PR has been closed or has a new commit. If PRs can't be listed, polling backs off, up to 15 minutes, until a list works again. A download or post that fails is tried again with growing waits of its own, see section 5, and slows down neither polling nor other PRs. A commit that can't be downloaded counts as GitHub being unavailable, so its PR isn't blamed, unless the download is too slow |
 | Volume full | Start no new runs, and alert. Section 5 says what happens to a plan that was running |
 
 Default retries are 3 attempts, waiting 1 minute and then 2, doubling up to 15 minutes. A newer push replaces a waiting retry.
@@ -672,7 +726,7 @@ All variables use the `GRUNTLED_` prefix.
 | `APPLY_SCHEDULE` | empty | Cron schedule for full applies |
 | `DRIFT_SCHEDULE` | empty | Cron schedule for drift checks |
 | `DRIFT_ISSUE` | `false` | Keep one GitHub issue updated |
-| `RUN_TIMEOUT` | `30m` | Limit for one attempt |
+| `RUN_TIMEOUT` | `30m` | Limit for one attempt, see section 5. The CLI has no limit |
 | `RETRY_MAX_ATTEMPTS` | `3` | Apply attempts, including the first |
 | `RETRY_INITIAL_BACKOFF` | `1m` | First wait |
 | `RETRY_MAX_BACKOFF` | `15m` | Longest wait |
@@ -685,6 +739,7 @@ All variables use the `GRUNTLED_` prefix.
 | `SCRATCH_DIR` | `/scratch` in the image, see section 4 | Where saved plans and plan JSON are kept during a run |
 | `WORK_DIR` | `/data/work` | Where the server keeps its clone and checkouts |
 | `CACHE_DIR` | `/data/cache` | Where the server keeps providers |
+| `STATE_DIR` | `/data/state` | Where the server keeps its lock and what it has applied |
 | `GITHUB_API_URL` | `https://api.github.com` | Lets tests use a fake GitHub |
 | `GIT_URL` | from `REPO` | Lets tests use a local git remote |
 
@@ -896,6 +951,8 @@ Levels 1 to 3 are self-contained: one command starts the containers, runs the te
 They also run in CI. Level 3 must cover:
 
 - A container killed mid-apply, and one stopped normally mid-apply.
+- A second container on the same volume, and one that starts after another was killed.
+- A plan that is outdated, and one that never ends.
 - A failed state save, then `unblock`.
 - A credential replaced while the server is running.
 - A lock held by someone else.

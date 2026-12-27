@@ -390,7 +390,7 @@ func TestCommit(t *testing.T) {
 	project := appliedProject(t)
 	git := func(args ...string) string {
 		t.Helper()
-		git := exec.Command("git", append([]string{"-c", "user.name=test", "-c", "user.email=test@example.invalid"}, args...)...)
+		git := exec.Command("git", append([]string{"-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "maintenance.auto=false"}, args...)...)
 		git.Dir = project
 		output, err := git.CombinedOutput()
 		if err != nil {
