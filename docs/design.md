@@ -160,7 +160,8 @@ nothing in it looks like a unit to Terragrunt. The image doesn't set `GRUNTLED_S
 Scratch files are deleted after success, failure and an interrupt (SIGINT, SIGTERM, SIGHUP or SIGQUIT). Nothing can delete them after
 SIGKILL or a power cut. Memory-backed scratch limits that to the life of the container, and the next server deletes those of
 its PR plans and drift checks. Of its applies it deletes everything but the log, which can have the only copy of a state, unless something
-of the killed server is still applying. But on a laptop the plan JSON stays on disk until someone deletes it. Terragrunt's environment has
+of the killed server is still applying. Terragrunt can outlive a killed server only outside a container of its own, see "Deployment". What it still
+writes after the cleanup is deleted with the next one, before or after the next plan, drift check or apply. But on a laptop the plan JSON stays on disk until someone deletes it. Terragrunt's environment has
 credentials, so an apply doesn't write it there, see section 5.
 
 Mount only `/data/results` into the UI container, read-only. Both containers use the same user, because only the owner can read

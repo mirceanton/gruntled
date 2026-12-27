@@ -254,10 +254,19 @@ func (r *Runs) dir(id runID) string { return filepath.Join(r.root, "runs", id.na
 
 func readRun(dir string, id runID, now func() time.Time) (*SavedRun, error) {
 	run := &SavedRun{ID: id.name, Kind: id.kind, PR: id.pr, StartedAt: id.startedAt, outcome: Unknown, dir: dir}
-	if info, err := os.Lstat(dir); err != nil {
+	info, err := os.Lstat(dir)
+	if err != nil {
 		return nil, err
-	} else if !info.IsDir() {
+	}
+	if !info.IsDir() {
 		return nil, fs.ErrNotExist
+	}
+	// While it is open, no other directory can be taken for it, see below. Without access, reading run.json says what is wrong.
+	switch open, err := os.Open(dir); {
+	case errors.Is(err, fs.ErrNotExist):
+		return nil, err
+	case err == nil:
+		defer func() { _ = open.Close() }()
 	}
 	// The record comes first, because it says that the run is over only once everything else has been saved.
 	status, err := run.readRecord(now())
@@ -270,7 +279,9 @@ func readRun(dir string, id runID, now func() time.Time) (*SavedRun, error) {
 			run.undecided = run.Problem
 		}
 	}
-	if !run.Exists() {
+	// A run can be deleted while it is read, and another one that starts in the same second gets its ID. Together, they would look
+	// like one damaged run.
+	if now, err := os.Lstat(dir); errors.Is(err, fs.ErrNotExist) || err == nil && !os.SameFile(info, now) {
 		return nil, fs.ErrNotExist
 	}
 	return run, nil

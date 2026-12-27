@@ -164,11 +164,12 @@ func TestScratchOfAKilledApply(t *testing.T) {
 	write(t, secret, marker)
 	write(t, foreign, "")
 	e.start(t)
-	eventually(t, "the cleanup", func() bool { e.push(t, "network", destroy); return !exists(secret) })
-	left, err := os.ReadDir(dir)
-	if err != nil || len(left) != 1 || left[0].Name() != "log.txt" {
-		t.Errorf("got %v, %v", left, err)
-	}
+	// The fake Terragrunt that outlived the server can still write something after the first cleanup.
+	eventually(t, "the cleanup", func() bool {
+		e.push(t, "network", destroy)
+		left, err := os.ReadDir(dir)
+		return err == nil && len(left) == 1 && left[0].Name() == "log.txt"
+	})
 	if !exists(foreign) {
 		t.Error("the scratch of someone else is gone")
 	}
@@ -184,6 +185,9 @@ func TestStoppedApplyDoesNotCount(t *testing.T) {
 	stop()
 	if attempts := e.applyAttempts(t); attempts.Count != 0 || attempts.Running || attempts.Applying || attempts.GaveUp {
 		t.Errorf("got attempts %+v", attempts)
+	}
+	if left, err := filepath.Glob(filepath.Join(os.Getenv("GRUNTLED_SCRATCH_DIR"), "*")); err != nil || len(left) != 0 {
+		t.Errorf("it left %v in scratch, %v", left, err)
 	}
 	remove(t, hold)
 	e.start(t)
