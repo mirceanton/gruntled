@@ -28,7 +28,7 @@ const (
 	plansDir     = "plans"
 	jsonPlansDir = "json"
 	planFile     = "tfplan.tfplan"
-	// checkSuffix makes the name of the file that says whether a plan is full. It is empty if so, and otherwise says why not.
+	// checkSuffix makes the name of the record that says whether a plan is full.
 	checkSuffix = ".check"
 )
 
@@ -75,7 +75,7 @@ func StandIn(args []string) error {
 const standInMarker = "GRUNTLED_STAND_IN"
 
 func standInEnvironment() []string {
-	return append(os.Environ(), standInMarker+"=1")
+	return append(withoutHandedOver(os.Environ()), standInMarker+"=1")
 }
 
 var errStandInLoop = errors.New("the tofu on the PATH is gruntled: put the real OpenTofu there")
@@ -111,34 +111,55 @@ func recordCheck(plans string, args []string) error {
 		// This isn't the plan of a unit. If it should have been, planCheck finds nothing, so the unit becomes unknown.
 		return nil
 	}
-	var text string
-	if problem != nil {
-		text = problem.Error()
-	}
 	if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
 		return err
 	}
-	return os.WriteFile(file+checkSuffix, []byte(text), 0o600)
+	return saveRecord(file+checkSuffix, problem)
 }
 
-// readProblem returns the problem that the stand-in saved in a file, or nil if that is empty. If there is no file, the
-// problem is missing.
-func readProblem(file, missing string) error {
-	problem, err := os.ReadFile(file)
+const (
+	// recordOK is all that the record of a success holds. An empty file isn't one, because a full disk leaves those behind.
+	recordOK = "ok"
+	// newSuffix makes the name under which a file is written before it replaces the old one.
+	newSuffix = ".new"
+)
+
+// saveRecord saves a problem, or that there is none, for readRecord. If it fails, an older record stays as it was.
+func saveRecord(file string, problem error) error {
+	text := recordOK
+	if problem != nil {
+		text = "problem: " + problem.Error()
+	}
+	return replaceFile(file, text)
+}
+
+func replaceFile(file, text string) error {
+	if err := os.WriteFile(file+newSuffix, []byte(text), 0o600); err != nil {
+		return err
+	}
+	return os.Rename(file+newSuffix, file)
+}
+
+// readRecord returns the problem in a record, or nil if that says there is none. Without a record, the problem is missing.
+func readRecord(file, missing string) error {
+	text, err := os.ReadFile(file)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 		return errors.New(missing)
 	case err != nil:
 		return err
-	case len(problem) > 0:
-		return errors.New(string(problem))
+	case string(text) == recordOK:
+		return nil
 	}
-	return nil
+	if problem, found := strings.CutPrefix(string(text), "problem: "); found {
+		return errors.New(problem)
+	}
+	return errors.New("gruntled couldn't record what OpenTofu did, maybe because the scratch directory is full")
 }
 
 // planCheck returns an error unless the saved plan in file is known to be full.
 func planCheck(file string) error {
-	return readProblem(file+checkSuffix, "the plan may not cover the whole unit: OpenTofu's arguments were not seen")
+	return readRecord(file+checkSuffix, "the plan may not cover the whole unit: OpenTofu's arguments were not seen")
 }
 
 // checkPlanArguments returns the file that a tofu plan command saves its plan to, and an error if the plan isn't full.

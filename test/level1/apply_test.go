@@ -220,6 +220,9 @@ func TestApplyReportDecides(t *testing.T) {
 		{"report cut short", `truncate -s 100 "$report"`, map[string]string{"network": "unknown", "standalone": "unknown"}},
 		{"nothing known about OpenTofu", `rm "$(dirname "$report")"/applies/dns/*.apply`,
 			map[string]string{"dns": "unknown", "network": "applied"}},
+		// This is what is left if the scratch directory was full.
+		{"empty record", `: >"$(echo "$(dirname "$report")"/applies/dns/*.apply)"`,
+			map[string]string{"dns": "unknown", "network": "applied"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
@@ -350,8 +353,7 @@ func (r *planRun) waitForApplied(t *testing.T, unit string) {
 	for deadline := time.Now().Add(2 * time.Minute); ; time.Sleep(20 * time.Millisecond) {
 		files, _ := filepath.Glob(filepath.Join(r.scratch, "*/apply/applies", unit, "*.apply"))
 		if len(files) == 1 {
-			// An empty record means success.
-			if info, err := os.Stat(files[0]); err == nil && info.Size() == 0 {
+			if text, err := os.ReadFile(files[0]); err == nil && string(text) == "ok" {
 				return
 			}
 		}
@@ -573,6 +575,18 @@ func TestMockValuesAreNotApplied(t *testing.T) {
 		return [2]string{"dependency \"a\" {\nconfig_path = \"../" + dependency + "\"\n" + attributes +
 			"}\ninputs = { v = dependency.a.outputs.v }\n", resource}
 	}
+	// readsMerge returns a unit that reads the block from another file, so Terragrunt evaluates it before gruntled sees it.
+	readsMerge := func(dependency, strategy string) [2]string {
+		block := "dependency \"a\" {\nconfig_path = \"" + filepath.Join(project, "infrastructure", dependency) + "\"\n" + mocks + strategy +
+			"mock_outputs_allowed_terraform_commands = [\"plan\", \"apply\"]\n}\n"
+		file := filepath.Join(t.TempDir(), "read.hcl")
+		if err := os.WriteFile(file, []byte(block), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return [2]string{"locals {\n  other = read_terragrunt_config(\"" + file + "\")\n}\n" +
+			"dependencies {\n  paths = [\"../" + dependency + "\"]\n}\n" +
+			"inputs = { v = local.other.dependency.a.outputs.v }\n", resource}
+	}
 	units := map[string][2]string{
 		"a-empty":    {"", "resource \"terraform_data\" \"a\" {}\n"},
 		"a-renamed":  {"", "output \"new\" {\n  value = \"real\"\n}\n"},
@@ -591,6 +605,10 @@ func TestMockValuesAreNotApplied(t *testing.T) {
 		"bad-disabled":   uses("a-full", mocks+"enabled = false\n"),
 		"bad-excluded":   uses("a-excluded", mocks),
 		"bad-ignored":    uses("a-ignored", mocks),
+		// These merge during an apply, but not during the check, which runs another command.
+		"bad-read-merge":  readsMerge("a-renamed", shallow),
+		"bad-read-deep":   readsMerge("a-renamed", "mock_outputs_merge_strategy_with_state = \"deep_map_only\"\n"),
+		"good-read-merge": readsMerge("a-full", shallow),
 		"bad-expansion": {"dependency \"a\" {\nexpansion {\n  for_each = toset([\"a-empty\"])\n}\nconfig_path = \"../${each.key}\"\n" + mocks +
 			"}\ninputs = { v = dependency.a[\"a-empty\"].outputs.v }\n", resource},
 		"bad-read": {"locals {\n  other = read_terragrunt_config(\"../bad-empty/terragrunt.hcl\")\n}\n" +
@@ -639,6 +657,8 @@ func TestMockValuesAreNotApplied(t *testing.T) {
 	}
 	run.checkStatuses(t, want)
 	run.checkError(t, "bad-renamed", "because these outputs are missing: v.")
+	// Only changing the commands wouldn't help here.
+	run.checkError(t, "bad-disabled", `Enable the block "a", or remove its mock_outputs`)
 	for name := range units {
 		if strings.HasPrefix(name, "a-") {
 			continue
@@ -734,5 +754,82 @@ func TestKilledStandIn(t *testing.T) {
 	run.checkStatuses(t, map[string]string{"database": "failed", "dns": "blocked", "network": "applied"})
 	if log := run.read(t, "private/log.txt"); !strings.Contains(log, "still working") {
 		t.Error("OpenTofu's output is lost")
+	}
+}
+
+// Terragrunt prints the output of run_cmd to the same place as what gruntled asks it for.
+func TestApplyWithPrintingConfiguration(t *testing.T) {
+	t.Parallel()
+	project := appliedProject(t)
+	edit(t, filepath.Join(project, "root.hcl"), "locals {\n", `locals {
+  who     = run_cmd("echo", "team")
+  json    = run_cmd("echo", "{\"dependency\": {}, \"inputs\": {\"d0\": null}}")
+  no_line = run_cmd("printf", "{\"dependency\": {")
+`)
+	const resource = "variable \"v\" {}\nresource \"terraform_data\" \"a\" {\n  input = var.v\n}\n"
+	addUnits(t, project, map[string][2]string{
+		"empty": {"", "resource \"terraform_data\" \"a\" {}\n"},
+		"mocked": {"dependency \"a\" {\n  config_path = \"../empty\"\n  mock_outputs = { v = \"MOCK\" }\n}\n" +
+			"inputs = { v = dependency.a.outputs.v }\n", resource},
+	})
+	run := apply(t, project, 1)
+	// network has no dependencies, and database has one with mocks.
+	run.checkStatuses(t, map[string]string{"network": "applied", "database": "applied", "dns": "applied", "empty": "applied", "mocked": "failed"})
+	run.checkError(t, "mocked", "it would use mock_outputs of its dependency \"a\", because these outputs are missing: v.")
+}
+
+// Terragrunt already uses the port when gruntled runs it again to look for mock values.
+func TestApplyWithProviderCache(t *testing.T) {
+	t.Parallel()
+	run := apply(t, appliedProject(t), 0, "TG_PROVIDER_CACHE=true", "TG_PROVIDER_CACHE_PORT=5758")
+	run.checkStatuses(t, map[string]string{"network": "applied", "database": "applied", "dns": "applied"})
+}
+
+// The environment has credentials, so it must not be on the disk, where it would stay if something killed gruntled. The
+// stand-in needs it, but OpenTofu must not get a second copy.
+func TestApplyKeepsCredentialsOffTheDisk(t *testing.T) {
+	t.Parallel()
+	project := appliedProject(t)
+	applyScenario(t, "slow-apply", project)
+	seen := filepath.Join(t.TempDir(), "env")
+	run := newRun(t, "apply", project)
+	run.cmd.Env = append(run.cmd.Env, "TEST_CREDENTIAL=not-on-disk",
+		replaceCommand(t, "tofu", `[ "$1" = apply ] && grep -q random_id main.tf`, "env >"+seen))
+	if err := run.cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = run.cmd.Process.Signal(syscall.SIGTERM); _ = run.cmd.Wait() })
+	waitForFile(t, filepath.Join(project, "infrastructure/database/slow-started"))
+	if found, _ := exec.Command("grep", "-rl", "not-on-disk", run.scratch).Output(); len(found) > 0 {
+		t.Errorf("the environment is in %s", found)
+	}
+	if text, err := os.ReadFile(seen); err != nil || strings.Count(string(text), "not-on-disk") != 1 {
+		t.Errorf("OpenTofu got this environment, with error %v:\n%s", err, text)
+	}
+	run.interruptApply(t, syscall.SIGINT)
+}
+
+// Whoever reads the output may be gone, but nobody may miss that a state wasn't saved.
+func TestUnsavedStateIsAlwaysReported(t *testing.T) {
+	t.Parallel()
+	for _, arguments := range [][]string{nil, {"--output=full"}} {
+		project := appliedProject(t)
+		run := newRun(t, "apply", project)
+		run.cmd.Args = append(run.cmd.Args, arguments...)
+		run.cmd.Env = append(run.cmd.Env, replaceCommand(t, "tofu", `[ "$1" = apply ] && grep -q hello main.tf`,
+			"echo unsaved >errored.tfstate; exit 1"))
+		read, write, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = read.Close()
+		run.cmd.Stdout = write
+		if exit := run.run(t); exit != 1 {
+			t.Errorf("exit code %d, want 1", exit)
+		}
+		_ = write.Close()
+		if got := run.stderr.String(); !strings.Contains(got, "gruntled: a state couldn't be saved") {
+			t.Errorf("printed %q with arguments %q", got, arguments)
+		}
 	}
 }

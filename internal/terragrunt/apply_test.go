@@ -2,10 +2,11 @@ package terragrunt
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -119,7 +120,8 @@ func TestFindLock(t *testing.T) {
 		{"locked", message, &Lock{"some one@host-1"}},
 		{"with borders", strings.ReplaceAll(message, "\n", "\n│ "), &Lock{"some one@host-1"}},
 		{"something else", "Error: no\n  Who: a@b\n", nil},
-		{"locked by nobody knows whom", "Error: Error acquiring the state lock\n", &Lock{}},
+		{"access denied", "Error: Error acquiring the state lock\n\nError message: AccessDenied: no\n", nil},
+		{"no holder", strings.Replace(message, "some one@host-1", "", 1), nil},
 	} {
 		if got := findLock(test.text); (got == nil) != (test.want == nil) || got != nil && *got != *test.want {
 			t.Errorf("%s: got %v, want %v", test.name, got, test.want)
@@ -179,11 +181,9 @@ func TestWaitForAppliesKeepsTrying(t *testing.T) {
 			}
 			defer func() { _ = running.Close() }()
 			repair := test.fail(t, scratch)
-			ctx, cancel := context.WithCancel(t.Context())
-			cancel()
 			var log bytes.Buffer
 			done := make(chan struct{})
-			go func() { waitForApplies(ctx, running, scratch, &log); close(done) }()
+			go func() { waitForApplies(running, scratch, &log); close(done) }()
 			select {
 			case <-done:
 				t.Error("it returned although it couldn't know that nothing is being applied")
@@ -279,5 +279,98 @@ func TestFindUnsavedState(t *testing.T) {
 	}
 	if slices.ContainsFunc(files, func(file string) bool { return strings.Contains(file, "gruntled-apply-2") }) {
 		t.Errorf("got a file of another run: %q", files)
+	}
+}
+
+// An apply's error can be about its state's lock, and at the same time gruntled can have something to say about the unit.
+func TestApplyErrorTexts(t *testing.T) {
+	const holder = "Error: Error acquiring the state lock\n\nLock Info:\n  Who:       a@b\n"
+	const denied = "Error: Error acquiring the state lock\n\nError message: AccessDenied: no\n"
+	units := applyResults([]foundUnit{
+		{name: "denied", path: "denied", report: reportEntry{Name: "denied", Result: Failed, Cause: denied}},
+		{name: "problem", path: "problem", problem: "a problem with the unit", report: reportEntry{Name: "problem", Result: Failed, Cause: holder}},
+	}, nil, t.TempDir())
+	if got := units[0]; got.Lock != nil || !strings.Contains(got.ErrorText, "The state couldn't be locked") ||
+		strings.Contains(got.ErrorText, "locked by") || !strings.Contains(got.ErrorText, "AccessDenied") {
+		t.Errorf("got lock %v and error %q", got.Lock, got.ErrorText)
+	}
+	if got := units[1]; got.Lock == nil || got.Applied != "" || !strings.Contains(got.ErrorText, "a problem with the unit\n") ||
+		!strings.Contains(got.ErrorText, "The state is locked by a@b") {
+		t.Errorf("got lock %v, result %q and error %q", got.Lock, got.Applied, got.ErrorText)
+	}
+}
+
+// Only what was written as a success is one. Anything else, such as an empty file on a full disk, isn't.
+func TestRecord(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "record")
+	check := func(when, want string) {
+		t.Helper()
+		if err := readRecord(file, "missing"); err == nil && want != "" || err != nil && err.Error() != want {
+			t.Errorf("%s: got %v, want %q", when, err, want)
+		}
+	}
+	check("no file", "missing")
+	for _, text := range []string{"", "o", "ok\n"} {
+		if err := os.WriteFile(file, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := readRecord(file, "missing"); err == nil {
+			t.Errorf("%q counts as a success", text)
+		}
+	}
+	if err := saveRecord(file, errors.New("a problem")); err != nil {
+		t.Fatal(err)
+	}
+	check("problem", "a problem")
+	// A failure to write must leave the old record alone.
+	if err := os.Mkdir(file+newSuffix, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveRecord(file, nil); err == nil {
+		t.Error("got no error")
+	}
+	check("failed write", "a problem")
+	if err := os.Remove(file + newSuffix); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveRecord(file, nil); err != nil {
+		t.Fatal(err)
+	}
+	check("success", "")
+}
+
+// If Terragrunt dies, a stand-in that it has just started may not have locked anything yet. It must not start OpenTofu once
+// gruntled has stopped waiting.
+func TestNoApplyAfterTerragrunt(t *testing.T) {
+	scratch := t.TempDir()
+	started, err := runApplies(t.Context(), exec.Command("sh", "-c", "kill -9 $$"), scratch, io.Discard)
+	if !started || err == nil {
+		t.Fatalf("got started %t and error %v", started, err)
+	}
+	if err := runApply(scratch, "/bin/false", nil); err == nil || !strings.Contains(err.Error(), "starts no more applies") {
+		t.Errorf("got error %v", err)
+	}
+}
+
+func TestFillsIn(t *testing.T) {
+	for _, test := range []struct {
+		outputs, mocks string
+		deep, want     bool
+	}{
+		{`{"a": 1}`, `{"a": 1}`, false, false},
+		{`{"a": 1}`, `{"a": 2, "b": 1}`, false, true},
+		{`null`, `{"a": 1}`, false, true},
+		{`{"a": {"b": 1}}`, `{"a": {"c": 1}}`, false, false},
+		{`{"a": {"b": 1}}`, `{"a": {"c": 1}}`, true, true},
+		{`{"a": {"b": 1}}`, `{"a": {"b": 2}}`, true, false},
+		{`{"a": "text"}`, `{"a": {"c": 1}}`, true, false},
+	} {
+		var outputs, mocks any
+		if err := errors.Join(json.Unmarshal([]byte(test.outputs), &outputs), json.Unmarshal([]byte(test.mocks), &mocks)); err != nil {
+			t.Fatal(err)
+		}
+		if got := fillsIn(outputs, mocks, test.deep); got != test.want {
+			t.Errorf("%s with mocks %s, deep %t: got %t", test.outputs, test.mocks, test.deep, got)
+		}
 	}
 }

@@ -1,7 +1,6 @@
 package terragrunt
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -29,7 +28,7 @@ import (
 
 const (
 	appliesDir = "applies"
-	// recordSuffix makes the name of the file that says how an apply ended. It is empty after a success.
+	// recordSuffix makes the name of the file that says how an apply ended, see saveRecord.
 	recordSuffix = ".apply"
 	// dirSuffix makes the name of the file that says in which directory OpenTofu runs for a unit.
 	dirSuffix = ".dir"
@@ -46,6 +45,8 @@ const (
 type Applied struct {
 	// Started is false if nothing can have been applied.
 	Started bool
+	// Complete is true if every unit was applied and no unsaved state is left. An error is then only about cleaning up.
+	Complete bool
 	// Units is sorted by name.
 	Units []Unit
 	// Unsaved holds the files with state that OpenTofu couldn't save. It is private. Nothing deletes them, and until someone
@@ -106,6 +107,7 @@ func ApplyAll(ctx context.Context, dir string, env []string, scratch string, mis
 	// Without this, Terragrunt reads the outputs of some dependencies in a way that terragrunt render can't, which checkMocks
 	// uses. It would also fill in the mocks of a stack's units one by one, which render doesn't show.
 	cmd.Env = append(withoutSettings(cmd.Env, applySettings), "TG_NO_DEPENDENCY_FETCH_OUTPUT_FROM_STATE=true")
+	cmd.Env = handOver(cmd.Env)
 	cmd.Stdout, cmd.Stderr = log, log
 	if err := private(errScratch, saveApplyContext(scratch, dir, downloads, cmd)); err != nil {
 		return Applied{}, errors.Join(err, removeDownloads())
@@ -152,6 +154,7 @@ func ApplyAll(ctx context.Context, dir string, env []string, scratch string, mis
 
 	notApplied := func(u Unit) bool { return u.Applied != Succeeded }
 	if err == nil && len(unsaved) == 0 && len(result.Units) > 0 && !slices.ContainsFunc(result.Units, notApplied) {
+		result.Complete = true
 		return result, removeDownloads()
 	}
 	fmt.Fprintf(log, "The apply isn't complete, so the downloaded sources stay in %s\n", downloads)
@@ -256,21 +259,22 @@ func applyResults(found []foundUnit, planned []Unit, applies string) []Unit {
 		unit.Dependencies = f.dependencies
 		planError := unit.ErrorText
 		unit.ErrorText = f.report.errorText()
-		if f.report.Result == Failed {
+		if f.report.Result == Failed && strings.Contains(f.report.Cause, lockError) {
 			unit.Lock = findLock(f.report.Cause)
-		}
-		if unit.Lock != nil {
-			unit.ErrorText = fmt.Sprintf("The state is locked by %s, so this unit wasn't applied.\n%s",
-				cmp.Or(unit.Lock.Holder, "someone"), unit.ErrorText)
+			reason := "The state couldn't be locked"
+			if unit.Lock != nil {
+				reason = "The state is locked by " + unit.Lock.Holder
+			}
+			unit.ErrorText = reason + ", so this unit wasn't applied.\n" + unit.ErrorText
 		}
 		switch {
 		case f.problem != "":
-			unit.ErrorText = f.problem + "\n"
+			unit.ErrorText = f.problem + "\n" + unit.ErrorText
 		case f.report.Name == "" && reported:
 			unit.ErrorText = "Terragrunt didn't report what happened to this unit.\n"
 		case f.report.Result == Succeeded:
 			// It also says so if an error was ignored, or if a setting kept it from running OpenTofu.
-			if err := readProblem(filepath.Join(applies, f.path, planFile)+recordSuffix,
+			if err := readRecord(filepath.Join(applies, f.path, planFile)+recordSuffix,
 				"the unit wasn't applied by OpenTofu, although Terragrunt reported a success"); err != nil {
 				unit.ErrorText += err.Error() + "\n"
 			} else {
@@ -279,7 +283,7 @@ func applyResults(found []foundUnit, planned []Unit, applies string) []Unit {
 		default:
 			unit.Applied = f.report.Result
 		}
-		if planError != "" && planError != unit.ErrorText {
+		if !strings.Contains(unit.ErrorText, planError) {
 			unit.ErrorText += "Error from the plan before the apply:\n" + planError
 		}
 		units = append(units, unit)
@@ -296,20 +300,23 @@ var lockOwner = regexp.MustCompile(`(?m)^[^\w\n]*Who:[ \t]+(\S.*?)[ \t]*$`)
 
 // Lock is a lock that someone else holds.
 type Lock struct {
-	// Holder is a user and host name, so it is private. It is empty if nobody knows.
+	// Holder is a user and host name, so it is private.
 	Holder string
 }
 
-// findLock returns the lock that an error of OpenTofu is about, or nil if it is about something else.
+// lockError is in every error about locking, whether someone holds the lock or the storage can't be used.
+const lockError = "Error acquiring the state lock"
+
+// findLock returns the lock that an error of OpenTofu is about, or nil if the error doesn't say that someone holds one.
 func findLock(text string) *Lock {
-	_, info, found := strings.Cut(text, "Error acquiring the state lock")
+	_, info, found := strings.Cut(text, lockError)
 	if !found {
 		return nil
 	}
 	if match := lockOwner.FindStringSubmatch(info); match != nil {
 		return &Lock{Holder: match[1]}
 	}
-	return &Lock{}
+	return nil
 }
 
 // LockIdentity returns the name that OpenTofu puts in the locks it takes. It is private. env is OpenTofu's environment, used
@@ -368,10 +375,10 @@ func runApplies(ctx context.Context, cmd *exec.Cmd, scratch string, log io.Write
 
 	select {
 	case err = <-exited:
-		// Something may have killed it while OpenTofu was still busy.
-		waitForApplies(ctx, running, scratch, log)
+		// Something may have killed it while OpenTofu was still busy, or while a stand-in was about to start it.
+		waitForApplies(running, scratch, log)
 	case <-ctx.Done():
-		waitForApplies(ctx, running, scratch, log)
+		waitForApplies(running, scratch, log)
 		_ = syscall.Kill(-group, syscall.SIGINT)
 		select {
 		case err = <-exited:
@@ -384,9 +391,9 @@ func runApplies(ctx context.Context, cmd *exec.Cmd, scratch string, log io.Write
 	return true, err
 }
 
-// waitForApplies returns once nothing is being applied. If ctx is cancelled it also stops the applies, and none can start
-// any more once it returns. If it can't do that or can't tell, it keeps trying, because returning early could cost a state.
-func waitForApplies(ctx context.Context, running *os.File, scratch string, log io.Writer) {
+// waitForApplies stops the applies and returns once there are none, and none can start any more. If it can't do that or can't
+// tell, it keeps trying, because returning early could cost a state.
+func waitForApplies(running *os.File, scratch string, log io.Writer) {
 	stopping := false
 	last := ""
 	report := func(problem string, err error) {
@@ -396,7 +403,7 @@ func waitForApplies(ctx context.Context, running *os.File, scratch string, log i
 		}
 	}
 	for ; ; time.Sleep(pollInterval) {
-		if ctx.Err() != nil && !stopping {
+		if !stopping {
 			if err := os.Remove(filepath.Join(scratch, permitFile)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 				report("stop the applies", err)
 				continue

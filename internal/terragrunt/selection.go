@@ -82,12 +82,9 @@ func checkConfigName(env []string) error {
 }
 
 // CheckSettings returns an error if a variable in env, which is used like in PlanAll, keeps every unit from being planned
-// in full, or from being applied if apply is set. The error is private.
-func CheckSettings(env []string, apply bool) error {
+// in full. The error is private.
+func CheckSettings(env []string) error {
 	_, err := checkPlanArguments(env, nil)
-	if apply {
-		err = errors.Join(err, checkApplyArguments(env, nil))
-	}
 	return errors.Join(checkConfigName(env), err)
 }
 

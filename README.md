@@ -134,7 +134,7 @@ which applies the rest. The counts are labelled "planned", because they come fro
   while it saves the state, all that is left is to kill it. That can lose everything it has done since its last save and leaves the
   lock behind, so compare the real resources with the state before you remove the lock with `terragrunt force-unlock`.
 - **Locks:** an apply waits up to 5 minutes for a state that someone else has locked, and then fails. The private error text of
-  the unit says who holds the lock.
+  the unit says who holds the lock. If it says that the state couldn't be locked, look for the cause there, such as missing access.
 - **Unsaved state:** if OpenTofu can't save a state, it leaves it in a file called `errored.tfstate`. The run then fails, and the
   private error text of the unit and the private log say where the file is. **Recover it before you apply again.** `gruntled`
   doesn't stop you yet, and another apply would create the same resources a second time. In the unit's directory, compare the file
@@ -143,10 +143,12 @@ which applies the rest. The counts are labelled "planned", because they come fro
   `errored.tfstate` before you delete them, above all if `gruntled` was killed.
 - **Refused units:** each unit needs a backend that keeps its state outside Terragrunt's cache, in the selected workspace too. It
   can't be applied with arguments such as `-target`, `-destroy` or `-lock=false`.
+- **Hooks and provisioners:** if a hook runs OpenTofu itself, an interrupt can kill that before it has saved its state. Processes
+  that a provisioner leaves in the background are killed when its unit's apply ends.
 - **Mock values:** a unit is refused if Terragrunt would fill in any of its `mock_outputs` during the apply, because a real output
   is missing, or because of `skip_outputs` or `enabled = false`. That is so even if the unit doesn't use the value. If it needs
   none, leave `apply` out of `mock_outputs_allowed_terraform_commands` or remove the mocks, for example with
-  `try(dependency.x.outputs.y, null)`. Mocks aren't allowed at all for an apply in a `dependency` with an `expansion` block.
+  `try(dependency.x.outputs.y, null)`. With `enabled = false` only removing them helps, because Terragrunt then ignores the list. Mocks aren't allowed at all for an apply in a `dependency` with an `expansion` block.
 
 ## Development
 

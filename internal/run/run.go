@@ -119,7 +119,7 @@ func Execute(ctx context.Context, config Config, kind result.Kind) (*Outcome, er
 	switch {
 	case applied:
 		// Something may have changed, so what is known must be saved whatever else happened.
-		if err != nil {
+		if !done.Complete {
 			outcome.Summary.Result = result.Incomplete
 		}
 		if errors.Is(err, context.Canceled) {

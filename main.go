@@ -130,6 +130,11 @@ func execute(ctx context.Context, w io.Writer, kind result.Kind, full bool, appl
 	if outcome == nil {
 		return nil, runErr
 	}
+	if len(outcome.Unsaved) > 0 {
+		// Whatever happens to the rest of the output, nobody may miss this.
+		defer fmt.Fprintf(os.Stderr, "gruntled: a state couldn't be saved, the private log of run %s says where it is. Recover it before the next apply\n",
+			outcome.Summary.RunID)
+	}
 	if full {
 		printPrivate(w, outcome.Units)
 	}
@@ -151,10 +156,6 @@ func execute(ctx context.Context, w io.Writer, kind result.Kind, full bool, appl
 	if outcome.Locked() {
 		// Who holds it is a user and host name, so that is private.
 		fmt.Fprintf(os.Stderr, "gruntled: the state of some units is locked, the private errors of run %s say by whom\n", outcome.Summary.RunID)
-	}
-	if len(outcome.Unsaved) > 0 {
-		fmt.Fprintf(os.Stderr, "gruntled: a state couldn't be saved, the private log of run %s says where it is. Recover it before the next apply\n",
-			outcome.Summary.RunID)
 	}
 	return outcome, runErr
 }

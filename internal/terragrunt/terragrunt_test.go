@@ -108,23 +108,18 @@ func TestCheckSettings(t *testing.T) {
 	// Settings of this process don't matter if an environment is given.
 	t.Setenv("TF_CLI_ARGS_plan", "-target=a.b")
 	for _, test := range []struct {
-		env         []string
-		plan, apply bool
+		env []string
+		ok  bool
 	}{
-		{nil, false, false},
-		{[]string{}, true, true},
-		{[]string{"TF_CLI_ARGS_plan=-parallelism=3", "TG_CONFIG=terragrunt.hcl"}, true, true},
-		{[]string{"TG_CONFIG=other.hcl"}, false, false},
-		{[]string{"TF_CLI_ARGS=-refresh=false"}, false, false},
-		{[]string{"TF_CLI_ARGS_plan=-target=a.b", "TF_CLI_ARGS_plan="}, true, true},
-		{[]string{"TF_CLI_ARGS_apply=-target=a.b"}, true, false},
-		{[]string{"TF_CLI_ARGS_apply=-lock=false"}, true, false},
-		{[]string{"TF_CLI_ARGS_apply=-parallelism=3"}, true, true},
+		{nil, false},
+		{[]string{}, true},
+		{[]string{"TF_CLI_ARGS_plan=-parallelism=3", "TG_CONFIG=terragrunt.hcl"}, true},
+		{[]string{"TG_CONFIG=other.hcl"}, false},
+		{[]string{"TF_CLI_ARGS=-refresh=false"}, false},
+		{[]string{"TF_CLI_ARGS_plan=-target=a.b", "TF_CLI_ARGS_plan="}, true},
 	} {
-		for apply, ok := range map[bool]bool{false: test.plan, true: test.apply} {
-			if err := CheckSettings(test.env, apply); (err == nil) != ok {
-				t.Errorf("%q, apply: %v: got error %v", test.env, apply, err)
-			}
+		if err := CheckSettings(test.env); (err == nil) != test.ok {
+			t.Errorf("%q: got error %v", test.env, err)
 		}
 	}
 }

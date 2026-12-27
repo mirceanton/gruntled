@@ -7,11 +7,13 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -25,11 +27,45 @@ import (
 type applyContext struct {
 	// Dir is the project's working directory. All paths are absolute.
 	Dir, Downloads, Terragrunt string
-	// Env is the environment that Terragrunt was started with. The stand-in's own has the inputs and credentials of a unit.
-	Env []string
 }
 
 const contextFile = "context.json"
+
+// handedOver starts the names of variables that hold a copy of Terragrunt's own environment. The stand-in's environment has
+// the inputs and credentials of a unit instead. The copy isn't in a file, because it has credentials and a file could stay
+// after gruntled was killed. Each variable has its own copy, because Linux limits the size of a single one.
+const handedOver = "GRUNTLED_APPLY_ENV_"
+
+// handOver returns env with a copy of itself.
+func handOver(env []string) []string {
+	env = slices.Clone(env)
+	for i, variable := range env {
+		env = append(env, handedOver+strconv.Itoa(i)+"="+variable)
+	}
+	return env
+}
+
+// takeOver returns the environment that was copied, in the same order.
+func takeOver(env []string) []string {
+	copies := make(map[int]string)
+	for _, variable := range env {
+		if rest, found := strings.CutPrefix(variable, handedOver); found {
+			number, original, _ := strings.Cut(rest, "=")
+			if i, err := strconv.Atoi(number); err == nil {
+				copies[i] = original
+			}
+		}
+	}
+	original := []string{}
+	for _, i := range slices.Sorted(maps.Keys(copies)) {
+		original = append(original, copies[i])
+	}
+	return original
+}
+
+func withoutHandedOver(env []string) []string {
+	return slices.DeleteFunc(slices.Clone(env), func(variable string) bool { return strings.HasPrefix(variable, handedOver) })
+}
 
 func saveApplyContext(scratch, dir, downloads string, cmd *exec.Cmd) error {
 	dir, err := filepath.Abs(dir)
@@ -40,7 +76,7 @@ func saveApplyContext(scratch, dir, downloads string, cmd *exec.Cmd) error {
 	if err != nil {
 		return err
 	}
-	data, err := json.Marshal(applyContext{Dir: dir, Downloads: downloads, Terragrunt: terragrunt, Env: cmd.Env})
+	data, err := json.Marshal(applyContext{Dir: dir, Downloads: downloads, Terragrunt: terragrunt})
 	if err != nil {
 		return err
 	}
@@ -65,18 +101,18 @@ func runApply(scratch, tofu string, args []string) error {
 		_, err := os.Stat(filepath.Join(scratch, permitFile))
 		return errors.Is(err, fs.ErrNotExist)
 	}
-	errStopped := errors.New("gruntled was interrupted, so it starts no more applies")
+	errStopped := errors.New("gruntled is stopping, so it starts no more applies")
 	if stopped() {
 		return errStopped
 	}
 
-	record := func(string) error { return nil }
+	record := func(error) error { return nil }
 	applies := filepath.Join(scratch, appliesDir)
 	// Without this argument it is a hook that applies something, which says nothing about the unit.
 	if last := len(args) - 1; last >= 0 && strings.HasPrefix(args[last], applies+string(filepath.Separator)) && filepath.Base(args[last]) == planFile {
 		file := args[last]
 		args = args[:last]
-		record = func(text string) error { return os.WriteFile(file+recordSuffix, []byte(text), 0o600) }
+		record = func(problem error) error { return saveRecord(file+recordSuffix, problem) }
 		unit, err := filepath.Rel(applies, filepath.Dir(file))
 		if err == nil {
 			err = checkApply(scratch, unit, file, args, stopped)
@@ -85,10 +121,10 @@ func runApply(scratch, tofu string, args []string) error {
 			err = errStopped
 		}
 		if err != nil {
-			return errors.Join(err, record(err.Error()))
+			return errors.Join(err, record(err))
 		}
 	}
-	if err := record("OpenTofu was started, but nobody knows how it ended."); err != nil {
+	if err := record(errors.New("OpenTofu was started, but nobody knows how it ended")); err != nil {
 		return err
 	}
 
@@ -103,11 +139,11 @@ func runApply(scratch, tofu string, args []string) error {
 	// With pipes, OpenTofu would be killed by its next output if something killed only this process.
 	stdout, err := newOutput(applies, os.Stdout)
 	if err != nil {
-		return errors.Join(err, record(err.Error()))
+		return errors.Join(err, record(err))
 	}
 	stderr, err := newOutput(applies, os.Stderr)
 	if err != nil {
-		return errors.Join(err, record(err.Error()))
+		return errors.Join(err, record(err))
 	}
 	cmd.Stdout, cmd.Stderr = stdout.file, stderr.file
 	// This shares the lock, so gruntled waits for OpenTofu even without this process.
@@ -115,7 +151,7 @@ func runApply(scratch, tofu string, args []string) error {
 	// Nothing but this process may interrupt it, because a second interrupt makes it stop without saving its state.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
-		return errors.Join(err, record(err.Error()))
+		return errors.Join(err, record(err))
 	}
 	exited := make(chan error, 1)
 	go func() { exited <- cmd.Wait() }()
@@ -126,11 +162,11 @@ func runApply(scratch, tofu string, args []string) error {
 			process.KillGroup(cmd.Process.Pid)
 			stdout.finish()
 			stderr.finish()
-			result := ""
+			var problem error
 			if !cmd.ProcessState.Success() {
-				result = fmt.Sprintf("OpenTofu's apply failed: %s", cmd.ProcessState)
+				problem = fmt.Errorf("OpenTofu's apply failed: %s", cmd.ProcessState)
 			}
-			err := record(result)
+			err := record(problem)
 			// OpenTofu can leave a process behind that shares the lock too. This unlocks it for all of them.
 			_ = flock(int(running.Fd()), syscall.LOCK_UN)
 			if err != nil {
@@ -200,7 +236,7 @@ func checkApply(scratch, unit, file string, args []string, stopped func() bool) 
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(file+dirSuffix, []byte(dir), 0o600); err != nil {
+	if err := replaceFile(file+dirSuffix, dir); err != nil {
 		return err
 	}
 	if _, err := os.Lstat(filepath.Join(dir, unsavedState)); !errors.Is(err, fs.ErrNotExist) {

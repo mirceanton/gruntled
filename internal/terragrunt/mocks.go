@@ -58,6 +58,40 @@ func (d *dependencyBlock) merges() bool {
 	return d.Merge != nil && *d.Merge || d.MergeStrategy != nil && *d.MergeStrategy != "no_merge"
 }
 
+// evaluatedWithMocks reports whether Terragrunt would fill in mocks during an apply. The block's outputs are those that
+// Terragrunt found for terragrunt render. If there were none, they are the mocks, whichever commands allow them.
+func (d *dependencyBlock) evaluatedWithMocks() bool {
+	if reflect.DeepEqual(d.Outputs, d.Mocks) {
+		return true
+	}
+	if !d.merges() {
+		return false
+	}
+	if allowed, _ := d.Allowed.([]any); len(allowed) > 0 && !slices.Contains(allowed, any("render")) {
+		// It hasn't merged anything yet, so the outputs are real.
+		return fillsIn(d.Outputs, d.Mocks, d.MergeStrategy != nil && *d.MergeStrategy != "shallow")
+	}
+	return sharesValue(d.Outputs, d.Mocks)
+}
+
+// fillsIn reports whether merging mocks into real outputs adds any. Only a deep merge looks into objects.
+func fillsIn(outputs, mocks any, deep bool) bool {
+	objectOutputs, isObject := outputs.(map[string]any)
+	if !isObject && outputs != nil {
+		return false
+	}
+	objectMocks, isObject := mocks.(map[string]any)
+	if !isObject {
+		return false
+	}
+	for name, mock := range objectMocks {
+		if output, found := objectOutputs[name]; !found || deep && output != nil && fillsIn(output, mock, true) {
+			return true
+		}
+	}
+	return false
+}
+
 func isEmpty(outputs any) bool {
 	object, isObject := outputs.(map[string]any)
 	return outputs == nil || isObject && len(object) == 0
@@ -66,9 +100,13 @@ func isEmpty(outputs any) bool {
 // checkMocks returns an error if a unit would be applied with a mock value, or if that can't be ruled out. scratch is that
 // of the apply.
 func checkMocks(ctx context.Context, scratch, unit string) error {
-	refused := func(name, why string) error {
-		return fmt.Errorf("gruntled refused to apply this unit: %s. Apply the dependency first, or change the block %q so that "+
-			"it needs no mock_outputs for an apply", why, name)
+	refused := func(block dependencyBlock, name, why string) error {
+		advice := "Apply the dependency first, or change the block %q so that it doesn't allow mock_outputs for an apply"
+		if block.Enabled != nil && !*block.Enabled {
+			// Terragrunt then ignores mock_outputs_allowed_terraform_commands.
+			advice = "Enable the block %q, or remove its mock_outputs"
+		}
+		return fmt.Errorf("gruntled refused to apply this unit: %s. "+advice, why, name)
 	}
 	var project applyContext
 	data, err := os.ReadFile(filepath.Join(scratch, contextFile))
@@ -88,8 +126,8 @@ func checkMocks(ctx context.Context, scratch, unit string) error {
 	}
 	// Terragrunt has evaluated the blocks in configurations that were read with read_terragrunt_config.
 	for _, block := range findBlocks(config.Locals) {
-		if block.mayUseMocks() && (reflect.DeepEqual(block.Outputs, block.Mocks) || block.merges() && sharesValue(block.Outputs, block.Mocks)) {
-			return refused(block.Name, fmt.Sprintf("a configuration that it reads uses mock_outputs of its dependency %q", block.Name))
+		if block.mayUseMocks() && block.evaluatedWithMocks() {
+			return refused(block, block.Name, fmt.Sprintf("a configuration that it reads uses mock_outputs of its dependency %q", block.Name))
 		}
 	}
 
@@ -100,7 +138,7 @@ func checkMocks(ctx context.Context, scratch, unit string) error {
 			continue
 		}
 		if len(block.Expansion) > 0 && string(block.Expansion) != "null" {
-			return refused(name, fmt.Sprintf("the dependency %q has an expansion block, so gruntled can't tell whether its mock_outputs are used", name))
+			return refused(block, name, fmt.Sprintf("the dependency %q has an expansion block, so gruntled can't tell whether its mock_outputs are used", name))
 		}
 		if !filepath.IsAbs(block.ConfigPath) {
 			block.ConfigPath = filepath.Join(dir, block.ConfigPath)
@@ -130,7 +168,7 @@ func checkMocks(ctx context.Context, scratch, unit string) error {
 		if isEmpty(mocked[i]) && isEmpty(real[i]) || reflect.DeepEqual(mocked[i], real[i]) {
 			continue
 		}
-		return refused(name, fmt.Sprintf("it would use mock_outputs of its dependency %q, because these outputs are missing: %s",
+		return refused(config.Dependency[name], name, fmt.Sprintf("it would use mock_outputs of its dependency %q, because these outputs are missing: %s",
 			name, strings.Join(missingOutputs("", real[i], mocked[i]), ", ")))
 	}
 	return nil
@@ -193,13 +231,26 @@ func (c *applyContext) outputs(ctx context.Context, scratch string, blocks []dep
 
 // render makes Terragrunt evaluate the configuration in dir, and decodes the result into config.
 func (c *applyContext) render(ctx context.Context, scratch, dir string, config any) error {
-	cmd := command(ctx, dir, withoutRenderSettings(c.Env), c.Terragrunt, "render", "--json", "--non-interactive", "--no-color",
-		"--no-filters-file", "--tf-path", filepath.Join(scratch, standInDir, StandInName), "--download-dir", c.Downloads)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	err := process.Run(cmd)
+	// The result has outputs, which can be sensitive.
+	rendered, err := os.MkdirTemp(scratch, "render-")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.RemoveAll(rendered) }()
+	// It must not be printed, because run_cmd in a configuration prints to the same place.
+	file := filepath.Join(rendered, "config.json")
+	cmd := command(ctx, dir, withoutRenderSettings(takeOver(os.Environ())), c.Terragrunt, "render", "--json", "--write", "--out", file,
+		"--non-interactive", "--no-color", "--no-filters-file", "--tf-path", filepath.Join(scratch, standInDir, StandInName),
+		"--download-dir", c.Downloads)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	err = process.Run(cmd)
+	var data []byte
 	if err == nil {
-		err = json.Unmarshal(stdout.Bytes(), config)
+		data, err = os.ReadFile(file)
+	}
+	if err == nil {
+		err = json.Unmarshal(data, config)
 	}
 	if err != nil {
 		return fmt.Errorf("gruntled refused to apply this unit, because it can't tell whether it would use mock_outputs: "+
@@ -208,11 +259,13 @@ func (c *applyContext) render(ctx context.Context, scratch, dir string, config a
 	return nil
 }
 
-// withoutRenderSettings removes the settings that change what terragrunt render prints, or make it write a file.
+// withoutRenderSettings removes the settings that change what terragrunt render writes. It also removes those of the provider
+// cache server, because the port can be fixed and the server of the apply is already using it.
 func withoutRenderSettings(environment []string) []string {
 	return slices.DeleteFunc(slices.Clone(environment), func(variable string) bool {
 		name, _, _ := strings.Cut(variable, "=")
 		return strings.HasPrefix(name, "TG_RENDER_") || strings.HasPrefix(name, "TERRAGRUNT_RENDER_") ||
+			strings.HasPrefix(name, "TG_PROVIDER_CACHE") || strings.HasPrefix(name, "TERRAGRUNT_PROVIDER_CACHE") ||
 			name == "TERRAGRUNT_JSON_OUT" || name == "TERRAGRUNT_WITH_METADATA"
 	})
 }

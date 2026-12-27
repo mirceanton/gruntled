@@ -146,3 +146,63 @@ func TestStoppedRuns(t *testing.T) {
 		}
 	}
 }
+
+// A problem with the cleanup makes the run fail, but it doesn't change that every unit was applied.
+func TestCleanupFailureAfterFullApply(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root can delete everything")
+	}
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "bin")
+	for _, path := range []string{bin, filepath.Join(dir, "repo", "dns")} {
+		if err := os.MkdirAll(path, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for path, text := range map[string]string{
+		filepath.Join(dir, "repo", "dns", "terragrunt.hcl"): "",
+		filepath.Join(bin, "tofu"):                          "#!/bin/sh\necho OpenTofu v1.13.2\n",
+		filepath.Join(bin, "terragrunt"): `#!/bin/sh
+case "$*" in
+  --version) echo "terragrunt version v1.2.0" ;;
+  find*) echo '[{"type": "unit", "path": "dns"}]' ;;
+  *" apply "*)
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --out-dir) out=$2 ;;
+        --report-file) echo '[{"Name": "dns", "Result": "succeeded"}]' >"$2" ;;
+      esac
+      shift
+    done
+    mkdir -p "$out/dns" "$out/kept"
+    printf ok >"$out/dns/tfplan.tfplan.apply"
+    touch "$out/kept/file"
+    chmod 500 "$out/kept"
+    ;;
+esac
+`,
+	} {
+		if err := os.WriteFile(path, []byte(text), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	config := Config{Repo: filepath.Join(dir, "repo"), Results: filepath.Join(dir, "results"), Scratch: filepath.Join(dir, "scratch")}
+	t.Cleanup(func() {
+		kept, _ := filepath.Glob(filepath.Join(config.Scratch, "*/apply/applies/kept"))
+		for _, path := range kept {
+			_ = os.Chmod(path, 0o700)
+		}
+	})
+	outcome, err := Execute(t.Context(), config, result.KindApply)
+	if outcome == nil || err == nil {
+		t.Fatalf("got outcome %v and error %v", outcome, err)
+	}
+	if outcome.Status != store.Failed || outcome.Summary.Result != result.Complete {
+		t.Errorf("got status %s and result %s", outcome.Status, outcome.Summary.Result)
+	}
+	summary, err := os.ReadFile(filepath.Join(outcome.Dir, "summary.json"))
+	if err != nil || !strings.Contains(string(summary), `"result": "complete"`) {
+		t.Errorf("got summary %s and error %v", summary, err)
+	}
+}
