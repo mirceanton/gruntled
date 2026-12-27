@@ -15,6 +15,9 @@ import (
 // Low is the free space in bytes below which a volume counts as full.
 const Low = 1 << 20
 
+// ForApply is the free space below which no unit is applied. A state that can't be saved, and what OpenTofu prints, must fit in it.
+const ForApply = 16 << 20
+
 // Free returns the free space of the volume that holds a directory, in bytes. It is 0 if no more files can be created.
 // Tests replace it.
 var Free = func(dir string) (uint64, error) {

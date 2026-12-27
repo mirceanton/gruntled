@@ -913,9 +913,8 @@ resource "terraform_data" "replica" {`)
 	full := hub.Push(t)
 	// Nothing else can be applied without space for its records.
 	expect(full, "failure", "Not every unit was applied", "| `database` |")
-	if exists("/data/work/repo.git/junk") {
-		t.Error("the volume wasn't full, or is still")
-	}
+	// Whether the volume is still full when OpenTofu has ended depends on the space that it had reserved. In any case, the next apply
+	// must have enough. If the server didn't make space, the next part would time out.
 
 	t.Log("a server that is killed during an apply, and a block that is cleared before GitHub is back")
 	edit(t, filepath.Join(hub.Work, "infrastructure/database/main.tf"), "cat /dev/zero >/data/work/repo.git/junk; true",

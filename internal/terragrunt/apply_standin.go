@@ -347,9 +347,6 @@ func locksState(dir string) bool {
 	}
 }
 
-// reserve is how much space must be left to start an apply. An unsaved state and what OpenTofu prints must fit in it.
-const reserve = 16 << 20
-
 var errNoSpace = errors.New("gruntled refused to apply this, because there is too little space to keep a state that can't be saved")
 
 // mayStart returns an error if nothing must be applied now, because an earlier apply may not have saved its state or because
@@ -360,7 +357,7 @@ func mayStart(project applyContext, about block.Block, scratch string, stopped f
 		return err
 	}
 	for _, dir := range []string{dir, scratch, project.Blocks.State} {
-		if free, err := disk.Free(dir); err != nil || free < reserve {
+		if free, err := disk.Free(dir); err != nil || free < disk.ForApply {
 			return errNoSpace
 		}
 	}

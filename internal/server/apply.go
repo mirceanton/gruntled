@@ -280,6 +280,10 @@ func (s *server) apply(ctx context.Context, head string) (id string, err error) 
 		return postpone(reason.Wrap("GRUNTLED_BRANCH can't be checked out", err))
 	}
 
+	if err := s.spaceForApply(limited); err != nil {
+		return postpone(err)
+	}
+
 	s.log.Info("applying", "commit", head, "attempt", number)
 	config.Applying = func() error {
 		if err := s.applies.started(head); err != nil {
@@ -295,7 +299,10 @@ func (s *server) apply(ctx context.Context, head string) (id string, err error) 
 			if err := s.deletePlans(deleting); err != nil && ctx.Err() == nil {
 				s.report("a volume ran out of space during an apply and stays full for now", reason.Wrap("what earlier plans left can't be deleted", err))
 			}
+			return
 		}
+		// The end of the apply can still need more than there is. If it does, a later poll saves it.
+		_ = s.spaceForApply(ctx)
 	}
 	config.Unsaved = s.applies.keep
 	s.backlog.start(toApply(head))
@@ -329,6 +336,34 @@ func (s *server) apply(ctx context.Context, head string) (id string, err error) 
 		why = "the apply failed"
 	}
 	return id, reason.Wrap(why+". "+next, errors.Join(errors.New("see run "+id), err))
+}
+
+// plentyForApply is how much space applies should have. Terragrunt applies many units at once, and block reserves 8 MiB for each.
+const plentyForApply = 256 << 20
+
+// spaceForApply returns an error if there is too little space to apply anything. If space is short, it deletes the clone first, which
+// the checkout doesn't need any more. The next fetch creates it again.
+func (s *server) spaceForApply(ctx context.Context) error {
+	// These are the volumes where the stand-in for OpenTofu looks.
+	volumes := []volume{{"GRUNTLED_WORK_DIR", s.config.workDir}, {"GRUNTLED_STATE_DIR", s.config.stateDir}, {"GRUNTLED_SCRATCH_DIR", s.config.run.Scratch}}
+	below := func(least uint64) *volume {
+		for _, volume := range volumes {
+			if free, err := disk.Free(volume.dir); err == nil && free < least {
+				return &volume
+			}
+		}
+		return nil
+	}
+	if below(plentyForApply) == nil {
+		return nil
+	}
+	if err := disk.RemoveAll(ctx, s.clone(), nil); err != nil {
+		return reason.Wrap("the clone can't be deleted to make space", err)
+	}
+	if full := below(disk.ForApply); full != nil {
+		return reason.New(full.setting + " has too little space for an apply, which needs 16 MiB")
+	}
+	return nil
 }
 
 // fetchApply fetches the newest commit of the branch, and reports whether it has to be applied. An error says nothing about the

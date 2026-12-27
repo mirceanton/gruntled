@@ -497,7 +497,7 @@ It stops when the plan is cancelled, and goes on later where it stopped.
 |---|---|
 | The plan checkout, with downloads and whatever a hook wrote there | Deleted, except for unsaved states. Those are moved to `unsaved-state` first and block applies, see section 9 |
 | Part of a download, and other files of a git that was killed | Deleted before the next fetch, or with the whole clone |
-| Its commits in the clone | The clone is deleted if its volume has less than 1 MiB left or an attempt ran out of space. The next fetch creates it again |
+| Its commits in the clone | The clone is deleted if its volume has less than 1 MiB left or an attempt ran out of space, and earlier for an apply, see "Apply". The next fetch creates it again |
 | Scratch files of a server that was killed | Deleted if the run is in this server's results, except the log of an apply. Others can use the same directory |
 | Providers in `/data/cache` | Kept, because all plans share them. The operator has to delete them if they fill the volume, which is safe while nothing runs |
 | Saved runs in `/data/results` | Deleted only once their period is over, see section 4. The operator has to give the volume enough space for them |
@@ -706,6 +706,10 @@ On the server, this comes before it:
    apply. This comes after the comparison, because nothing would ever replace the failed check of a commit that needs no apply.
 5. It deletes the checkout of the last apply and makes a new one in `/data/work/apply`. That is a repo of its own, without a link to
    the server's clone, because the clone can be deleted while someone recovers a state in the checkout.
+6. If less than 256 MiB are left for the checkout, the state directory or scratch, it deletes the clone, because many units are applied at
+   once and 8 MiB are reserved for each. If less than 16 MiB are left even then, no unit could be applied. So nothing starts, the attempt
+   doesn't count, and the log says so. An apply that fills a volume gives back what it had reserved, so afterwards the volume may no longer
+   count as full, although it is too full for the next apply.
 
 The checkout is deleted before the next plan, drift check or apply, unless there is a block, an apply is still running or there is an
 `errored.tfstate` in it. If there is such a file without a block, the server adds one.

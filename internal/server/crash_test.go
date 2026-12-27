@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/mirceanton/gruntled/internal/block"
+	"github.com/mirceanton/gruntled/internal/disk"
 	"github.com/mirceanton/gruntled/internal/server"
 	"github.com/mirceanton/gruntled/internal/store"
 )
@@ -296,6 +297,53 @@ func TestVolumeThatAnApplyFills(t *testing.T) {
 	if !exists(filepath.Join(e.work, "apply", "infrastructure", "network", "errored.tfstate")) {
 		t.Error("the state is gone")
 	}
+}
+
+// leave makes volumes look as if they had only so many bytes left while isLow says so.
+func leave(t *testing.T, bytes uint64, isLow func() bool) {
+	t.Helper()
+	real := disk.Free
+	disk.Free = func(dir string) (uint64, error) {
+		if isLow() {
+			return bytes, nil
+		}
+		return real(dir)
+	}
+	// This comes after the server has stopped.
+	t.Cleanup(func() { disk.Free = real })
+}
+
+// OpenTofu gives back what it had reserved, so a volume that an apply has filled isn't full any more when it ends. But no unit
+// can be applied with so little space, and that would never change by itself.
+func TestApplyMakesTheSpaceItNeeds(t *testing.T) {
+	e := setUp(t)
+	junk, applied := filepath.Join(e.work, "repo.git", "junk"), filepath.Join(e.calls, "applied")
+	leave(t, 9<<20, func() bool { return exists(junk) })
+	e = applyingIn(t, e)
+	e.started(t)
+	write(t, junk, "")
+	write(t, filepath.Join(e.calls, "broken-apply"), fmt.Sprintf("if [ -e %q ]; then touch network/apply-fails; fi", junk))
+	e.waitForApplied(t, e.push(t, "network", create))
+	if applies := e.of(t, "apply"); len(applies) != 1 || applies[0]["status"] != "succeeded" || !exists(applied) {
+		t.Errorf("got applies %v", applies)
+	}
+}
+
+// If something else takes the space, no commit is to blame.
+func TestApplyWaitsForSpace(t *testing.T) {
+	e := setUp(t)
+	junk := filepath.Join(e.calls, "junk")
+	leave(t, 9<<20, func() bool { return exists(junk) })
+	e = applyingIn(t, e)
+	e.started(t)
+	write(t, junk, "")
+	commit := e.push(t, "network", create)
+	eventually(t, "a few attempts", func() bool { return strings.Count(e.log.String(), "has too little space for an apply") >= 2 })
+	if attempts := e.applyAttempts(t); attempts.Count > 1 || attempts.GaveUp || len(e.of(t, "apply")) != 0 {
+		t.Errorf("got attempts %+v and applies %v", attempts, e.of(t, "apply"))
+	}
+	remove(t, junk)
+	e.waitForApplied(t, commit)
 }
 
 func TestBlockIsShownWithoutGitHub(t *testing.T) {

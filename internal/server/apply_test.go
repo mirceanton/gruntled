@@ -17,7 +17,11 @@ import (
 // applying is an environment whose server applies the branch, with retries that a test can wait for.
 func applying(t *testing.T) *environment {
 	t.Helper()
-	e := setUp(t)
+	return applyingIn(t, setUp(t))
+}
+
+func applyingIn(t *testing.T, e *environment) *environment {
+	t.Helper()
 	t.Setenv("GRUNTLED_APPLY_ON_PUSH", "true")
 	t.Setenv("GRUNTLED_RETRY_INITIAL_BACKOFF", "50ms")
 	return e

@@ -24,11 +24,17 @@ start_tests() {
   # The server can start once this file is there.
   wait_for_file "$1" /secrets/ready
 }
-# wait_for_file <name> <path>: waits until the tests in a container have created a file. It fails if they end first.
+# wait_for_file <name> <path> [<server>]: waits until the tests in a container have created a file. It fails if they or the server end first,
+# and then prints both logs.
 wait_for_file() {
   until docker exec "$prefix$1" test -e "$2" 2>/dev/null; do
-    if [[ $(docker inspect --format '{{.State.Running}}' "$prefix$1") != true ]]; then
+    if [[ $(docker inspect --format '{{.State.Running}}' "$prefix$1") != true ||
+      -n ${3:-} && $(docker inspect --format '{{.State.Running}}' "$prefix$3") != true ]]; then
       docker logs "$prefix$1" >&2
+      if [[ -n ${3:-} ]]; then
+        echo "FAIL: the tests '$1' or their server '$3' ended before there was $2. The server's log:" >&2
+        docker logs "$prefix$3" >&2
+      fi
       return 1
     fi
     sleep 1
@@ -233,7 +239,7 @@ start_runner applying 6 --memory 2g --memory-swap 2g --env GRUNTLED_APPLY_ON_PUS
 docker run --detach --name "${prefix}applying-ui" --memory 512m --network "${prefix}network6" --network-alias ui --read-only --cap-drop ALL \
   --mount "type=volume,source=${prefix}data6,target=/data/results,volume-subpath=results,readonly" \
   --env GRUNTLED_PUBLIC_URL=https://gruntled.example.invalid "${prefix}image" ui >/dev/null
-wait_for_file applies /data/unrecovered
+wait_for_file applies /data/unrecovered applying
 if output=$(docker exec "${prefix}applying" gruntled unblock 2>&1) || [[ $output != *"there is still a file with an unsaved state"* ]]; then
   echo "FAIL: unblock ignored the unsaved state of an apply: $output" >&2
   exit 1
@@ -262,7 +268,7 @@ EOF
   echo "FAIL: the README's recovery doesn't work in the server's container: $output" >&2
   exit 1
 fi
-wait_for_file applies /data/killable
+wait_for_file applies /data/killable applying
 docker kill "${prefix}applying" >/dev/null
 docker exec "${prefix}applies" touch /data/killed
 wait_for_file applies /data/down
