@@ -269,3 +269,20 @@ func TestTooManyFiles(t *testing.T) {
 		t.Error("more files than any disk can hold fit")
 	}
 }
+
+// Fetching a large commit can need more memory than there is. The kernel must then kill git, and not the server.
+func TestGitIsKilledBeforeTheServer(t *testing.T) {
+	if _, err := os.Stat("/proc/self/oom_score_adj"); err != nil {
+		t.Skip("only Linux can be told which process to kill first")
+	}
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	// git runs the alias in a shell, whose parent it is. The value is set just after git has started.
+	score, err := run(t.Context(), t.TempDir(), "-c", "alias.score=!sleep 1; cat /proc/$PPID/oom_score_adj", "score")
+	if err != nil || score != "1000" {
+		t.Errorf("got %q, %v, want 1000", score, err)
+	}
+	own, err := os.ReadFile("/proc/self/oom_score_adj")
+	if err != nil || strings.TrimSpace(string(own)) == "1000" {
+		t.Errorf("this process has %q too, %v", own, err)
+	}
+}
