@@ -85,12 +85,20 @@ func (g *GitHub) ListPullRequests(ctx context.Context) ([]PullRequest, error) {
 
 // Fetch implements Forge.
 func (g *GitHub) Fetch(ctx context.Context, dir, branch, commit string) error {
+	return g.fetch(ctx, func(header string) error { return git.Fetch(ctx, dir, g.config.GitURL, header, branch, commit) })
+}
+
+// FetchBranch implements Forge.
+func (g *GitHub) FetchBranch(ctx context.Context, dir, branch string) error {
+	return g.fetch(ctx, func(header string) error { return git.FetchBranch(ctx, dir, g.config.GitURL, header, branch) })
+}
+
+func (g *GitHub) fetch(ctx context.Context, fetch func(header string) error) error {
 	token, err := g.signIn(ctx)
 	if err != nil {
 		return err
 	}
-	header := "Authorization: Basic " + base64.StdEncoding.EncodeToString([]byte("x-access-token:"+token))
-	err = git.Fetch(ctx, dir, g.config.GitURL, header, branch, commit)
+	err = fetch("Authorization: Basic " + base64.StdEncoding.EncodeToString([]byte("x-access-token:"+token)))
 	switch {
 	case err == nil:
 		return nil
@@ -112,15 +120,19 @@ func unavailable(err error) error {
 }
 
 // SetCheck implements Forge.
-func (g *GitHub) SetCheck(ctx context.Context, commit string, summary result.PublicSummary) error {
+func (g *GitHub) SetCheck(ctx context.Context, commit string, summary result.PublicSummary) (posted bool, err error) {
 	type output struct {
 		Title   string `json:"title"`
 		Summary string `json:"summary"`
 	}
 	name := "gruntled " + string(summary.Kind)
-	id, err := g.findCheck(ctx, commit, name, summary.RunID)
-	if err != nil {
-		return err
+	externalID := summary.RunID
+	if externalID == "" {
+		externalID = fmt.Sprintf("pr%d-%s", summary.PR, summary.NotPlanned)
+	}
+	id, others, err := g.findCheck(ctx, commit, name, externalID)
+	if err != nil || others && summary.NotPlanned == result.Fork {
+		return false, err
 	}
 	method, path := http.MethodPost, "/repos/"+g.config.Repo+"/check-runs"
 	if id != 0 {
@@ -128,50 +140,111 @@ func (g *GitHub) SetCheck(ctx context.Context, commit string, summary result.Pub
 		// A check can't move to another commit.
 		commit = ""
 	}
-	link := strings.TrimRight(g.config.PublicURL, "/") + "/runs/" + summary.RunID
-	return g.call(ctx, method, path, struct {
+	link := g.link(summary)
+	err = g.call(ctx, method, path, struct {
 		Name       string `json:"name"`
 		HeadSHA    string `json:"head_sha,omitempty"`
 		ExternalID string `json:"external_id"`
 		Status     string `json:"status"`
 		Conclusion string `json:"conclusion"`
-		DetailsURL string `json:"details_url"`
+		DetailsURL string `json:"details_url,omitempty"`
 		Output     output `json:"output"`
 	}{
-		name, commit, summary.RunID, "completed", conclusion(summary), link,
+		name, commit, externalID, "completed", conclusion(summary), link,
 		output{title(summary), text(summary, link)},
 	}, nil)
+	return err == nil, err
 }
 
-// findCheck returns the ID of the check that this App posted for a run, or 0. GitHub may have created it although no
+// link returns the URL of a run in the private UI, or nothing if there is no run.
+func (g *GitHub) link(summary result.PublicSummary) string {
+	if summary.RunID == "" {
+		return ""
+	}
+	return strings.TrimRight(g.config.PublicURL, "/") + "/runs/" + summary.RunID
+}
+
+// UpsertComment implements Forge.
+func (g *GitHub) UpsertComment(ctx context.Context, summary result.PublicSummary) (posted bool, err error) {
+	id, err := g.findComment(ctx, summary.PR, commentMarker(summary))
+	if err != nil {
+		return false, err
+	}
+	method, path := http.MethodPatch, fmt.Sprintf("/repos/%s/issues/comments/%d", g.config.Repo, id)
+	if id == 0 {
+		if why := explain(summary); why != nil && why.quiet {
+			return false, nil
+		}
+		method, path = http.MethodPost, fmt.Sprintf("/repos/%s/issues/%d/comments", g.config.Repo, summary.PR)
+	}
+	err = g.call(ctx, method, path, map[string]string{"body": comment(summary, g.link(summary))}, nil)
+	return err == nil, err
+}
+
+// postedBy is the App that posted something. It is nil for a person.
+type postedBy struct {
+	ID       int64
+	ClientID string `json:"client_id"`
+}
+
+// own reports whether this App posted something. The App can be configured with either of its IDs.
+func (g *GitHub) own(app *postedBy) bool {
+	return app != nil && (strconv.FormatInt(app.ID, 10) == g.config.AppID || app.ClientID == g.config.AppID)
+}
+
+// findComment returns the ID of this App's comment that starts with marker, or 0. Anyone can write the same marker.
+func (g *GitHub) findComment(ctx context.Context, pr int, marker string) (int64, error) {
+	const perPage = 100
+	for page := 1; ; page++ {
+		var found []struct {
+			ID   int64
+			Body string
+			App  *postedBy `json:"performed_via_github_app"`
+		}
+		path := fmt.Sprintf("/repos/%s/issues/%d/comments?per_page=%d&page=%d", g.config.Repo, pr, perPage, page)
+		if err := g.call(ctx, http.MethodGet, path, nil, &found); err != nil {
+			return 0, err
+		}
+		for _, comment := range found {
+			if g.own(comment.App) && strings.HasPrefix(comment.Body, marker) {
+				return comment.ID, nil
+			}
+		}
+		if len(found) < perPage {
+			return 0, nil
+		}
+	}
+}
+
+// findCheck returns the ID of the check that this App posted for a run or another answer, or 0. others reports whether the
+// App posted any other check with this name on the commit, apart from those about forks. GitHub may have created it although no
 // answer arrived, or the server may have stopped before it could record that.
-func (g *GitHub) findCheck(ctx context.Context, commit, name, runID string) (int64, error) {
+func (g *GitHub) findCheck(ctx context.Context, commit, name, externalID string) (id int64, others bool, err error) {
 	const perPage = 100
 	for page := 1; ; page++ {
 		var found struct {
 			Checks []struct {
 				ID         int64
 				ExternalID string `json:"external_id"`
-				App        struct {
-					ID       int64
-					ClientID string `json:"client_id"`
-				}
+				App        *postedBy
 			} `json:"check_runs"`
 		}
 		path := fmt.Sprintf("/repos/%s/commits/%s/check-runs?check_name=%s&filter=all&per_page=%d&page=%d",
 			g.config.Repo, commit, url.QueryEscape(name), perPage, page)
 		if err := g.call(ctx, http.MethodGet, path, nil, &found); err != nil {
-			return 0, err
+			return 0, false, err
 		}
 		for _, check := range found.Checks {
-			// The App can be configured with either of its IDs.
-			own := strconv.FormatInt(check.App.ID, 10) == g.config.AppID || check.App.ClientID == g.config.AppID
-			if own && check.ExternalID == runID {
-				return check.ID, nil
+			switch {
+			case !g.own(check.App):
+			case check.ExternalID == externalID:
+				id = check.ID
+			case !strings.HasSuffix(check.ExternalID, "-"+string(result.Fork)):
+				others = true
 			}
 		}
 		if len(found.Checks) < perPage {
-			return 0, nil
+			return id, others, nil
 		}
 	}
 }

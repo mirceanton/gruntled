@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -17,6 +18,7 @@ import (
 	"github.com/mirceanton/gruntled/internal/forge"
 	"github.com/mirceanton/gruntled/internal/queue"
 	"github.com/mirceanton/gruntled/internal/result"
+	"github.com/mirceanton/gruntled/internal/run"
 	"github.com/mirceanton/gruntled/internal/store"
 )
 
@@ -24,7 +26,7 @@ import (
 func TestUnknownKindsAreRefused(t *testing.T) {
 	for _, kind := range []queue.Kind{queue.Apply, queue.Drift, 99} {
 		var log bytes.Buffer
-		s := &server{log: slog.New(slog.NewTextHandler(&log, nil)), retries: newRetries(time.Minute)}
+		s := &server{log: slog.New(slog.NewTextHandler(&log, nil))}
 		s.config.workDir, s.config.run.Results = t.TempDir(), t.TempDir()
 		s.config.secretsDir = t.TempDir()
 		s.do(t.Context(), queue.Item{Kind: kind})
@@ -72,18 +74,19 @@ type simulation struct {
 	// list and post answer requests. nil means that they work.
 	list func() error
 	post func(commit string) error
-	// lists and posts say when each request arrived.
-	lists []time.Duration
-	posts map[string][]time.Duration
+	// lists, posts and comments say when each request arrived.
+	lists    []time.Duration
+	posts    map[string][]time.Duration
+	comments map[int][]time.Duration
 }
 
 func simulate(t *testing.T, test func(t *testing.T, s *simulation)) {
 	t.Helper()
-	config := config{branch: "main", pollInterval: time.Minute, workDir: t.TempDir(),
+	config := config{branch: "main", pollInterval: time.Minute, workDir: t.TempDir(), stateDir: t.TempDir(),
 		retention: store.Retention{Applies: 90 * 24 * time.Hour, Others: 30 * 24 * time.Hour}}
 	config.run.Results = t.TempDir()
 	synctest.Test(t, func(t *testing.T) {
-		s := &simulation{start: time.Now(), posts: map[string][]time.Duration{}}
+		s := &simulation{start: time.Now(), posts: map[string][]time.Duration{}, comments: map[int][]time.Duration{}}
 		s.server = newServer(config, s, slog.New(slog.DiscardHandler))
 		test(t, s)
 	})
@@ -122,7 +125,7 @@ func TestOnlyPollsSaveTheStatus(t *testing.T) {
 	simulate(t, func(t *testing.T, s *simulation) {
 		s.finished(t, 1)
 		s.finished(t, 2)
-		s.open = append(s.open, forge.PullRequest{Number: 3, Title: "Fork", Head: "abc", Base: "main", Fork: true})
+		s.open = append(s.open, forge.PullRequest{Number: 3, Title: "Fork", Head: strings.Repeat("3", 40), Base: "main", Fork: true})
 		s.post = func(string) error {
 			time.Sleep(20 * time.Second)
 			return nil
@@ -131,8 +134,8 @@ func TestOnlyPollsSaveTheStatus(t *testing.T) {
 		for _, want := range []struct {
 			lists  int
 			polled time.Duration
-		}{{3, 0}, {4, time.Minute}} {
-			// The first time is after the list before the second post, and the second time after the next poll.
+		}{{4, 0}, {6, time.Minute}} {
+			// The first time is after the lists before the first comment and the second check, and the second time after the next poll.
 			time.Sleep(time.Until(s.start.Add(want.polled + 25*time.Second)))
 			synctest.Wait()
 			status, err := store.ReadServerStatus(s.config.run.Results)
@@ -142,7 +145,7 @@ func TestOnlyPollsSaveTheStatus(t *testing.T) {
 			if polled := status.PolledAt.Sub(s.start); polled != want.polled || len(s.listed()) != want.lists {
 				t.Errorf("the status is from %v after %d lists, want %v after %d", polled, len(s.listed()), want.polled, want.lists)
 			}
-			if len(status.PullRequests) != 3 || status.PullRequests[2].Skipped != store.SkippedFork || status.PollInterval != 60 {
+			if len(status.PullRequests) != 3 || status.PullRequests[2].Skipped != result.Fork || status.PollInterval != 60 {
 				t.Errorf("got %+v", status)
 			}
 		}
@@ -161,18 +164,30 @@ func (s *simulation) ListPullRequests(context.Context) ([]forge.PullRequest, err
 	return slices.Clone(s.open), nil
 }
 
+func (s *simulation) FetchBranch(context.Context, string, string) error {
+	return errors.New("not in this simulation")
+}
+
 func (s *simulation) Fetch(context.Context, string, string, string) error {
 	return errors.New("unexpected fetch")
 }
 
-func (s *simulation) SetCheck(_ context.Context, commit string, _ result.PublicSummary) error {
+func (s *simulation) SetCheck(_ context.Context, commit string, _ result.PublicSummary) (bool, error) {
 	s.mu.Lock()
 	s.posts[commit] = append(s.posts[commit], time.Since(s.start))
 	s.mu.Unlock()
 	if s.post == nil {
-		return nil
+		return true, nil
 	}
-	return s.post(commit)
+	err := s.post(commit)
+	return err == nil, err
+}
+
+func (s *simulation) UpsertComment(_ context.Context, summary result.PublicSummary) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.comments[summary.PR] = append(s.comments[summary.PR], time.Since(s.start))
+	return true, nil
 }
 
 // listed returns when the server has listed pull requests. Unlike the fields, it can be used while the server runs.
@@ -241,8 +256,12 @@ func TestEachResultIsRetriedOnItsOwn(t *testing.T) {
 				t.Errorf("posted %s after %v, want %v", commit[:1], got, want)
 			}
 		}
-		// One for each poll and one for each post.
-		if len(s.listed()) != 51+9 {
+		// The comment doesn't wait for a check that is refused.
+		if want := map[int][]time.Duration{1: minutes(0), 2: minutes(0), 3: minutes(0)}; !maps.EqualFunc(s.comments, want, slices.Equal) {
+			t.Errorf("commented after %v, want %v", s.comments, want)
+		}
+		// One for each poll, one for each check and one for each comment.
+		if len(s.listed()) != 51+9+3 {
 			t.Errorf("listed pull requests %d times: %v", len(s.listed()), s.listed())
 		}
 	})
@@ -293,6 +312,25 @@ func TestOutdatedResultIsNotPosted(t *testing.T) {
 	})
 }
 
+// Nobody lists pull requests before a post about a fork, so only the post itself can notice that GitHub is gone.
+func TestOutageStopsPostsToForks(t *testing.T) {
+	simulate(t, func(t *testing.T, s *simulation) {
+		for number := range 5 {
+			s.open = append(s.open, forge.PullRequest{Number: number + 1, Head: strings.Repeat(fmt.Sprint(number+1), 40), Base: "main", Fork: true})
+		}
+		s.post = func(string) error { return forge.ErrUnavailable }
+		s.runFor(t, 30*time.Second)
+		sleep(time.Minute)
+		posts := 0
+		for _, pr := range s.open {
+			posts += len(s.posted(pr.Head))
+		}
+		if posts != 1 {
+			t.Errorf("GitHub got %d requests during an outage, want 1", posts)
+		}
+	})
+}
+
 // The next poll hands the result over again. The list says nothing about it, so it doesn't have to wait longer.
 func TestListThatFailsDuringPosting(t *testing.T) {
 	simulate(t, func(t *testing.T, s *simulation) {
@@ -316,7 +354,7 @@ func TestListThatFailsDuringPosting(t *testing.T) {
 func TestCommitIsNotPlannedAgain(t *testing.T) {
 	for _, finished := range []bool{true, false} {
 		var log bytes.Buffer
-		c := config{pollInterval: time.Minute, runTimeout: time.Minute, workDir: t.TempDir(), secretsDir: t.TempDir()}
+		c := config{pollInterval: time.Minute, runTimeout: time.Minute, workDir: t.TempDir(), secretsDir: t.TempDir(), stateDir: t.TempDir()}
 		c.run.Results = t.TempDir()
 		s := newServer(c, nil, slog.New(slog.NewTextHandler(&log, nil)))
 		pr := store.PullRequest{Number: 1, Head: strings.Repeat("a", 40)}
@@ -329,11 +367,39 @@ func TestCommitIsNotPlannedAgain(t *testing.T) {
 				t.Fatal(err)
 			}
 		} else {
-			s.retries.postpone(pr, true)
+			if err := s.answers.failAttempt(pr, true); err != nil {
+				t.Fatal(err)
+			}
 		}
 		s.do(t.Context(), queue.Item{Kind: queue.Plan, PR: pr.Number, Commit: pr.Head})
 		if log.Len() > 0 {
 			t.Errorf("finished: %t: the server did something:\n%s", finished, &log)
+		}
+	}
+}
+
+// Each of these settings can turn a commit without infrastructure files into one that has some.
+func TestUnchangedDependsOnEverySetting(t *testing.T) {
+	pr := store.PullRequest{Number: 1, Head: "a"}
+	base := config{branch: "main", infraSetting: "root.hcl", run: run.Config{WorkingDir: "infrastructure"}}
+	known, err := loadAnswers(t.TempDir(), time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &server{config: base, answers: known}
+	s.remember(1, func(known *record) { known.Unchanged = unchanged{"a", base.comparison()} })
+	if !s.unchanged(pr) {
+		t.Error("the answer was forgotten")
+	}
+	for name, change := range map[string]func(*config){
+		"branch":            func(c *config) { c.branch = "other" },
+		"working directory": func(c *config) { c.run.WorkingDir = "live" },
+		"paths":             func(c *config) { c.infraSetting = "live/**" },
+	} {
+		s.config = base
+		change(&s.config)
+		if s.unchanged(pr) {
+			t.Errorf("the answer is still used with another %s", name)
 		}
 	}
 }

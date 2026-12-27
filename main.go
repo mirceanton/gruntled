@@ -199,7 +199,7 @@ func printLogEnd(w io.Writer, file string) error {
 	}
 	lines := strings.Split(strings.TrimSpace(string(log)), "\n")
 	lines = lines[max(0, len(lines)-most):]
-	fmt.Fprintf(w, "\n=== end of the log ===\n\n%s\n\nThe whole log is in %s\n", strings.Join(lines, "\n"), file)
+	fmt.Fprintf(w, "\n=== end of the log ===\n\n%s\n\nThe saved log is in %s\n", strings.Join(lines, "\n"), file)
 	return nil
 }
 

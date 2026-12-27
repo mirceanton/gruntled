@@ -136,6 +136,47 @@ func TestPullRequestsThatAreNeverPlanned(t *testing.T) {
 	inOrder(t, r.get(t, "/", 200), "#1 a From a fork Not planned", "#2 b Targets another branch Not planned", "#3 c", "for a reason that this version of gruntled doesn’t know", "Not planned")
 }
 
+// There is nothing to wait for. An older commit may have had a plan.
+func TestPullRequestWithoutInfrastructureChanges(t *testing.T) {
+	r := newResults(t)
+	r.save(t, savedRun{kind: "plan", status: "succeeded", pr: 1, title: "Docs", head: "abc", start: at(26, 9, 0), units: []unit{
+		{name: "app", status: "changes", counts: counts{"destroy": 1}, plan: "x"}}})
+	r.serverStatus(t, now, []openPR{{Number: 1, Title: "Docs", Head: "def", Skipped: "no_infrastructure_changes"}})
+	page := r.get(t, "/", 200)
+	inOrder(t, page, "#1 Docs Its newest commit changes no infrastructure files Nothing to plan No infrastructure changes", "Recent runs")
+	without(t, page, "Waiting for a plan", "Needs attention")
+}
+
+func TestMergeConflict(t *testing.T) {
+	r := newResults(t)
+	id := r.save(t, savedRun{kind: "plan", status: "failed", pr: 4, title: "Old", head: "abc", start: at(26, 9, 0), notPlanned: "merge_conflict", log: "CONFLICT in a file\n"})
+	r.serverStatus(t, now, []openPR{{Number: 4, Title: "Old", Head: "abc"}})
+	const why = "The pull request conflicts with the branch it targets, so nothing was planned."
+	inOrder(t, r.get(t, "/", 200), "Needs attention", "#4 has a merge conflict", why, "Open pull requests", "#4 Old", "Merge conflict", "Recent runs", "#4 Old", "Merge conflict")
+	inOrder(t, r.get(t, "/runs/"+id, 200), "#4 Old", "Merge conflict:", why, "CONFLICT in a file")
+	inOrder(t, r.get(t, "/runs?result=Failed", 200), "#4 Old", "Merge conflict")
+}
+
+func TestGaveUp(t *testing.T) {
+	r := newResults(t)
+	r.save(t, savedRun{kind: "plan", status: "running", pr: 4, title: "Heavy", head: "abc", start: at(26, 8, 0)})
+	id := r.save(t, savedRun{kind: "plan", status: "failed", pr: 4, title: "Heavy", head: "abc", start: at(26, 9, 0), notPlanned: "gave_up", log: "gave up\n"})
+	r.serverStatus(t, now, []openPR{{Number: 4, Title: "Heavy", Head: "abc"}})
+	const why = "gruntled gave up after 5 attempts. A new commit is tried again."
+	inOrder(t, r.get(t, "/", 200), "Needs attention", "#4 couldn’t be planned", why, "Open pull requests", "#4 Heavy", "Gave up", "Recent runs", "Gave up", "Not finished")
+	inOrder(t, r.get(t, "/runs/"+id, 200), "#4 Heavy", "Gave up:", why)
+}
+
+func TestRemovedUnits(t *testing.T) {
+	r := newResults(t)
+	id := r.save(t, savedRun{kind: "plan", status: "succeeded", pr: 5, title: "Clean up", head: "abc", start: at(26, 9, 0),
+		units: []unit{{name: "app", status: "no_changes"}}, removedUnits: []string{"dns", "old/<b>"}})
+	r.serverStatus(t, now, []openPR{{Number: 5, Title: "Clean up", Head: "abc"}})
+	inOrder(t, r.get(t, "/", 200), "#5 Clean up Planned", "removes 2 units", "No risk")
+	inOrder(t, r.get(t, "/runs/"+id, 200), "none of the 1 unit change. It also removes 2 units without destroying the resources.",
+		"2 units removed", "Resources not destroyed", "dns", "old/<b>")
+}
+
 // Headings and scrollable parts are how a screen reader gets around.
 func TestAccessibility(t *testing.T) {
 	r, plan, apply := mocks(t)

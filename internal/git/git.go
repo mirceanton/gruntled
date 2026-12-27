@@ -2,7 +2,6 @@
 package git
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -10,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -54,24 +54,57 @@ var (
 	ErrDamaged = errors.New("the clone was damaged")
 )
 
+// Content returns the hash of what a file contains, and whether the repo in dir has a file with the same content.
+func Content(ctx context.Context, dir, file string) (hash string, known bool, err error) {
+	if hash, err = run(ctx, dir, "hash-object", "--no-filters", "--", file); err != nil {
+		return "", false, err
+	}
+	_, err = run(ctx, dir, "cat-file", "-e", hash)
+	return hash, err == nil, nil
+}
+
 // Fetch updates a branch of the bare repo in dir from url, and adds a commit to it. It creates the repo if needed. header
 // is sent with every HTTP request, and stays out of the repo and the process list.
 //
 // dir must be used for nothing else, because Fetch removes what a git that was killed left behind, and replaces the repo
 // if it is damaged.
 func Fetch(ctx context.Context, dir, url, header, branch, commit string) error {
+	return fetch(ctx, dir, url, header, branch, commit)
+}
+
+// FetchBranch is Fetch for the branch alone. It succeeds only if the remote could send something just now, even if the
+// branch hasn't changed. So after a Fetch that failed, it says whether that can be because of the commit.
+func FetchBranch(ctx context.Context, dir, url, header, branch string) error {
+	if err := fetch(ctx, dir, url, header, branch); err != nil {
+		return err
+	}
+	// Nothing is downloaded for a branch that is up to date. An empty repo has to download at least one commit.
+	empty := filepath.Join(dir, "gruntled-probe")
+	if err := os.RemoveAll(empty); err != nil {
+		return err
+	}
+	_, err := run(ctx, "", "init", "--quiet", "--bare", empty)
+	if err == nil {
+		err = remote(ctx, empty, header, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--depth=1", "--filter=tree:0",
+			url, "refs/heads/"+branch)
+	}
+	return errors.Join(err, os.RemoveAll(empty))
+}
+
+// fetch fetches a branch, and commits if there are any.
+func fetch(ctx context.Context, dir, url, header, branch string, commits ...string) error {
 	if err := prepare(ctx, dir); err != nil {
 		return err
 	}
 	// Housekeeping must not go on in the background, where the next command would remove its lock files.
-	err := remote(ctx, dir, header, "-c", "gc.autoDetach=false", "-c", "maintenance.autoDetach=false",
+	err := remote(ctx, dir, header, append([]string{"-c", "gc.autoDetach=false", "-c", "maintenance.autoDetach=false",
 		"fetch", "--quiet", "--no-tags", "--no-write-fetch-head", url,
-		"+refs/heads/"+branch+":refs/heads/"+branch, commit)
+		"+refs/heads/" + branch + ":refs/heads/" + branch}, commits...)...)
 	switch {
 	case err == nil || ctx.Err() != nil || errors.Is(err, ErrSlow):
 		return err
 	// Nobody else can write this message: the remote sends it, and it contains only the hash that was asked for.
-	case strings.Contains(err.Error(), "not our ref "+commit):
+	case slices.ContainsFunc(commits, func(commit string) bool { return strings.Contains(err.Error(), "not our ref "+commit) }):
 		return fmt.Errorf("%w: %w", ErrMissing, err)
 	case process.Killed(err):
 		return err
@@ -105,10 +138,12 @@ func remote(ctx context.Context, dir, header string, args ...string) error {
 	return err
 }
 
-// prepare makes dir a bare repo without leftovers.
-func prepare(ctx context.Context, dir string) error {
-	err := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
+// removeLeftovers deletes what a git that was killed left behind in the bare repo in dir, such as part of a download.
+func removeLeftovers(ctx context.Context, dir string) error {
+	return filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
 		switch {
+		case ctx.Err() != nil:
+			return ctx.Err()
 		case errors.Is(err, fs.ErrNotExist):
 			return nil
 		case err != nil || entry.IsDir():
@@ -118,7 +153,11 @@ func prepare(ctx context.Context, dir string) error {
 		}
 		return nil
 	})
-	if err != nil {
+}
+
+// prepare makes dir a bare repo without leftovers.
+func prepare(ctx context.Context, dir string) error {
+	if err := removeLeftovers(ctx, dir); err != nil {
 		return err
 	}
 	isRepo := func() error {
@@ -177,6 +216,8 @@ type UnusableError struct {
 	Reason string
 	// Details says where the problem is. It is private.
 	Details string
+	// Conflict means that the commit and the branch can't be merged.
+	Conflict bool
 }
 
 func (e *UnusableError) Error() string { return e.Reason + ": " + e.Details }
@@ -184,8 +225,11 @@ func (e *UnusableError) Error() string { return e.Reason + ": " + e.Details }
 // ErrBranch means that the branch can't be checked out even on its own.
 var ErrBranch = errors.New("the branch can't be checked out")
 
+// ErrSpace means that there isn't enough space for that, next to everything else in the clone.
+var ErrSpace = errors.New("not enough space for the branch")
+
 // CheckOutMerged merges commit into a branch of the bare repo in dir and checks the result out in checkout, replacing
-// what is there. The branch itself doesn't change. The error is an UnusableError if the commit is to blame. After any
+// what is there. If anything has run in there, call disk.RemoveAll first, so that no state is lost. The branch itself doesn't change. The error is an UnusableError if the commit is to blame. After any
 // other, trying again can help.
 //
 // git doesn't say whose fault a failure is, and what it prints contains names from the commit. So this finds out by
@@ -202,27 +246,30 @@ func CheckOutMerged(ctx context.Context, dir, checkout, branch, commit string) e
 		return errors.Join(fmt.Errorf("%w: %w", ErrDamaged, err), os.RemoveAll(dir))
 	}
 	branchErr := checkOutMerged(ctx, dir, checkout, branch, branch)
-	fit := fits(ctx, dir, commit)
+	fit, branchFits := fits(ctx, dir, commit), fits(ctx, dir, branch)
 	switch {
 	// Then neither says anything about the branch or the commit.
 	case ctx.Err() != nil:
 		return errors.Join(ctx.Err(), err)
+	case branchErr != nil && !branchFits:
+		return fmt.Errorf("%w: %w: %w", ErrBranch, ErrSpace, branchErr)
 	case branchErr != nil:
 		return fmt.Errorf("%w: %w", ErrBranch, branchErr)
 	case !fit:
 		return fmt.Errorf("not enough space for the commit: %w", err)
 	}
-	return &UnusableError{"the merged commit can't be checked out", err.Error()}
+	return &UnusableError{Reason: "the merged commit can't be checked out", Details: err.Error()}
 }
 
 // fits reports whether the files of a commit fit on the volume that holds dir, or true if it can't tell.
 func fits(ctx context.Context, dir, commit string) bool {
-	files, err := run(ctx, dir, "ls-tree", "-r", "-l", "-z", commit)
+	free, err := disk.Free(dir)
 	if err != nil {
 		return true
 	}
-	var needed uint64
-	for file := range strings.SplitSeq(files, "\x00") {
+	needed := uint64(disk.Low)
+	full := errors.New("full")
+	err = eachRecord(command(ctx, dir, "ls-tree", "-r", "-l", "-z", commit), 0, func(file string) error {
 		// Each is "<mode> <type> <hash> <size>", a tab and the name.
 		attributes, _, _ := strings.Cut(file, "\t")
 		if fields := strings.Fields(attributes); len(fields) == 4 {
@@ -232,22 +279,33 @@ func fits(ctx context.Context, dir, commit string) bool {
 				needed += (size/block + 1) * block
 			}
 		}
-	}
-	free, err := disk.Free(dir)
-	return err != nil || needed+disk.Low <= free
+		if needed > free {
+			return full
+		}
+		return nil
+	})
+	return !errors.Is(err, full)
 }
 
-func checkOutMerged(ctx context.Context, dir, checkout, branch, commit string) error {
-	tree, err := run(ctx, dir, "merge-tree", "--write-tree", "--messages", branch, commit)
+// mergeTree merges commit into branch and returns the tree of the result.
+func mergeTree(ctx context.Context, dir, branch, commit string) (string, error) {
+	var stdout start
+	err := outputTo(command(ctx, dir, "merge-tree", "--write-tree", "--messages", branch, commit), &stdout)
+	tree := strings.TrimSpace(stdout.String())
 	var exit *exec.ExitError
 	if errors.As(err, &exit) && exit.ExitCode() == 1 {
-		return &UnusableError{"merge conflict", tree}
-	}
-	if err != nil {
-		return err
+		return "", &UnusableError{Reason: "merge conflict", Details: tree, Conflict: true}
 	}
 	// Without a conflict, messages can still follow the tree, for example about a file that merged automatically.
 	tree, _, _ = strings.Cut(tree, "\n")
+	return tree, err
+}
+
+func checkOutMerged(ctx context.Context, dir, checkout, branch, commit string) error {
+	tree, err := mergeTree(ctx, dir, branch, commit)
+	if err != nil {
+		return err
+	}
 	merged, err := run(ctx, dir, "-c", "user.name=gruntled", "-c", "user.email=gruntled@localhost",
 		"commit-tree", "-p", branch, "-p", commit, "-m", "Merge "+commit, tree)
 	if err != nil {
@@ -258,7 +316,7 @@ func checkOutMerged(ctx context.Context, dir, checkout, branch, commit string) e
 		return err
 	}
 	// git would refuse to replace a checkout that was killed halfway, so forget every earlier one.
-	if err := errors.Join(disk.RemoveAll(checkout), os.RemoveAll(filepath.Join(dir, "worktrees"))); err != nil {
+	if err := errors.Join(disk.RemoveAll(ctx, checkout, nil), os.RemoveAll(filepath.Join(dir, "worktrees"))); err != nil {
 		return err
 	}
 	_, err = run(ctx, dir, "worktree", "add", "--quiet", "--detach", checkout, merged)
@@ -280,16 +338,4 @@ func command(ctx context.Context, dir string, args ...string) *exec.Cmd {
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM) }
 	cmd.WaitDelay = stopGrace
 	return cmd
-}
-
-// output runs a command and returns what it prints. The error includes what it wrote to stderr, so it is private.
-func output(cmd *exec.Cmd) (string, error) {
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	err := process.Run(cmd)
-	text := strings.TrimSpace(stdout.String())
-	if err != nil {
-		return text, fmt.Errorf("git: %w: %s", err, bytes.TrimSpace(stderr.Bytes()))
-	}
-	return text, nil
 }

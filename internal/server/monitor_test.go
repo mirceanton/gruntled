@@ -234,18 +234,49 @@ func TestCommitsThatWaitAreCountedOnce(t *testing.T) {
 	simulate(t, func(t *testing.T, s *simulation) {
 		s.expectSeries(t, map[string]string{"gruntled_queue_length": ""})
 		s.finished(t, 9)
-		s.open = append(s.open, forge.PullRequest{Number: 8, Head: "abc", Base: "main", Fork: true})
+		s.open = append(s.open, forge.PullRequest{Number: 8, Head: strings.Repeat("8", 40), Base: "main", Fork: true})
 		for _, digit := range []string{"1", "2", "3"} {
 			head := strings.Repeat(digit, 40)
 			s.open = append(s.open, forge.PullRequest{Number: int(digit[0] - '0'), Head: head, Base: "main"})
 		}
 		// This one waits for its next attempt.
-		s.retries.postpone(store.PullRequest{Number: 1, Head: strings.Repeat("1", 40)}, true)
+		waits := store.PullRequest{Number: 1, Head: strings.Repeat("1", 40)}
+		if err := errors.Join(s.answers.begin(waits), s.answers.failAttempt(waits, true)); err != nil {
+			t.Fatal(err)
+		}
 		s.runFor(t, 5*time.Minute)
 		for range 20 {
 			sleep(7 * time.Second)
 			s.expectSeries(t, map[string]string{"gruntled_queue_length": "3"})
 		}
+	})
+}
+
+// Nothing is left to do for any of these but the last one.
+func TestCommitsThatAreDoneDoNotWait(t *testing.T) {
+	simulate(t, func(t *testing.T, s *simulation) {
+		s.config.infraSetting = "root.hcl"
+		commit := func(number int) store.PullRequest {
+			return store.PullRequest{Number: number, Head: strings.Repeat(fmt.Sprint(number), 40)}
+		}
+		for number := range 6 {
+			pr := commit(number + 1)
+			s.open = append(s.open, forge.PullRequest{Number: pr.Number, Head: pr.Head, Base: "main", Fork: number == 0})
+		}
+		s.open[1].Base = "other"
+		unchangedPR, gaveUp, unsaved := commit(3), commit(4), commit(5)
+		s.remember(unchangedPR.Number, func(known *record) { known.Unchanged = unchanged{unchangedPR.Head, s.config.comparison()} })
+		if err := s.giveUp(gaveUp, "test"); err != nil {
+			t.Fatal(err)
+		}
+		// The server couldn't save that it gave up.
+		for range result.MaxAttempts {
+			if err := errors.Join(s.answers.begin(unsaved), s.answers.failAttempt(unsaved, true)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		s.poll(t.Context())
+		s.expectSeries(t, map[string]string{"gruntled_queue_length": "1", lastRun("failed"): seconds(s.start)})
 	})
 }
 
@@ -591,9 +622,9 @@ func TestProblemOfReopenedPullRequestIsReportedAgain(t *testing.T) {
 // Polls go on while a cleanup takes long, and it must hear of all of them.
 func TestListsDuringALongCleanup(t *testing.T) {
 	var lists recentLists
-	one := []forge.PullRequest{{Number: 1, Head: "a"}}
+	one := []store.PullRequest{{Number: 1, Head: strings.Repeat("a", 40)}}
 	for i, step := range []struct {
-		open          []forge.PullRequest
+		open          []store.PullRequest
 		worked, known bool
 		commits       int
 	}{
@@ -608,7 +639,7 @@ func TestListsDuringALongCleanup(t *testing.T) {
 		s.list = func() error {
 			s.open = nil
 			if len(s.lists) == 4 {
-				s.open = one
+				s.open = []forge.PullRequest{{Number: 1, Head: strings.Repeat("a", 40)}}
 			}
 			return nil
 		}
@@ -633,10 +664,12 @@ func TestOneListIsNotEnoughToDelete(t *testing.T) {
 		// The first lists of a server lack it, and later every third has it.
 		s.list = func() error {
 			s.open = nil
-			if n := len(s.lists); n > 60 && n < 120 || n%3 == 0 {
+			// There is a poll each minute, and other lists before posts.
+			n := int(time.Since(s.start)/time.Minute) + 1
+			if n > 60 && n < 120 || n%3 == 0 {
 				s.open = listed
 			}
-			if len(s.lists) > 120 {
+			if n > 120 {
 				s.open = nil
 			}
 			return nil
@@ -764,6 +797,36 @@ func TestOldRunsAreDeletedOnlyWhenPullRequestsAreKnown(t *testing.T) {
 		sleep(time.Hour)
 		if got := s.ids(t); !slices.Equal(got, []string{last, fork, planned}) {
 			t.Errorf("got %v, without %s", got, closed)
+		}
+	})
+}
+
+// GitHub must not link to a run that is gone.
+func TestRunsThatGitHubLinksToAreKept(t *testing.T) {
+	simulate(t, func(t *testing.T, s *simulation) {
+		a, b, c := strings.Repeat("a", 40), strings.Repeat("b", 40), strings.Repeat("c", 40)
+		// The newest commit of 1 has no result yet, and its comment still shows one from before the last run. 2 was given up.
+		linked, unlinked := s.old(t, 60, 1, a), s.old(t, 50, 1, b)
+		last := s.old(t, 40, 1, b)
+		gaveUp := store.PullRequest{Number: 2, Head: b}
+		at := time.Now().Add(-45 * 24 * time.Hour)
+		run, err := store.Start(s.config.run.Results, result.KindPlan, "", &gaveUp, at)
+		if err != nil {
+			t.Fatal(err)
+		}
+		run.SetNotPlanned(result.GaveUp)
+		if err := errors.Join(run.MarkPosted(at), run.Finish(store.Failed, at)); err != nil {
+			t.Fatal(err)
+		}
+		// So this isn't the only one that failed.
+		later := s.old(t, 35, 2, a)
+		s.remember(1, func(known *record) { known.Comment = shown{Head: a, Answer: linked} })
+		s.remember(2, func(known *record) { known.Comment = shown{Head: b, Answer: run.ID} })
+		s.open = []forge.PullRequest{{Number: 1, Head: c, Base: "main"}, {Number: 2, Head: b, Base: "main"}}
+		s.runFor(t, 10*time.Minute)
+		sleep(9 * time.Minute)
+		if got := s.ids(t); !slices.Equal(got, []string{later, last, run.ID, linked}) {
+			t.Errorf("got %v, without %s", got, unlinked)
 		}
 	})
 }

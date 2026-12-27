@@ -4,7 +4,6 @@ import (
 	"context"
 	"slices"
 
-	"github.com/mirceanton/gruntled/internal/forge"
 	"github.com/mirceanton/gruntled/internal/store"
 )
 
@@ -15,15 +14,11 @@ const enoughLists = 3
 // recentLists holds what the last polls that worked found, oldest first.
 type recentLists [][]store.PullRequest
 
-// add adds what a poll found, and returns what the cleanup may believe now. Every poll must be added, also while a cleanup
+// add adds the commits that a poll found, see server.linked, and returns what the cleanup may believe now. Every poll must be added, also while a cleanup
 // takes long.
-func (r *recentLists) add(open []forge.PullRequest, worked bool) store.OpenPullRequests {
+func (r *recentLists) add(linked []store.PullRequest, worked bool) store.OpenPullRequests {
 	if worked {
-		var commits []store.PullRequest
-		for _, pr := range open {
-			commits = append(commits, store.PullRequest{Number: pr.Number, Head: pr.Head})
-		}
-		*r = append(*r, commits)
+		*r = append(*r, linked)
 		*r = slices.Clone((*r)[max(0, len(*r)-enoughLists):])
 	}
 	// While GitHub is unavailable, runs that belong to no pull request can still be deleted. The volume may be filling up.

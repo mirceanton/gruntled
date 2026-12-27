@@ -53,11 +53,18 @@ func getenv(env []string, name string) string {
 
 // output runs a command and returns what it prints. The error doesn't include what it wrote to stderr, which is private.
 func output(ctx context.Context, dir string, env []string, stderr io.Writer, name string, args ...string) ([]byte, error) {
-	cmd := command(ctx, dir, env, name, args...)
 	var stdout bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &stdout, stderr
-	if err := process.Run(cmd); err != nil {
-		return nil, fmt.Errorf("%s %s: %w", name, args[0], err)
+	if err := outputTo(ctx, dir, env, &stdout, stderr, name, args...); err != nil {
+		return nil, err
 	}
 	return stdout.Bytes(), nil
+}
+
+func outputTo(ctx context.Context, dir string, env []string, stdout, stderr io.Writer, name string, args ...string) error {
+	cmd := command(ctx, dir, env, name, args...)
+	cmd.Stdout, cmd.Stderr = stdout, stderr
+	if err := process.Run(cmd); err != nil {
+		return fmt.Errorf("%s %s: %w", name, args[0], err)
+	}
+	return nil
 }

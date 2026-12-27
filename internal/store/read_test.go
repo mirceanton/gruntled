@@ -92,52 +92,57 @@ func TestOutcome(t *testing.T) {
 		change func(*testing.T, string)
 		want   store.Outcome
 	}{
-		"plan":                 {result.KindPlan, store.Succeeded, nil, store.Planned},
-		"drift":                {result.KindDrift, store.Succeeded, nil, store.Drifted},
-		"apply":                {result.KindApply, store.Succeeded, asApply, store.Applied},
-		"failed":               {result.KindPlan, store.Failed, nil, store.DidFail},
-		"failed, no summary":   {result.KindPlan, store.Failed, remove("summary.json"), store.DidFail},
-		"interrupted":          {result.KindPlan, store.Interrupted, nil, store.WasInterrupted},
-		"running":              {result.KindPlan, store.Running, nil, store.IsRunning},
-		"blocked":              {result.KindPlan, "blocked", nil, store.WasBlocked},
-		"no record":            {result.KindPlan, store.Succeeded, remove("run.json"), store.Unknown},
-		"half a record":        {result.KindPlan, store.Succeeded, replace("run.json", "\n}", ""), store.Unknown},
-		"new status":           {result.KindPlan, "superseded", nil, store.Unknown},
-		"new kind":             {result.KindPlan, store.Succeeded, replace("run.json", `"plan"`, `"import"`), store.Unknown},
-		"another run's record": {result.KindPlan, store.Succeeded, replace("run.json", "20261226T140312Z-plan", "20261226T140312Z-plan-2"), store.Unknown},
-		"no end":               {result.KindPlan, store.Succeeded, replace("run.json", `"ended_at"`, `"other"`), store.Unknown},
-		"no summary":           {result.KindPlan, store.Succeeded, remove("summary.json"), store.Unknown},
-		"half a summary":       {result.KindPlan, store.Succeeded, replace("summary.json", "\n}", ""), store.Unknown},
-		"newer summary":        {result.KindPlan, store.Succeeded, replace("summary.json", `"schema": 1`, `"schema": 2`), store.Unknown},
-		"another run's":        {result.KindPlan, store.Succeeded, replace("summary.json", "20261226T140312Z-plan", "20261226T140312Z-plan-2"), store.Unknown},
-		"incomplete":           {result.KindPlan, store.Succeeded, replace("summary.json", `"complete"`, `"incomplete"`), store.Unknown},
-		"new result":           {result.KindPlan, store.Succeeded, replace("summary.json", `"complete"`, `"mostly"`), store.Unknown},
-		"new unit status":      {result.KindPlan, store.Succeeded, replace("summary.json", `"changes"`, `"skipped"`), store.Unknown},
-		"failed unit":          {result.KindPlan, store.Succeeded, replace("summary.json", `"changes"`, `"failed"`), store.Unknown},
-		"changes not counted":  {result.KindPlan, store.Succeeded, replace("summary.json", `"destroy": 1`, `"destroy": 0`), store.Unknown},
-		"counts missing":       {result.KindPlan, store.Succeeded, replace("summary.json", `"counts"`, `"other"`), store.Unknown},
-		"negative counts":      {result.KindPlan, store.Succeeded, replace("summary.json", `"destroy": 1`, `"destroy": -1`), store.Unknown},
-		"count missing":        {result.KindDrift, store.Succeeded, replace("summary.json", `"destroy": 0,`, ``), store.Unknown},
-		"count null":           {result.KindDrift, store.Succeeded, replace("summary.json", `"create": 0`, `"create": null`), store.Unknown},
-		"new kind of change":   {result.KindDrift, store.Succeeded, replace("summary.json", `"create": 0`, `"defer": 3, "create": 0`), store.Unknown},
-		"provisional missing":  {result.KindPlan, store.Succeeded, replace("summary.json", `"provisional": false,`, ``), store.Unknown},
-		"provisional null":     {result.KindPlan, store.Succeeded, replace("summary.json", `"provisional": false`, `"provisional": null`), store.Unknown},
-		"unit twice":           {result.KindPlan, store.Succeeded, replace("summary.json", `"network"`, `"app/api"`), store.Unknown},
-		"counts of an apply":   {result.KindPlan, store.Succeeded, replace("summary.json", `"counts": {`, `"planned_counts": {}, "counts": {`), store.Unknown},
-		"risk missing":         {result.KindPlan, store.Succeeded, replace("summary.json", `"risk"`, `"other"`), store.Unknown},
-		"risk too low":         {result.KindPlan, store.Succeeded, replace("summary.json", `"high"`, `"low"`), store.Unknown},
-		"another commit":       {result.KindPlan, store.Succeeded, replace("summary.json", "c15c54e", "0000000"), store.Unknown},
-		"huge counts":          {result.KindPlan, store.Succeeded, replace("summary.json", `"destroy": 1`, `"destroy": 4611686018427387904`), store.Unknown},
-		"started later":        {result.KindPlan, store.Succeeded, replace("run.json", "T14:03:12Z", "T14:03:52Z"), store.Unknown},
-		"no start":             {result.KindPlan, store.Succeeded, replace("run.json", `"started_at"`, `"other"`), store.Unknown},
-		"ended before":         {result.KindPlan, store.Succeeded, replace("run.json", "T14:04:12Z", "T13:04:12Z"), store.Unknown},
-		"clock was corrected":  {result.KindPlan, store.Succeeded, replace("run.json", "T14:04:12Z", "T14:03:10Z"), store.Planned},
-		"ends in the future":   {result.KindPlan, store.Succeeded, replace("run.json", "2026-12-26T14:04:12Z", "2099-12-26T14:04:12Z"), store.Unknown},
-		"another PR":           {result.KindPlan, store.Succeeded, replace("summary.json", `"kind"`, `"pr": 7, "kind"`), store.Unknown},
-		"PR not in the ID":     {result.KindPlan, store.Succeeded, replace("run.json", `"attempt"`, `"pr": 7, "head": "abc", "attempt"`), store.Unknown},
-		"clean with changes":   {result.KindDrift, store.Succeeded, replace("summary.json", `"drifted"`, `"clean"`), store.Unknown},
-		"drift not drifted":    {result.KindDrift, store.Succeeded, replace("summary.json", `"drifted"`, `"complete"`), store.Unknown},
-		"no units":             {result.KindPlan, store.Succeeded, replace("summary.json", `"units"`, `"other"`), store.Unknown},
+		"plan":                     {result.KindPlan, store.Succeeded, nil, store.Planned},
+		"drift":                    {result.KindDrift, store.Succeeded, nil, store.Drifted},
+		"apply":                    {result.KindApply, store.Succeeded, asApply, store.Applied},
+		"failed":                   {result.KindPlan, store.Failed, nil, store.DidFail},
+		"failed, no summary":       {result.KindPlan, store.Failed, remove("summary.json"), store.DidFail},
+		"interrupted":              {result.KindPlan, store.Interrupted, nil, store.WasInterrupted},
+		"running":                  {result.KindPlan, store.Running, nil, store.IsRunning},
+		"blocked":                  {result.KindPlan, "blocked", nil, store.WasBlocked},
+		"no record":                {result.KindPlan, store.Succeeded, remove("run.json"), store.Unknown},
+		"half a record":            {result.KindPlan, store.Succeeded, replace("run.json", "\n}", ""), store.Unknown},
+		"new status":               {result.KindPlan, "superseded", nil, store.Unknown},
+		"new kind":                 {result.KindPlan, store.Succeeded, replace("run.json", `"plan"`, `"import"`), store.Unknown},
+		"another run's record":     {result.KindPlan, store.Succeeded, replace("run.json", "20261226T140312Z-plan", "20261226T140312Z-plan-2"), store.Unknown},
+		"no end":                   {result.KindPlan, store.Succeeded, replace("run.json", `"ended_at"`, `"other"`), store.Unknown},
+		"no summary":               {result.KindPlan, store.Succeeded, remove("summary.json"), store.Unknown},
+		"half a summary":           {result.KindPlan, store.Succeeded, replace("summary.json", "\n}", ""), store.Unknown},
+		"newer summary":            {result.KindPlan, store.Succeeded, replace("summary.json", `"schema": 1`, `"schema": 2`), store.Unknown},
+		"another run's":            {result.KindPlan, store.Succeeded, replace("summary.json", "20261226T140312Z-plan", "20261226T140312Z-plan-2"), store.Unknown},
+		"incomplete":               {result.KindPlan, store.Succeeded, replace("summary.json", `"complete"`, `"incomplete"`), store.Unknown},
+		"new result":               {result.KindPlan, store.Succeeded, replace("summary.json", `"complete"`, `"mostly"`), store.Unknown},
+		"new unit status":          {result.KindPlan, store.Succeeded, replace("summary.json", `"changes"`, `"skipped"`), store.Unknown},
+		"failed unit":              {result.KindPlan, store.Succeeded, replace("summary.json", `"changes"`, `"failed"`), store.Unknown},
+		"changes not counted":      {result.KindPlan, store.Succeeded, replace("summary.json", `"destroy": 1`, `"destroy": 0`), store.Unknown},
+		"counts missing":           {result.KindPlan, store.Succeeded, replace("summary.json", `"counts"`, `"other"`), store.Unknown},
+		"negative counts":          {result.KindPlan, store.Succeeded, replace("summary.json", `"destroy": 1`, `"destroy": -1`), store.Unknown},
+		"count missing":            {result.KindDrift, store.Succeeded, replace("summary.json", `"destroy": 0,`, ``), store.Unknown},
+		"count null":               {result.KindDrift, store.Succeeded, replace("summary.json", `"create": 0`, `"create": null`), store.Unknown},
+		"new kind of change":       {result.KindDrift, store.Succeeded, replace("summary.json", `"create": 0`, `"defer": 3, "create": 0`), store.Unknown},
+		"provisional missing":      {result.KindPlan, store.Succeeded, replace("summary.json", `"provisional": false,`, ``), store.Unknown},
+		"provisional null":         {result.KindPlan, store.Succeeded, replace("summary.json", `"provisional": false`, `"provisional": null`), store.Unknown},
+		"unit twice":               {result.KindPlan, store.Succeeded, replace("summary.json", `"network"`, `"app/api"`), store.Unknown},
+		"counts of an apply":       {result.KindPlan, store.Succeeded, replace("summary.json", `"counts": {`, `"planned_counts": {}, "counts": {`), store.Unknown},
+		"risk missing":             {result.KindPlan, store.Succeeded, replace("summary.json", `"risk"`, `"other"`), store.Unknown},
+		"risk too low":             {result.KindPlan, store.Succeeded, replace("summary.json", `"high"`, `"low"`), store.Unknown},
+		"another commit":           {result.KindPlan, store.Succeeded, replace("summary.json", "c15c54e", "0000000"), store.Unknown},
+		"huge counts":              {result.KindPlan, store.Succeeded, replace("summary.json", `"destroy": 1`, `"destroy": 4611686018427387904`), store.Unknown},
+		"started later":            {result.KindPlan, store.Succeeded, replace("run.json", "T14:03:12Z", "T14:03:52Z"), store.Unknown},
+		"no start":                 {result.KindPlan, store.Succeeded, replace("run.json", `"started_at"`, `"other"`), store.Unknown},
+		"ended before":             {result.KindPlan, store.Succeeded, replace("run.json", "T14:04:12Z", "T13:04:12Z"), store.Unknown},
+		"clock was corrected":      {result.KindPlan, store.Succeeded, replace("run.json", "T14:04:12Z", "T14:03:10Z"), store.Planned},
+		"ends in the future":       {result.KindPlan, store.Succeeded, replace("run.json", "2026-12-26T14:04:12Z", "2099-12-26T14:04:12Z"), store.Unknown},
+		"another PR":               {result.KindPlan, store.Succeeded, replace("summary.json", `"kind"`, `"pr": 7, "kind"`), store.Unknown},
+		"PR not in the ID":         {result.KindPlan, store.Succeeded, replace("run.json", `"attempt"`, `"pr": 7, "head": "abc", "attempt"`), store.Unknown},
+		"clean with changes":       {result.KindDrift, store.Succeeded, replace("summary.json", `"drifted"`, `"clean"`), store.Unknown},
+		"drift not drifted":        {result.KindDrift, store.Succeeded, replace("summary.json", `"drifted"`, `"complete"`), store.Unknown},
+		"removed units":            {result.KindPlan, store.Succeeded, both(replace("run.json", `"attempt"`, `"removed_units": ["dns"], "attempt"`), replace("summary.json", `"kind"`, `"removed_units": ["dns"], "kind"`)), store.Planned},
+		"removed unit missing":     {result.KindPlan, store.Succeeded, replace("run.json", `"attempt"`, `"removed_units": ["dns"], "attempt"`), store.Unknown},
+		"apply that removes units": {result.KindApply, store.Succeeded, both(asApply, replace("run.json", `"attempt"`, `"removed_units": ["dns"], "attempt"`), replace("summary.json", `"kind"`, `"removed_units": ["dns"], "kind"`)), store.Unknown},
+		"conflict but planned":     {result.KindPlan, store.Succeeded, replace("run.json", `"attempt"`, `"not_planned": "merge_conflict", "attempt"`), store.Unknown},
+		"not planned":              {result.KindPlan, store.Succeeded, replace("summary.json", `"kind"`, `"not_planned": "fork", "kind"`), store.Unknown},
+		"no units":                 {result.KindPlan, store.Succeeded, replace("summary.json", `"units"`, `"other"`), store.Unknown},
 		"apply not applied": {result.KindApply, store.Succeeded, both(asApply, replace("summary.json", `"applied"`, `"no_changes"`)),
 			store.Unknown},
 	} {
@@ -169,6 +174,35 @@ func TestOutcome(t *testing.T) {
 				t.Errorf("got %v, %v", one, err)
 			}
 		})
+	}
+}
+
+// Only a run that failed can say why nothing was planned. A reason that this version doesn't know isn't shown as one.
+func TestNotPlanned(t *testing.T) {
+	for _, test := range []struct {
+		status store.Status
+		why    result.NotPlanned
+		want   store.Outcome
+		usable bool
+	}{
+		{store.Failed, result.MergeConflict, store.DidFail, true},
+		{store.Failed, result.GaveUp, store.DidFail, true},
+		{store.Failed, "new", store.DidFail, false},
+		{store.Succeeded, result.MergeConflict, store.Unknown, false},
+	} {
+		root := t.TempDir()
+		run, err := store.Start(root, result.KindPlan, "aaaaaaa", &store.PullRequest{Number: 7, Head: strings.Repeat("a", 40)}, start)
+		if err != nil {
+			t.Fatal(err)
+		}
+		run.SetNotPlanned(test.why)
+		if err := run.Finish(test.status, start); err != nil {
+			t.Fatal(err)
+		}
+		saved, err := get(root, run.ID)
+		if err != nil || saved.Outcome() != test.want || (saved.Problem == "") != test.usable || (saved.NotPlanned != "") != test.usable {
+			t.Errorf("%s, %s: got %+v, %v", test.status, test.why, saved, err)
+		}
 	}
 }
 

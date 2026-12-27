@@ -22,23 +22,26 @@ import (
 	"github.com/mirceanton/gruntled/test/github"
 )
 
-// TestServe plays GitHub for a server that test/level3.sh runs from the real image in another container. They share the
-// secrets and the server's volume.
-func TestServe(t *testing.T) {
-	const keyFile = "/secrets/app/private-key.pem"
-	secret := func(name, value string) {
-		t.Helper()
-		if err := os.WriteFile(filepath.Join("/secrets/terragrunt", name), []byte(value+"\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
+const keyFile = "/secrets/app/private-key.pem"
+
+// secret sets one of the secrets of a server in another container.
+func secret(t *testing.T, name, value string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join("/secrets/terragrunt", name), []byte(value+"\n"), 0o600); err != nil {
+		t.Fatal(err)
 	}
+}
+
+// serveSecrets starts a GitHub for a server in another container, and creates the secrets that the container waits for.
+func serveSecrets(t *testing.T) *github.Server {
+	t.Helper()
 	for _, dir := range []string{"/secrets/app", "/secrets/terragrunt"} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			t.Fatal(err)
 		}
 	}
 	for _, name := range []string{"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "TF_ENCRYPTION"} {
-		secret(name, os.Getenv(name))
+		secret(t, name, os.Getenv(name))
 	}
 	hub := github.Start(t, ":8080")
 	hub.NewKey(t, keyFile)
@@ -53,9 +56,16 @@ func TestServe(t *testing.T) {
 	if err := os.WriteFile("/secrets/ready", nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	return hub
+}
 
+// TestServe plays GitHub for a server that test/level3.sh runs from the real image in another container. They share the
+// secrets and the server's volume.
+func TestServe(t *testing.T) {
+	hub := serveSecrets(t)
 	push := func(number int) string {
 		t.Helper()
+		touch(t, hub)
 		commit := hub.Push(t)
 		hub.SetPullRequest(number, commit)
 		return commit
@@ -79,6 +89,23 @@ func TestServe(t *testing.T) {
 	applyScenario(t, "create", hub.Work)
 	first := push(1)
 	expect(first, "success", "| `database` | changes | 1 | 0 | 0 | 0 |", "6 units have no changes.")
+	comment := func(number int, commit string, texts ...string) {
+		t.Helper()
+		waitFor(t, "a comment about "+commit, func() bool {
+			comments := hub.Comments(number)
+			return len(comments) > 0 && strings.Contains(comments[0].Body, "(commit `"+commit[:7]+"`)")
+		})
+		comments := hub.Comments(number)
+		if len(comments) != 1 {
+			t.Errorf("pull request %d has %d comments, want 1", number, len(comments))
+		}
+		for _, text := range texts {
+			if !strings.Contains(comments[0].Body, text) {
+				t.Errorf("%q is missing from:\n%s", text, comments[0].Body)
+			}
+		}
+	}
+	comment(1, first, "gruntled plan: LOW risk", "| `database` | changes | 1 | 0 | 0 | 0 |", "Full plan: https://gruntled.example.invalid/runs/")
 
 	t.Log("a new commit that replaces a resource, while main moves")
 	hub.Checkout(t, "main")
@@ -86,13 +113,17 @@ func TestServe(t *testing.T) {
 	hub.Push(t)
 	hub.Checkout(t, "create")
 	edit(t, filepath.Join(hub.Work, "infrastructure/database/main.tf"), "byte_length = 4", "byte_length = 8")
-	expect(push(1), "neutral", "| `standalone` | changes | 0 | 0 | 0 | 0 | 1 output |")
+	replaced := push(1)
+	expect(replaced, "neutral", "| `standalone` | changes | 0 | 0 | 0 | 0 | 1 output |")
+	comment(1, replaced, "gruntled plan: HIGH risk", "| `standalone` | changes | 0 | 0 | 0 | 0 | 1 output |")
 
 	t.Log("a failed unit, and a plan that shows the marker")
 	hub.Checkout(t, "marker")
 	applyScenario(t, "plan-failure", hub.Work)
 	edit(t, filepath.Join(hub.Work, "infrastructure/secrets/main.tf"), `sensitive("`, `sensitive("NEW-`)
-	expect(push(2), "failure", "| `database` | failed | - |", "| `dns` | blocked | - |", "| `secrets` | changes | 0 | 1 |")
+	failed := push(2)
+	expect(failed, "failure", "| `database` | failed | - |", "| `dns` | blocked | - |", "| `secrets` | changes | 0 | 1 |")
+	comment(2, failed, "HIGH risk, not every unit was planned", "| `database` | failed | - |", "| `dns` | blocked | - |")
 	// Without this the search for the marker would prove nothing.
 	for file, private := range map[string]string{
 		"private/plans/secrets.txt": marker, "private/errors/database.txt": "fails to plan on purpose",
@@ -104,9 +135,9 @@ func TestServe(t *testing.T) {
 
 	t.Log("secrets that are replaced while the server runs")
 	hub.Checkout(t, "secrets")
-	secret("AWS_SECRET_ACCESS_KEY", "wrong")
+	secret(t, "AWS_SECRET_ACCESS_KEY", "wrong")
 	expect(push(3), "failure", "| `network` | failed | - |")
-	secret("AWS_SECRET_ACCESS_KEY", os.Getenv("AWS_SECRET_ACCESS_KEY"))
+	secret(t, "AWS_SECRET_ACCESS_KEY", os.Getenv("AWS_SECRET_ACCESS_KEY"))
 	hub.NewKey(t, keyFile)
 	expect(push(3), "success")
 
@@ -178,9 +209,80 @@ func TestServe(t *testing.T) {
 		}
 	}
 
+	t.Log("a removed unit")
+	hub.Checkout(t, "removed")
+	applyScenario(t, "remove-unit", hub.Work)
+	removed := push(7)
+	const note = "**1 unit removed, resources not destroyed:** `dns`"
+	expect(removed, "success", note)
+	comment(7, removed, note)
+
+	t.Log("a pull request that only changes documentation, and one that only changes a shared module")
+	hub.Checkout(t, "docs")
+	if err := os.WriteFile(filepath.Join(hub.Work, "README.md"), []byte("new"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	docs := hub.Push(t)
+	hub.SetPullRequest(8, docs)
+	expect(docs, "success", "changes none of the files in `GRUNTLED_INFRA_PATHS`")
+	hub.Checkout(t, "module")
+	applyScenario(t, "edit-module", hub.Work)
+	module := hub.Push(t)
+	hub.SetPullRequest(9, module)
+	expect(module, "success", "| `app/api` | changes | 0 | 1 | 0 | 0 |")
+
+	t.Log("a merge conflict")
+	conflicting := func(value string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(hub.Work, "infrastructure", "conflicting"), []byte(value), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hub.Checkout(t, "conflict")
+	conflicting("theirs")
+	conflict := hub.Push(t)
+	hub.Checkout(t, "main")
+	conflicting("ours")
+	hub.Push(t)
+	hub.SetPullRequest(10, conflict)
+	expect(conflict, "failure", "conflicts with the branch it targets")
+	comment(10, conflict, "gruntled plan: Merge conflict")
+
+	t.Log("a fork")
+	hub.Checkout(t, "fork")
+	touch(t, hub)
+	fork := hub.Push(t)
+	hub.SetForkPullRequest(11, fork, false)
+	expect(fork, "neutral", "forks are never planned")
+	if err := exec.Command("git", "-C", "/data/work/repo.git", "-c", "safe.directory=*", "cat-file", "-e", conflict).Run(); err != nil {
+		t.Errorf("a commit that was fetched can't be found: %v", err)
+	}
+	if exec.Command("git", "-C", "/data/work/repo.git", "-c", "safe.directory=*", "cat-file", "-e", fork).Run() == nil {
+		t.Error("the fork's commit was fetched")
+	}
+	for _, pr := range []string{"pr8", "pr11"} {
+		if found := runs(t, pr); len(found) > 0 {
+			t.Errorf("got runs %v", found)
+		}
+	}
+	for _, number := range []int{8, 11} {
+		if comments := hub.Comments(number); len(comments) > 0 {
+			t.Errorf("pull request %d has comments %+v", number, comments)
+		}
+	}
+
+	t.Log("the private UI, for pull requests that aren't planned")
+	expectUI(t, hub.Checks(removed)[0].DetailsURL, "1 unit removed", "Resources not destroyed", "dns")
+	expectUI(t, hub.Checks(conflict)[0].DetailsURL, "Merge conflict:")
+	waitFor(t, "the fork in the private UI", func() bool {
+		_, page := openUI(t, http.MethodGet, public+"/")
+		return strings.Contains(page, github.Title(11))
+	})
+	expectUI(t, public+"/", "#10 has a merge conflict", "Its newest commit changes no infrastructure files", "From a fork")
+
 	received := hub.Received()
 	for _, private := range []string{
-		marker, "fails to plan on purpose", "terraform_data", "random_", "database_password", "mock-", "PRIVATE KEY",
+		marker, "fails to plan on purpose", "terraform_data", "random_", "database_password", "mock-", "PRIVATE KEY", "conflicting",
 		os.Getenv("AWS_SECRET_ACCESS_KEY"), "fake-passphrase-for-tests",
 	} {
 		if strings.Contains(received, private) {
@@ -197,45 +299,59 @@ func TestServe(t *testing.T) {
 	}
 }
 
+// touch changes a file that plans read, without changing any plan.
+func touch(t *testing.T, hub *github.Server) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(hub.Work, "infrastructure", "touched"), []byte(rand.Text()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// public is where GitHub's links lead.
+const public = "https://gruntled.example.invalid"
+
+// openUI opens a link in the private UI.
+func openUI(t *testing.T, method, link string) (code int, page string) {
+	t.Helper()
+	path, found := strings.CutPrefix(link, public)
+	if !found {
+		t.Fatalf("%s doesn't lead to the UI", link)
+	}
+	request, err := http.NewRequest(method, "http://ui:8080"+path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// This is what a reverse proxy passes on.
+	request.Host = strings.TrimPrefix(public, "https://")
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = response.Body.Close() }()
+	body, err := io.ReadAll(response.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return response.StatusCode, html.UnescapeString(string(body))
+}
+
+func expectUI(t *testing.T, link string, parts ...string) {
+	t.Helper()
+	code, page := openUI(t, http.MethodGet, link)
+	if code != http.StatusOK {
+		t.Errorf("%s: got %d", link, code)
+	}
+	for _, part := range parts {
+		if !strings.Contains(page, part) {
+			t.Errorf("%s: %q is missing from:\n%s", link, part, page)
+		}
+	}
+}
+
 // checkUI opens the links that GitHub got in the private UI, which test/level3.sh runs in another container.
 func checkUI(t *testing.T, hub *github.Server, commits ...string) {
 	t.Helper()
-	const public = "https://gruntled.example.invalid"
-	open := func(method, link string) (int, string) {
-		t.Helper()
-		path, found := strings.CutPrefix(link, public)
-		if !found {
-			t.Fatalf("%s doesn't lead to the UI", link)
-		}
-		request, err := http.NewRequest(method, "http://ui:8080"+path, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		// This is what a reverse proxy passes on.
-		request.Host = strings.TrimPrefix(public, "https://")
-		response, err := http.DefaultClient.Do(request)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = response.Body.Close() }()
-		body, err := io.ReadAll(response.Body)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return response.StatusCode, html.UnescapeString(string(body))
-	}
-	expect := func(link string, parts ...string) {
-		t.Helper()
-		code, page := open(http.MethodGet, link)
-		if code != http.StatusOK {
-			t.Errorf("%s: got %d", link, code)
-		}
-		for _, part := range parts {
-			if !strings.Contains(page, part) {
-				t.Errorf("%s: %q is missing from:\n%s", link, part, page)
-			}
-		}
-	}
+	expect := func(link string, parts ...string) { t.Helper(); expectUI(t, link, parts...) }
 	t.Log("the private UI")
 	for _, commit := range commits {
 		expect(hub.Checks(commit)[0].DetailsURL, "units with no changes")
@@ -245,7 +361,7 @@ func checkUI(t *testing.T, hub *github.Server, commits ...string) {
 	expect(failed, "The plan failed:", "fails to plan on purpose", marker, "What Terragrunt and OpenTofu printed")
 	expect(public+"/", github.Repo[strings.Index(github.Repo, "/")+1:], "#2 has no complete plan", "Open pull requests", github.Title(4), "Recent runs")
 	expect(public+"/runs?kind=PR+plan&result=Failed", "Showing 2 of ")
-	if code, _ := open(http.MethodPost, failed); code != http.StatusMethodNotAllowed {
+	if code, _ := openUI(t, http.MethodPost, failed); code != http.StatusMethodNotAllowed {
 		t.Errorf("got %d for a POST", code)
 	}
 }
@@ -355,11 +471,11 @@ func checkOldRuns(t *testing.T, hub *github.Server) {
 		// The last ones, and one whose period isn't over.
 		saveRun(t, results, "apply", 80, 0, ""), saveRun(t, results, "drift", 40, 0, ""), saveRun(t, results, "plan", 29, 98, commit),
 		// The only plan of a pull request that is open again.
-		saveRun(t, results, "plan", 50, 8, commit),
+		saveRun(t, results, "plan", 50, 77, commit),
 	}
 	closed := saveRun(t, results, "plan", 60, 99, commit)
 	apply, drift := saveRun(t, results, "apply", 91, 0, ""), saveRun(t, results, "drift", 41, 0, "")
-	hub.SetPullRequest(8, commit)
+	hub.SetPullRequest(77, commit)
 	waitFor(t, "the old apply and drift check to go", func() bool { return !exists(apply) && !exists(drift) })
 	if !exists(closed) {
 		t.Error("a pull request's run was deleted although nobody knew which ones are open")
@@ -385,10 +501,10 @@ func checkOldRuns(t *testing.T, hub *github.Server) {
 			t.Errorf("the UI answers %d for %s, want %d", response.StatusCode, filepath.Base(dir), want)
 		}
 	}
-	if len(runs(t, "pr8")) != 1 || len(hub.Checks(commit)) > 0 {
+	if len(runs(t, "pr77")) != 1 || len(hub.Checks(commit)) > 0 {
 		t.Error("the commit with an old plan was planned again")
 	}
-	hub.ClosePullRequest(8)
+	hub.ClosePullRequest(77)
 }
 
 // TestFullResults runs a server of its own, whose results are on a volume without any space.
@@ -397,6 +513,9 @@ func TestFullResults(t *testing.T) {
 	if err := os.CopyFS(hub.Work, os.DirFS(appliedProject(t))); err != nil {
 		t.Fatal(err)
 	}
+	hub.Push(t)
+	hub.Checkout(t, "change")
+	touch(t, hub)
 	commit := hub.Push(t)
 	hub.SetPullRequest(1, commit)
 	// What TestFullVolume left.
@@ -452,7 +571,7 @@ func TestFullVolume(t *testing.T) {
 	if _, err := rand.Read(big); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(hub.Work, "big"), big, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(hub.Work, "infrastructure", "big"), big, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	commit := hub.Push(t)
@@ -598,4 +717,309 @@ func onlyRun(t *testing.T, pr, file string) string {
 		t.Fatalf("got runs %v, want one", found)
 	}
 	return filepath.Join(found[0], file)
+}
+
+// TestAttempts plays GitHub for a server that test/level3.sh kills during each attempt to plan the first pull request. The
+// server has 2 GB of memory, and a volume and secrets of its own.
+func TestAttempts(t *testing.T) {
+	hub := serveSecrets(t)
+	push := func(number int, scenario string) string {
+		t.Helper()
+		hub.Checkout(t, rand.Text())
+		if scenario != "" {
+			applyScenario(t, scenario, hub.Work)
+		}
+		touch(t, hub)
+		commit := hub.Push(t)
+		hub.SetPullRequest(number, commit)
+		return commit
+	}
+	check := func(what, commit string) github.Check {
+		t.Helper()
+		waitFor(t, "a check on "+what, func() bool { return len(hub.Checks(commit)) > 0 })
+		return hub.Checks(commit)[0]
+	}
+
+	crashing := push(1, "slow-plan")
+	started := func() (hanging, attempts int) {
+		for _, dir := range runs(t, "pr1") {
+			data, err := os.ReadFile(filepath.Join(dir, "run.json"))
+			if err == nil && strings.Contains(string(data), `"running"`) {
+				attempts++
+			}
+		}
+		if exists("/data/work/plan/infrastructure/dns/slow-started") {
+			hanging = 1
+		}
+		return hanging, attempts
+	}
+	for attempt := 1; attempt <= 5; attempt++ {
+		t.Logf("attempt %d", attempt)
+		waitFor(t, "the plan to hang", func() bool {
+			hanging, attempts := started()
+			return hanging == 1 && attempts == attempt
+		})
+		// This one has to be planned before the next attempt.
+		other := push(attempt+1, "")
+		if len(hub.Checks(crashing)) > 0 {
+			t.Fatal("the server gave up too early")
+		}
+		// test/level3.sh waits for this, kills the server and starts it again.
+		if err := os.WriteFile(fmt.Sprintf("/data/kill-%d", attempt), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if check := check("another pull request", other); check.Conclusion != "success" {
+			t.Errorf("got check %+v", check)
+		}
+	}
+
+	const text = "gruntled gave up after 5 attempts, so nothing was planned."
+	if check := check("the commit that crashes the server", crashing); check.Conclusion != "failure" || !strings.HasPrefix(check.Output.Summary, text) {
+		t.Errorf("got check %+v", check)
+	}
+	waitFor(t, "a comment", func() bool { return len(hub.Comments(1)) > 0 })
+	if body := hub.Comments(1)[0].Body; !strings.Contains(body, text) || strings.Contains(body, "dns") {
+		t.Errorf("got comment:\n%s", body)
+	}
+	if _, attempts := started(); attempts != 5 {
+		t.Errorf("got %d attempts, want 5", attempts)
+	}
+
+	t.Log("many links to a large file")
+	hub.Checkout(t, "large-links")
+	var names []string
+	for n := range 100 {
+		names = append(names, fmt.Sprintf("docs/link-%d", n))
+	}
+	large := hub.PushLinks(t, make([]byte, 40<<20), names...)
+	hub.SetPullRequest(10, large)
+	if check := check("the large links", large); check.Output.Title != "No infrastructure changes" {
+		t.Errorf("got check %+v", check)
+	}
+
+	t.Log("a link with a long target")
+	hub.Checkout(t, "long-link")
+	long := hub.PushLinks(t, []byte(strings.Repeat("a/", 500_000)), "infrastructure/x")
+	hub.SetPullRequest(11, long)
+	// No file system can hold it, so there is nothing to plan either.
+	if check := check("the long link", long); check.Conclusion != "failure" || check.Output.Title != "The run failed" {
+		t.Errorf("got check %+v", check)
+	}
+	t.Log("many links through many directories")
+	hub.Checkout(t, "deep-links")
+	target := strings.Repeat("a/", 2000) + "b"
+	// No unit uses this directory, but test/level3.sh names it in GRUNTLED_INFRA_PATHS.
+	for n := range 40_000 {
+		dir := filepath.Join(hub.Work, "shared", fmt.Sprint(n))
+		if err := errors.Join(os.MkdirAll(dir, 0o700), os.Symlink(target, filepath.Join(dir, "x"))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	deep := hub.Push(t)
+	hub.SetPullRequest(13, deep)
+	if check := check("the deep links", deep); check.Conclusion != "success" {
+		t.Errorf("got check %q", check.Output.Title)
+	}
+	if found := runs(t, "pr13"); len(found) != 1 {
+		t.Errorf("got runs %v", found)
+	}
+	if check := check("a pull request after them", push(12, "")); check.Conclusion != "success" {
+		t.Errorf("got check %+v", check)
+	}
+}
+
+// oneUnit leaves only one unit in the project, so that a plan needs little memory and space.
+func oneUnit(t *testing.T, hub *github.Server) {
+	t.Helper()
+	for _, dir := range []string{"app", "database", "dns", "secrets", "standalone"} {
+		if err := os.RemoveAll(filepath.Join(hub.Work, "infrastructure", dir)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hub.Push(t)
+}
+
+// attemptsOf returns how many attempts of a pull request count, and how long the next one has to wait.
+func attemptsOf(t *testing.T, pr string) (count int, wait time.Duration) {
+	t.Helper()
+	data, err := os.ReadFile("/data/state/pull-requests.json")
+	if os.IsNotExist(err) {
+		return 0, 0
+	}
+	var saved struct {
+		PullRequests map[string]struct {
+			Attempts struct {
+				Count int           `json:"count"`
+				Wait  time.Duration `json:"wait"`
+			} `json:"attempts"`
+		} `json:"pull_requests"`
+	}
+	if err == nil {
+		err = json.Unmarshal(data, &saved)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	attempts := saved.PullRequests[pr].Attempts
+	return attempts.Count, attempts.Wait
+}
+
+// expectCheck waits for the check of a commit and compares its title, unless the commit should be planned.
+func expectCheck(t *testing.T, hub *github.Server, commit, title string) {
+	t.Helper()
+	waitFor(t, "a check", func() bool { return len(hub.Checks(commit)) > 0 })
+	check := hub.Checks(commit)[0]
+	if title == "" && check.Conclusion != "success" || title != "" && check.Output.Title != title {
+		t.Errorf("got check %+v", check)
+	}
+}
+
+// TestDownloads needs a server with too little memory for the file. The kernel then kills a part of git, which git reports like
+// a broken connection.
+func TestDownloads(t *testing.T) {
+	// Without this, the fake GitHub would need the memory too.
+	if output, err := exec.Command("git", "config", "--system", "core.bigFileThreshold", "1m").CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, output)
+	}
+	hub := serveSecrets(t)
+	oneUnit(t, hub)
+
+	t.Log("a commit that needs too much memory")
+	hub.Checkout(t, "large")
+	large := filepath.Join(hub.Work, "large")
+	if err := os.WriteFile(large, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// git reads a file above 512 MiB piece by piece.
+	if err := os.Truncate(large, 500<<20); err != nil {
+		t.Fatal(err)
+	}
+	commit := hub.Push(t)
+	hub.SetPullRequest(1, commit)
+	waitFor(t, "an attempt that counts", func() bool { count, _ := attemptsOf(t, "1"); return count > 0 })
+	hub.Checkout(t, "other")
+	touch(t, hub)
+	other := hub.Push(t)
+	hub.SetPullRequest(2, other)
+	expectCheck(t, hub, other, "")
+	expectCheck(t, hub, commit, "Gave up")
+
+	t.Log("an outage")
+	hub.RefusePacks(http.StatusInternalServerError)
+	hub.Checkout(t, "outage")
+	touch(t, hub)
+	waiting := hub.Push(t)
+	hub.SetPullRequest(3, waiting)
+	// The waits start at the poll interval of 200 ms and double each time, so this is after 6 attempts.
+	waitFor(t, "6 attempts", func() bool { _, wait := attemptsOf(t, "3"); return wait >= 32*200*time.Millisecond })
+	if count, _ := attemptsOf(t, "3"); count > 1 || len(hub.Checks(waiting)) > 0 {
+		t.Errorf("the pull request was blamed for the outage: %d attempts count", count)
+	}
+	hub.RefusePacks(0)
+	expectCheck(t, hub, waiting, "")
+}
+
+// TestFilledVolume needs a small volume for all of the server's data.
+func TestFilledVolume(t *testing.T) {
+	hub := serveSecrets(t)
+	oneUnit(t, hub)
+	hub.Checkout(t, "filling")
+	file, err := os.OpenFile(filepath.Join(hub.Work, "infrastructure", "network", "terragrunt.hcl"), os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = file.WriteString(`
+terraform {
+  before_hook "fill" {
+    commands = ["plan"]
+    execute  = ["sh", "-c", "cat /dev/zero >'${get_terragrunt_dir()}/junk'"]
+  }
+}
+`)
+	if err := errors.Join(err, file.Close()); err != nil {
+		t.Fatal(err)
+	}
+	commit := hub.Push(t)
+	hub.SetPullRequest(1, commit)
+	waitFor(t, "an attempt that counts", func() bool { count, _ := attemptsOf(t, "1"); return count > 0 })
+	hub.Checkout(t, "other")
+	touch(t, hub)
+	other := hub.Push(t)
+	hub.SetPullRequest(2, other)
+	expectCheck(t, hub, other, "")
+	expectCheck(t, hub, commit, "Gave up")
+	hub.Checkout(t, "last")
+	touch(t, hub)
+	last := hub.Push(t)
+	hub.SetPullRequest(3, last)
+	expectCheck(t, hub, last, "")
+}
+
+// TestSmallVolume needs a volume of 64 MiB for all of the server's data.
+func TestSmallVolume(t *testing.T) {
+	hub := serveSecrets(t)
+	// Without a provider, a plan needs hardly any space.
+	for _, dir := range []string{"app", "database", "dns", "network", "secrets"} {
+		if err := os.RemoveAll(filepath.Join(hub.Work, "infrastructure", dir)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	random := func(name string, size int) {
+		data := make([]byte, size)
+		_, _ = rand.Read(data)
+		if err := os.WriteFile(filepath.Join(hub.Work, name), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	random("large", 8<<20)
+	hub.Push(t)
+
+	// Its objects fit, but then main can't be checked out next to them.
+	hub.Checkout(t, "objects")
+	random("infrastructure/larger", 50<<20)
+	objects := hub.Push(t)
+	hub.SetPullRequest(1, objects)
+	waitFor(t, "an attempt that counts", func() bool { count, _ := attemptsOf(t, "1"); return count > 0 })
+
+	// This one prints more than the volume can hold.
+	hub.Checkout(t, "printing")
+	file, err := os.OpenFile(filepath.Join(hub.Work, "infrastructure", "standalone", "terragrunt.hcl"), os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = file.WriteString(`
+terraform {
+  before_hook "print" {
+    commands = ["plan"]
+    execute  = ["sh", "-c", "yes $(printf %01000d 0) | head -c 80000000"]
+  }
+}
+`)
+	if err := errors.Join(err, file.Close()); err != nil {
+		t.Fatal(err)
+	}
+	printing := hub.Push(t)
+	hub.SetPullRequest(2, printing)
+	expectCheck(t, hub, printing, "")
+	var saved struct {
+		LogCut int64 `json:"log_cut"`
+	}
+	record, err := os.ReadFile(onlyRun(t, "pr2", "run.json"))
+	if err := errors.Join(err, json.Unmarshal(record, &saved)); err != nil {
+		t.Fatal(err)
+	}
+	log, err := os.ReadFile(onlyRun(t, "pr2", "private/log.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(log) > 17<<20 || saved.LogCut < 40<<20 || !strings.Contains(string(log), fmt.Sprintf("gruntled cut %d bytes here", saved.LogCut)) {
+		t.Errorf("the log has %d bytes, and %d were cut", len(log), saved.LogCut)
+	}
+
+	expectCheck(t, hub, objects, "Gave up")
+	hub.Checkout(t, "after")
+	touch(t, hub)
+	after := hub.Push(t)
+	hub.SetPullRequest(3, after)
+	expectCheck(t, hub, after, "")
 }

@@ -2,14 +2,19 @@ package git
 
 import (
 	"errors"
+	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/mirceanton/gruntled/internal/disk"
 )
 
 func TestCommit(t *testing.T) {
@@ -110,5 +115,157 @@ func TestLeftover(t *testing.T) {
 		if got := leftover(file); got != want {
 			t.Errorf("%s: got %t, want %t", file, got, want)
 		}
+	}
+}
+
+// A merge can change files that the commit itself doesn't touch.
+func TestCompareMerged(t *testing.T) {
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	dir := t.TempDir()
+	git := func(args ...string) string {
+		t.Helper()
+		output, err := exec.Command("git", append([]string{"-C", dir, "-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "maintenance.auto=false"}, args...)...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, output)
+		}
+		return strings.TrimSpace(string(output))
+	}
+	write := func(name, content string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(dir, name)), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	commit := func() string {
+		t.Helper()
+		git("add", ".")
+		git("commit", "--quiet", "--message", "test")
+		return git("rev-parse", "HEAD")
+	}
+	const text = "one\ntwo\nthree\nfour\nfive\n"
+	git("init", "--quiet", "--initial-branch=main")
+	write("draft.tf", text)
+	write("same", "")
+	write("deleted", "to delete")
+	if err := os.Symlink("odd \n target ", filepath.Join(dir, "link")); err != nil {
+		t.Fatal(err)
+	}
+	commit()
+	git("checkout", "--quiet", "-b", "feature")
+	write("draft.tf", text+"six\n")
+	write("odd \tname\n", "")
+	git("rm", "--quiet", "deleted")
+	if err := os.Symlink("same", filepath.Join(dir, "added")); err != nil {
+		t.Fatal(err)
+	}
+	head := commit()
+	git("checkout", "--quiet", "main")
+	git("mv", "draft.tf", "live.tf")
+	write("only-in-main", "")
+	commit()
+
+	changes, err := CompareMerged(t.Context(), dir, "main", head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []ChangedFile{
+		{Path: "added", Indirect: true}, {Path: "deleted", Deleted: true}, {Path: "live.tf"}, {Path: "odd \tname\n"},
+	}
+	if !slices.Equal(changes.Files, want) {
+		t.Errorf("got %+v, want %+v", changes.Files, want)
+	}
+	if links := map[string]string{"added": "same", "link": "odd \n target "}; !maps.Equal(changes.Links, links) {
+		t.Errorf("got links %q, want %q", changes.Links, links)
+	}
+	if changes, err := CompareMerged(t.Context(), dir, "main", "main"); err != nil || len(changes.Files) > 0 {
+		t.Errorf("without a change: got %v and error %v", changes, err)
+	}
+
+	write("live.tf", "conflict\n")
+	commit()
+	var unusable *UnusableError
+	if _, err := CompareMerged(t.Context(), dir, "main", head); !errors.As(err, &unusable) || !unusable.Conflict {
+		t.Errorf("got error %v, want a conflict", err)
+	}
+}
+
+// bareRepo returns a function that runs git in a new repo with an empty main branch, and one that commits a tree on top of it.
+func bareRepo(t *testing.T) (dir string, git func(stdin string, args ...string) string, commit func(tree string) string) {
+	t.Helper()
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	dir = t.TempDir()
+	git = func(stdin string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", dir, "-c", "user.name=test", "-c", "user.email=test@example.invalid"}, args...)...)
+		cmd.Stdin = strings.NewReader(stdin)
+		output, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, output)
+		}
+		return strings.TrimSpace(string(output))
+	}
+	git("", "init", "--quiet", "--bare", "--initial-branch=main")
+	base := git("", "commit-tree", "-m", "test", git("", "mktree"))
+	git("", "update-ref", "refs/heads/main", base)
+	return dir, git, func(tree string) string { t.Helper(); return git("", "commit-tree", "-m", "test", "-p", base, tree) }
+}
+
+func TestLinksThatCannotBeFollowed(t *testing.T) {
+	dir, git, commit := bareRepo(t)
+	link := func(target, name string) string {
+		return "120000 blob " + git(target, "hash-object", "-w", "--stdin") + "\t" + name + "\n"
+	}
+	longest := strings.Repeat("a", 4096)
+	tree := git(link(longest, "longest")+link(longest+"a", "too-long")+link("a\x00b", "nul")+link("", "empty")+link("a", "one")+link("a", "two"), "mktree")
+	changes, err := CompareMerged(t.Context(), dir, "main", commit(tree))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{"longest": longest, "too-long": "", "nul": "", "empty": "", "one": "a", "two": "a"}
+	if !maps.Equal(changes.Links, want) || changes.Incomplete || len(changes.Files) != len(want) {
+		t.Errorf("got %+v", changes)
+	}
+	// None can be read at all.
+	if changes, err = CompareMerged(t.Context(), dir, "main", commit(git(link(longest+"a", "too-long"), "mktree"))); err != nil || len(changes.Links) != 1 {
+		t.Errorf("got %+v, %v", changes, err)
+	}
+}
+
+// A few objects describe more files than anything could hold, or targets that are long together.
+func TestTooManyFiles(t *testing.T) {
+	old := outputLimit
+	outputLimit = 1 << 20
+	t.Cleanup(func() { outputLimit = old })
+	dir, git, commit := bareRepo(t)
+	object, kind := git("", "hash-object", "-w", "--stdin"), "100644 blob "
+	for range 8 {
+		var entries strings.Builder
+		for n := range 50 {
+			fmt.Fprintf(&entries, "%s%s\t%02d\n", kind, object, n)
+		}
+		object, kind = git(entries.String(), "mktree"), "040000 tree "
+	}
+	var targets strings.Builder
+	for n := range 300 {
+		fmt.Fprintf(&targets, "120000 blob %s\t%03d\n", git(fmt.Sprintf("%04096d", n), "hash-object", "-w", "--stdin"), n)
+	}
+	for name, tree := range map[string]string{"files": object, "targets": git(targets.String(), "mktree")} {
+		began := time.Now()
+		changes, err := CompareMerged(t.Context(), dir, "main", commit(tree))
+		if err != nil || !changes.Incomplete {
+			t.Errorf("%s: got %+v, %v", name, changes, err)
+		}
+		if took := time.Since(began); took > 10*time.Second {
+			t.Errorf("%s: it took %v", name, took)
+		}
+	}
+	free := disk.Free
+	disk.Free = func(string) (uint64, error) { return 100 << 20, nil }
+	t.Cleanup(func() { disk.Free = free })
+	if fits(t.Context(), dir, commit(object)) {
+		t.Error("more files than any disk can hold fit")
 	}
 }

@@ -28,7 +28,7 @@ func (r Retention) of(kind result.Kind) time.Duration {
 type OpenPullRequests struct {
 	Known bool
 	// Commits holds the newest commit of each one, also of those that are never planned. One that changed recently can be
-	// there twice.
+	// there more than once, and so can one whose comment still shows an older commit.
 	Commits []PullRequest
 }
 
@@ -71,7 +71,8 @@ const (
 //   - any apply that never said how it ended. The CLI may be running it, and nothing tells that apart from a killed one.
 //   - any run that can't be read now or is from another version of gruntled, because it may be one of those
 //   - for each open pull request, its last run and the plan of its newest commit, without which the commit would be planned
-//     again. That is also the only plan that can still have to be posted.
+//     again. That is also the only plan that can still have to be posted. The same goes for the commit that its comment shows,
+//     because the comment links to that plan.
 //   - every run of a pull request, if nobody knows which ones are open
 //
 // It needs no free space, and never deletes anything behind a link. After a problem, it still deletes what it can, and it

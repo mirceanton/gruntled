@@ -8,7 +8,7 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 # shellcheck source=test/common.sh
 source "$root/test/common.sh"
-remove_on_exit runner second bound-first bound-second ui level3 rustfs network secrets data image
+remove_on_exit runner second bound-first bound-second ui level3 crashing crashes rustfs network network2 secrets secrets2 data data2 downloads killed network3 secrets3 data3 filled small network4 secrets4 data4 tight tiny network5 secrets5 data5 image
 
 start_rustfs &
 docker build --quiet --tag "${prefix}image" "$root" >/dev/null
@@ -16,24 +16,34 @@ docker build --quiet --tag "${prefix}level3" --target level3 "$root" >/dev/null
 wait $!
 
 # The tests play GitHub, own the secrets and look into the server's volume.
-docker run --detach --init --name "${prefix}level3" --network "${prefix}network" --network-alias github \
-  --tmpfs /small:size=20m --volume "${prefix}secrets:/secrets" --volume "${prefix}data:/data" "${s3_credentials[@]}" \
-  "${prefix}level3" -test.v -test.run '^Test(Serve|FullVolume|FullResults|TimeLimit)$' >/dev/null
-until docker exec "${prefix}level3" test -e /secrets/ready 2>/dev/null; do
-  if [[ $(docker inspect --format '{{.State.Running}}' "${prefix}level3") != true ]]; then
-    docker logs "${prefix}level3" >&2
-    exit 1
-  fi
-  sleep 1
-done
-# start_runner <name>: starts a server on the shared volume.
+# start_tests <name> <number> <tests>: starts some of them. Each number has a volume, secrets and a network of its own.
+start_tests() {
+  docker run --detach --init --name "$prefix$1" --memory 4g --network "${prefix}network$2" --network-alias github \
+    --tmpfs /small:size=20m --volume "${prefix}secrets$2:/secrets" --volume "${prefix}data$2:/data" "${s3_credentials[@]}" \
+    "${prefix}level3" -test.v -test.run "^Test($3)\$" >/dev/null
+  # The server can start once this file is there.
+  wait_for_file "$1" /secrets/ready
+}
+# wait_for_file <name> <path>: waits until the tests in a container have created a file. It fails if they end first.
+wait_for_file() {
+  until docker exec "$prefix$1" test -e "$2" 2>/dev/null; do
+    if [[ $(docker inspect --format '{{.State.Running}}' "$prefix$1") != true ]]; then
+      docker logs "$prefix$1" >&2
+      return 1
+    fi
+    sleep 1
+  done
+}
+start_tests level3 "" 'Serve|FullVolume|FullResults|TimeLimit'
+# start_runner <name> [<number> <option>...]: starts a server for the tests with that number, with more options for Docker.
 start_runner() {
-  docker run --detach --name "$prefix$1" --network "${prefix}network" --network-alias runner --tmpfs /scratch \
+  docker run --detach --name "$prefix$1" --network "${prefix}network${2:-}" --network-alias runner --tmpfs /scratch \
     --health-cmd "gruntled health serve" --health-interval 2s \
-    --volume "${prefix}secrets:/secrets:ro" --volume "${prefix}data:/data" \
+    --volume "${prefix}secrets${2:-}:/secrets:ro" --volume "${prefix}data${2:-}:/data" \
     --env GRUNTLED_REPO=example/infrastructure --env GRUNTLED_GITHUB_APP_ID=12345 \
     --env GRUNTLED_GITHUB_API_URL=http://github:8080 --env GRUNTLED_GIT_URL=http://github:8080/git/example/infrastructure.git \
     --env GRUNTLED_PUBLIC_URL=https://gruntled.example.invalid --env GRUNTLED_POLL_INTERVAL=1s \
+    --env 'GRUNTLED_INFRA_PATHS=root.hcl,modules/**' "${@:3}" \
     "${prefix}image" serve >/dev/null
 }
 # wait_for_log <name> <text> [<times>]: waits until a server has printed something, once or more often.
@@ -114,10 +124,12 @@ if [[ $(docker inspect --format '{{.State.ExitCode}}' "${prefix}runner") != 0 ]]
   echo "FAIL: the server didn't stop normally" >&2
   failed=1
 fi
-if [[ $log != *"posted the check"* ]]; then
-  echo "FAIL: the server's log doesn't mention a check" >&2
-  failed=1
-fi
+for part in check comment; do
+  if [[ $log != *"posted the $part"* ]]; then
+    echo "FAIL: the server's log doesn't mention a $part" >&2
+    failed=1
+  fi
+done
 for private in FAKE-SENSITIVE-MARKER "fails to plan on purpose" terraform_data random_ gruntled-test-fake-secret; do
   if [[ $log$ui_log == *"$private"* ]]; then
     echo "FAIL: a container's log contains '$private'" >&2
@@ -129,6 +141,67 @@ if [[ $failed != 0 ]]; then
   echo "$log" >&2
   exit 1
 fi
+
+# A pull request that crashes the server gets a few attempts, and the others are planned in between. The memory is a small part
+# of what the links in one of them would need.
+docker network create "${prefix}network2" >/dev/null
+docker network connect --alias rustfs "${prefix}network2" "${prefix}rustfs"
+start_tests crashes 2 Attempts
+start_runner crashing 2 --memory 2g --memory-swap 2g --env 'GRUNTLED_INFRA_PATHS=root.hcl,modules/**,shared/**'
+for attempt in {1..5}; do
+  wait_for_file crashes "/data/kill-$attempt"
+  docker kill --signal KILL "${prefix}crashing" >/dev/null
+  docker start "${prefix}crashing" >/dev/null
+done
+docker logs --follow "${prefix}crashes" 2>&1
+if [[ $(docker wait "${prefix}crashes") != 0 || $(docker inspect --format '{{.State.Running}} {{.RestartCount}}' "${prefix}crashing") != "true 0" ]]; then
+  echo "FAIL: a pull request that crashes the server wasn't dealt with:" >&2
+  docker logs "${prefix}crashing" >&2
+  exit 1
+fi
+# It must not try again after a restart either.
+planned=$(docker logs "${prefix}crashing" 2>&1 | grep --count 'msg=planning pr=1 ')
+docker restart "${prefix}crashing" >/dev/null
+wait_for_log crashing "watching pull requests" 7
+sleep 3
+if [[ $planned != 5 || $(docker logs "${prefix}crashing" 2>&1 | grep --count 'msg=planning pr=1 ') != 5 ]]; then
+  echo "FAIL: a pull request that crashes the server didn't get 5 attempts, but $planned" >&2
+  exit 1
+fi
+docker stop "${prefix}crashing" >/dev/null
+
+# expect_tests <name> <server>: waits for the tests in a container. The server must still run, without a restart.
+expect_tests() {
+  docker logs --follow "$prefix$1" 2>&1
+  if [[ $(docker wait "$prefix$1") != 0 || $(docker inspect --format '{{.State.Running}} {{.RestartCount}}' "$prefix$2") != "true 0" ]]; then
+    echo "FAIL: the server '$2' didn't pass the tests '$1':" >&2
+    docker logs "$prefix$2" >&2
+    return 1
+  fi
+  docker stop "$prefix$2" >/dev/null
+}
+# A commit that the server can't download, because the kernel kills git for its memory, and an outage.
+docker network create "${prefix}network3" >/dev/null
+docker network connect --alias rustfs "${prefix}network3" "${prefix}rustfs"
+start_tests downloads 3 Downloads
+start_runner killed 3 --memory 450m --memory-swap 450m --env GRUNTLED_POLL_INTERVAL=200ms
+expect_tests downloads killed
+
+# A pull request that fills the volume with everything on it.
+docker network create "${prefix}network4" >/dev/null
+docker network connect --alias rustfs "${prefix}network4" "${prefix}rustfs"
+docker volume create --opt type=tmpfs --opt device=tmpfs --opt o=size=300m "${prefix}data4" >/dev/null
+start_tests filled 4 FilledVolume
+start_runner small 4 --memory 2g --memory-swap 2g --env GRUNTLED_POLL_INTERVAL=200ms
+expect_tests filled small
+
+# A pull request whose objects leave no space for main, and one that prints without end.
+docker network create "${prefix}network5" >/dev/null
+docker network connect --alias rustfs "${prefix}network5" "${prefix}rustfs"
+docker volume create --opt type=tmpfs --opt device=tmpfs --opt o=size=64m "${prefix}data5" >/dev/null
+start_tests tight 5 SmallVolume
+start_runner tiny 5 --memory 2g --memory-swap 2g --env GRUNTLED_POLL_INTERVAL=200ms
+expect_tests tight tiny
 
 # A server that is killed must not keep the next one from starting.
 docker start "${prefix}runner" >/dev/null

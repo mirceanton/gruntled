@@ -19,7 +19,9 @@ type worker struct {
 	release   chan struct{}
 }
 
-func start(t *testing.T) *worker {
+func start(t *testing.T) *worker { t.Helper(); return startWith(t, nil) }
+
+func startWith(t *testing.T, last func(queue.Item) bool) *worker {
 	t.Helper()
 	w := &worker{release: make(chan struct{})}
 	w.queue = queue.New(func(ctx context.Context, item queue.Item) {
@@ -36,7 +38,7 @@ func start(t *testing.T) *worker {
 		case <-w.release:
 		}
 		w.running--
-	})
+	}, last)
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan struct{})
 	go func() {
@@ -177,7 +179,7 @@ func TestStopping(t *testing.T) {
 			started = append(started, item)
 			<-ctx.Done()
 			<-cleaned
-		})
+		}, nil)
 		q.Add(plan(1, "a"))
 		q.Add(plan(2, "a"))
 		ctx, cancel := context.WithCancel(t.Context())
@@ -195,6 +197,23 @@ func TestStopping(t *testing.T) {
 		synctest.Wait()
 		if !stopped || len(started) != 1 {
 			t.Errorf("stopped: %t, started: %v", stopped, started)
+		}
+	})
+}
+
+// A plan that may crash the server lets every other one go first, but not a drift check.
+func TestLastPlan(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w := startWith(t, func(item queue.Item) bool { return item.PR == 2 })
+		first, suspect := queue.Item{Kind: queue.Plan, PR: 1}, queue.Item{Kind: queue.Plan, PR: 2}
+		later, drift := queue.Item{Kind: queue.Plan, PR: 3}, queue.Item{Kind: queue.Drift}
+		w.add(first, drift, suspect, later)
+		for range 3 {
+			w.release <- struct{}{}
+			synctest.Wait()
+		}
+		if want := []queue.Item{first, later, suspect, drift}; !slices.Equal(w.started, want) {
+			t.Errorf("got %v, want %v", w.started, want)
 		}
 	})
 }

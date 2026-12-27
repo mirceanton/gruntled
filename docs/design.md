@@ -124,11 +124,13 @@ Both containers use the same image.
 /data/results/status.json          what the UI can't learn from runs, see section 6
 /data/work/repo.git                bare clone
 /data/work/apply/                  apply checkout, kept until the run is resolved
-/data/work/plan/                   plan checkout, replaced each run
+/data/work/plan/                   plan checkout, deleted before the next plan
+/data/work/unsaved-state/          state that a plan's hook couldn't save, kept until the operator deletes it
 /data/work/last-problem.txt        details of the server's last problem, private
 /data/work/.gruntled               says that gruntled created the files above and can delete them
 /data/cache/providers              provider cache
 /data/state/runner.lock            locked while a server runs, see "Deployment"
+/data/state/pull-requests.json     which answers open PRs already have, and their attempts, see "Queue" and "Attempts"
 /data/state/last-applied.json      last commit applied successfully
 /data/state/blocked.json           present when applies are blocked
 /scratch/<run-id>/                 saved plans and plan JSON
@@ -136,7 +138,7 @@ Both containers use the same image.
 
 A run also creates `.terragrunt-cache/gruntled-*` in the working directory for downloads, and deletes it like its scratch files.
 It isn't in scratch, because modules and providers can be too large for memory. If the server is killed, it stays in the plan
-checkout until the next plan replaces that. The one of an apply is called `gruntled-apply-*` and stays unless every unit was
+checkout until that is deleted before the next plan, see "Cleaning up" in section 5. The one of an apply is called `gruntled-apply-*` and stays unless every unit was
 applied, see section 5.
 
 The image sets `GRUNTLED_RESULTS_DIR=/data/results` and `GRUNTLED_SCRATCH_DIR=/scratch`. Without them, the CLI saves results
@@ -144,8 +146,8 @@ in `$XDG_STATE_HOME/gruntled`, or `~/.local/state/gruntled`, and uses the system
 owner can read run directories (0700) and their files (0600).
 
 Scratch files are deleted after success, failure and an interrupt (SIGINT, SIGTERM, SIGHUP or SIGQUIT). Nothing can delete them after
-SIGKILL or a power cut. Memory-backed scratch limits that to the life of the container, but on a laptop the plan JSON stays
-on disk until someone deletes it. Terragrunt's environment has credentials, so an apply doesn't write it there, see section 5.
+SIGKILL or a power cut. Memory-backed scratch limits that to the life of the container, and the next server deletes those of
+its PR plans. But on a laptop the plan JSON stays on disk until someone deletes it. Terragrunt's environment has credentials, so an apply doesn't write it there, see section 5.
 
 Mount only `/data/results` into the UI container, read-only. Both containers use the same user, because only the owner can read
 the results. If an init container or a volume subpath is used for the mount, `/data/results` must exist before the UI starts.
@@ -164,7 +166,9 @@ works on a full volume. These always stay:
   period is over, the log says that such runs are kept. A run is damaged, and can be deleted, only if `run.json` or `summary.json`
   is missing, isn't JSON or contradicts something.
 - For each open PR, its last run and the plan of its newest commit. Without that plan, the commit would be planned again. It is
-  also the only one that can still have to be posted, so nothing unposted gets lost while its PR is open.
+  also the only one that can still have to be posted, so nothing unposted gets lost while its PR is open. The plan that the PR's
+  comment links to stays too, which is an older one until the newest commit has a result. A run that only says that gruntled gave
+  up counts as a plan here.
 - Every run of a PR while GitHub can't list the open ones. Other runs are still deleted then.
 - Every run of an open PR if one that could be the plan of its newest commit can't be read.
 
@@ -257,10 +261,10 @@ The interface grows with the features that need it. In full:
 type Forge interface {
     ListPullRequests(ctx context.Context) ([]PullRequest, error)
     BranchHead(ctx context.Context, branch string) (Commit, error)
-    ChangedFiles(ctx context.Context, base, head string) ([]string, error)
     Fetch(ctx context.Context, dir, branch, commit string) error
-    SetCheck(ctx context.Context, commit string, s PublicSummary) error
-    UpsertComment(ctx context.Context, pr int, s PublicSummary) error
+    // posted is false if there was nothing to post, see section 7.
+    SetCheck(ctx context.Context, commit string, s PublicSummary) (posted bool, err error)
+    UpsertComment(ctx context.Context, s PublicSummary) (posted bool, err error)
     UpsertDriftIssue(ctx context.Context, s PublicSummary) error
     CloseDriftIssue(ctx context.Context) error
 }
@@ -273,12 +277,37 @@ type Forge interface {
 | Event | Action |
 |---|---|
 | New commit on a same-repo PR, infrastructure files changed | Queue a plan |
-| New commit on a PR, no infrastructure files changed | Post a passing check: "No infrastructure changes" |
-| PR that targets another branch | Nothing, because merging it changes nothing that is applied. It is planned once it targets `main` |
+| New commit on a same-repo PR, no infrastructure files changed | Post a passing check: "No infrastructure changes" |
+| PR that targets another branch | No plan and no check, because merging it changes nothing that is applied. A comment from when it targeted `main` says so from then on. The PR is planned once it targets `main` |
 | Fork PR | Post a neutral check: "Not planned" |
 | `main` moved, infrastructure files changed since the last successful apply | Queue an apply |
 | Apply schedule | Queue an apply of `main` |
 | Drift schedule | Queue a drift check |
+
+**Infrastructure files** are those that `INFRA_PATHS` names, everything in the working directory and every `.gitattributes`,
+which can change how other files are checked out. If one of them is a symbolic link, what it leads to counts as well, through
+any further links. If git can't tell where a link leads, for example because its target is longer than 4,096 bytes or
+contains a NUL, every file counts. `INFRA_PATHS` has to name everything else in the repo that units read, such as shared
+modules, because a PR that changes only other files passes without a plan. The check says so. In `INFRA_PATHS`, a backslash makes the
+character after it literal, which can't be a comma or a slash.
+
+A PR is compared locally: current `main` with `main` after merging the PR. The PR's own list of files isn't enough, because
+a merge applies its changes to files that `main` has renamed since. GitHub's API also leaves out files after the first 300.
+So the server only knows whether a PR needs a plan once it has fetched the commit. That happens when the PR has its turn in
+the queue. If the comparison fails or takes longer than `RUN_TIMEOUT`, the PR isn't taken for one without infrastructure
+changes.
+
+Like a plan, "No infrastructure changes" is decided once per commit, against `main` as it is then. It isn't decided again when
+`main` moves, for example to use a directory that the PR changes. When open PRs are planned again after an apply, this answer
+has to be worked out again as well.
+
+A PR can be made to need endless time or memory. So git's output about its files is read piece by piece, and only up to 32 MiB.
+Above that, the PR counts as changing infrastructure, and units that it removes may not be named. Large link targets are never
+read. The paths that links lead through may take up about 64 MiB, and above that the PR counts as changing infrastructure too. All of this ends with the time limit, the PR or the server.
+
+A fork's commits are never fetched, so its check says "Not planned" whatever it changes. A check belongs to a commit, not to
+a PR. So a fork PR gets no check of its own if its newest commit is also that of an open same-repo PR, or if the App already
+posted another `gruntled plan` check on it. It could hide a failure, even one of a PR that is closed by now.
 
 Comparing `main` with the *last successful apply*, not the previous commit, means a missed poll or failed apply is never skipped.
 
@@ -304,30 +333,47 @@ When a plan ends with a result, the server polls right away instead of waiting f
 one comes when it would have come anyway. A plan that was cancelled, or an attempt without a result, causes no extra poll: the
 poll that cancelled a plan has already queued what follows, and an attempt that failed has to wait.
 
+The check and the comment are posted separately. If one fails, only that one is tried again. What was posted is on disk, so a
+restart repeats nothing: the run says whether its check was posted, and `pull-requests.json` has the rest, which no run can
+hold. That is what each open PR's comment shows, the checks of PRs without a run, and which commits change no infrastructure
+files, with the settings for which that is true: the branch, the working directory and `INFRA_PATHS`. With other settings, the
+commit is compared again. If that file is lost or can't be read, checks and comments are posted again in place, and every
+commit has its 5 attempts again. The server's log says so, and a file that can't be read is kept as
+`pull-requests.json.damaged`. It also says which PRs have no comment, so that the server looks for one only once.
+
 Results are posted one after another next to polling, so a slow GitHub doesn't delay cancelling. The PRs are listed again
 before each post, and a result whose commit is no longer the PR's newest isn't posted. A commit that is pushed during the
 post itself can't be noticed any more.
 
-A download or post that fails is tried again on its own. The waits belong to one commit of one PR, start at the poll interval
-and double, up to 15 minutes. They don't hold up other PRs: a result that hasn't failed goes before those that have, so at
-most it waits for the request that is under way. A download uses the queue, so one that hangs blocks it until its limit, see
-"Plan" below. If listing the PRs fails while results are being posted, posting stops and the next poll that works finds them
-again. So once the queued plans have failed to download, an outage leaves only polls, less and less often. The waits are kept in memory, but the results are on
-disk, so a restart loses none and tries them right away.
+A download or post that fails is tried again on its own. The waits belong to the plan, the check or the comment of one commit
+of one PR. They start at the poll interval and double, up to 15 minutes. They don't hold up other PRs: a result that hasn't
+failed goes before those that have, so at most it waits for the request that is under way. Answers to forks go last and
+need no list of their own, because anyone can open many such PRs and what they say doesn't become outdated. If GitHub is
+unavailable for one, the rest of them wait for the next poll.
+
+A download uses the queue, so one that hangs blocks it until its limit, see "Plan" below. If listing the PRs fails while
+results are being posted, posting stops and the next poll that works finds them again. So once the queued plans have failed
+to download, an outage leaves only polls, less and less often. The waits are kept in memory, but the results are on disk, so
+a restart loses none and tries them right away. The waits between attempts to plan a commit are on disk too, see "Attempts".
 
 **Time limit.** An attempt that takes longer than `RUN_TIMEOUT` is stopped, so nothing blocks the queue forever. For a plan:
 
 - If Terragrunt was running, the run is recorded as `failed`, not `interrupted`, because an interrupted plan is repeated and
   this one would only take as long again. The check fails like that of any run without units ("The run failed"), and only the
   private log and the server's log name the time limit. The commit isn't planned again. A new commit starts another plan.
-- If the commit was still being fetched or checked out, it counts as one of its 5 attempts, see below.
-- If the server was still checking itself, no PR is to blame, and the next poll tries again.
+- If the commit was still being fetched, compared or checked out, it counts as one of its 5 attempts, see "Attempts".
+- The attempt starts when the commit is about to be fetched. Before that, the server cleans up and checks itself. Each of the
+  two has the same limit for itself, and if it takes longer, no PR is to blame and the next poll tries again.
 - If the plan failed before the limit, the server's check whether it is to blame itself gets the same limit again. Otherwise
   the check could be cut short, and the server would blame itself.
 
 ### Plan
 
-1. Check out the PR **merged into current `main`**, because that is what will be applied. A merge conflict fails the check.
+1. Compare current `main` with the PR merged into it. If no infrastructure file differs, stop here, see "Triggers".
+   Otherwise, check out the PR **merged into current `main`**, because that is what will be applied. A merge conflict fails
+   the check, whichever files it concerns. The server checks itself and reads the secrets before this, see below. If that
+   fails, it still compares each commit once, because a PR without infrastructure changes needs neither. That has the time
+   limit for itself, and is tried again after growing waits if it fails.
    The merge commit exists only locally, so runs and checks name the PR's own commit.
 2. Read the secret files and build the child environment.
 3. Run:
@@ -346,7 +392,8 @@ disk, so a restart loses none and tries them right away.
 6. Save `tofu show -no-color` output for each unit in the private bundle. Run `tofu` itself, because `terragrunt show`
    refuses a plan made with mock outputs. It doesn't read the unit's code, so plan encryption must be set through
    `TF_ENCRYPTION`. If the plan of a unit that succeeded can't be shown, the unit is `unknown`.
-   A unit whose plan isn't full is `unknown` too, see below.
+   A unit whose plan isn't full is `unknown` too, see below. So is one whose readable plan is too long to be saved, see
+   "Private bundle" in section 6, because nobody could review it.
 7. Delete `/scratch/<id>` and the download directory, including after a failure.
 8. Write `summary.json`, then update the check and comment.
 
@@ -363,21 +410,84 @@ some of them:
 - **When a checkout fails**, git's exit code says whether it, or a process it started, was killed. Otherwise the server
   looks for damage in its clone, checks out `main` alone and compares the size of the PR's files with the free space. If
   all of that is fine, the PR is to blame, for example because of a file name that is too long.
-  If `main` alone fails, no PR is to blame, so the commit is tried again for as long as it takes.
+  If `main` alone fails, no PR is to blame, so the commit is tried again for as long as it takes. A volume without enough
+  space for `main` is different, see the next point.
+- **When a volume runs out of space** before Terragrunt runs, the PR's commits may be what fills it, even if only `main`
+  doesn't fit next to them. So the server deletes the clone and the checkout, then downloads and checks out `main` alone. If
+  that works, the attempt counts. If not, the volume is too small for any plan, and no PR is to blame.
+- **When the clone is damaged**, it is deleted and the next attempt downloads it again. Usually a disk or a crash is to blame, so this
+  doesn't count the first time for a commit. If it happens again with that commit, it does.
 - **When a plan doesn't cover every unit**, the server may be to blame if Terragrunt was killed, a volume ran out of space
   during the plan, or the server's check of itself fails now. The same goes if git can't list the checkout's submodules or
   `gruntled` can't be put in place of OpenTofu, because nothing from the PR has run by then. If not, the PR is to blame,
   for example because of a `.terragrunt-excludes` file.
 - If the PR is to blame, the run fails and is posted, and isn't repeated.
 - If the server may be to blame, no run is recorded and the commit is tried again. A PR can cause these problems too, for
-  example with a huge file, so a commit gets 5 attempts. The waits between them start at the poll interval and double, up
-  to 15 minutes. The last attempt counts as the PR's own failure. The attempts are counted in memory.
+  example with a huge file, so it counts as one of the commit's attempts.
 - None of this may ever delete an apply that has started. Its record and its downloads stay, whatever is to blame.
 
 If OpenTofu is killed but Terragrunt isn't, Terragrunt reports a failed unit, and that is the PR's failure.
 
 A fetch stops when nothing arrives for 30 seconds, and in any case after 5 minutes. Before each fetch, the server removes
 what a git that was killed left in its clone, such as lock files. After a failure it replaces a clone that is damaged.
+
+**When a download fails**, git doesn't say reliably why: if the kernel kills a part of it for its memory, that looks like a
+connection that broke. So the server downloads `main` alone, including one commit into an empty repo, because nothing is sent
+for a branch that is up to date. If that works, the commit may be to blame, and the attempt counts. If it fails too, GitHub or
+the server is to blame, and the attempt doesn't count. Rejected credentials and a commit that GitHub doesn't have (yet) never
+count. If an outage ends between the two downloads, an attempt counts by mistake. If one starts there, an attempt that should
+count doesn't. Both are accepted, because the next attempt decides again.
+
+#### Cleaning up
+
+What one PR leaves on a volume must not keep the others from being planned. So before the server checks itself for a plan, and
+right after an attempt during which a volume ran out of space, it deletes what earlier plans left. That includes attempts that
+only compare a commit because the server can't plan. This is never charged to a PR.
+It stops when the plan is cancelled, and goes on later where it stopped.
+
+| What a PR can leave | What happens to it |
+|---|---|
+| The plan checkout, with downloads and whatever a hook wrote there | Deleted |
+| Part of a download, and other files of a git that was killed | Deleted before the next fetch, or with the whole clone |
+| Its commits in the clone | The clone is deleted if its volume has less than 1 MiB left or an attempt ran out of space. The next fetch creates it again |
+| Scratch files of a server that was killed | Deleted if the run is in this server's results. Others can use the same directory |
+| Providers in `/data/cache` | Kept, because all plans share them. The operator has to delete them if they fill the volume, which is safe while nothing runs |
+| Saved runs in `/data/results` | Deleted only once their period is over, see section 4. The operator has to give the volume enough space for them |
+| Files that a hook writes anywhere else | Not known to gruntled, so they are the operator's job |
+
+A plan saves no state, but a hook can apply something. So before an `errored.tfstate` in the plan checkout is deleted, it is
+moved to `/data/work/unsaved-state`, and the server's log says so. One with the same content as a file in the clone came with
+a commit and is just deleted. The directory holds at most 64 MiB, because a PR can write files with this name as well. Any
+more are deleted, which the log says too. Nothing is blocked, and nobody but the operator deletes what is in there.
+
+This finds only files that are still there at the next cleanup. A plan deletes its own download directory when it ends, and an
+`errored.tfstate` that a hook left in there is deleted with it.
+
+#### Attempts
+
+A commit gets at most 5 attempts, so no PR can block the queue or crash the server forever. The number is in
+`pull-requests.json`, which is written before anything of the commit is fetched, compared or checked out, and again when the
+attempt ends. If that can't be written, the attempt doesn't start, and the server's log says so.
+
+| How an attempt ends | Counts |
+|---|---|
+| The server may be to blame, but the PR could be too, see above | Yes |
+| The commit can't be downloaded, but `main` can | Yes |
+| A volume ran out of space, but `main` alone fits | Yes |
+| The clone was damaged, again with this commit | Yes |
+| Never: the server crashed, was killed or ran out of memory | Yes |
+| The PR can't be to blame: the server can't plan anything, GitHub is unavailable, or `main` can't be checked out or doesn't fit on its own | No |
+| The clone was damaged, for the first time with this commit | No |
+| Cancelled, or stopped with the server, even if that happens while the server works out who is to blame | No |
+
+- The waits between attempts start at the poll interval and double, up to 15 minutes. After a crash, the wait starts with
+  the next server, and the commit goes behind all other PRs. So those get their plans between two crashes.
+- After the last attempt, a failed run is saved. The check and the comment only say that gruntled gave up after 5 attempts.
+  Saving and posting that needs nothing from the commit, and it is never tried again, also after a restart.
+- A new commit starts again at 0, and so does a PR that was closed when a poll saw it. The attempts of one PR never affect another.
+- Only the attempts of a PR's last planned commit are known. So going back to an earlier commit after another one was planned
+  starts again at 0 too.
+- A crash says nothing about its reason. So 5 power cuts during the plans of one commit look like a commit that crashes the server.
 
 #### Full coverage
 
@@ -643,6 +753,8 @@ A resource that is forgotten and then created again is high risk because of the 
 - `counts` is left out for a unit that wasn't planned, because zeros would look like no changes.
 - An apply has `planned_counts` instead of `counts`.
 - The run ID is the UTC start time and the kind, plus the PR if there is one. If it is taken, it gets a suffix: `-2`, `-3`.
+- `removed_units` names the units and stacks that a PR deletes, see section 11. It is left out if there are none, and only the
+  plan of a PR can have it.
 - For a PR, `commit` is the PR's newest commit, not the merge that was planned.
 - A CLI run has no `pr`. Its `commit` is the short `HEAD`, read before Terragrunt creates files. It is left out when there
   is no git repo or there are uncommitted changes, including untracked files.
@@ -660,15 +772,33 @@ A resource that is forgotten and then created again is high risk because of the 
 ```
 private/plans/<unit>.txt     tofu show output
 private/errors/<unit>.txt    error text from the report
-private/log.txt              full Terragrunt log
+private/log.txt              Terragrunt log
 ```
+
+A PR can make all of these huge, and they stay for as long as the run. So a plan or drift check saves at most:
+
+| What | Limit | What happens to the rest |
+|---|---|---|
+| Log | 16 MiB | The first and the last 8 MiB stay. A line between them says how much was cut, and so does `log_cut` in `run.json` |
+| Readable plans of all units | 32 MiB | A unit whose plan doesn't fit is `unknown`, so the plan isn't complete. Its error text says why |
+| Error texts | 1 MiB for a unit, 8 MiB for all | The beginning and the end stay, with a line between them |
+
+The limits are far above what a normal plan needs. The log takes no space in scratch: `gruntled` reads
+everything that Terragrunt prints and keeps only the beginning and the end, in memory. So Terragrunt never fails because of
+the limit. The log of an apply is never cut and goes through a file in scratch, because it can contain a printed state. An apply's plans
+and errors aren't cut either. Names and the number of units have no limit. A `summary.json` above 16 MiB is saved
+but not read, so what happened in that run is shown as unknown and never counts as complete.
 
 `tofu show` hides only values marked sensitive. Anything a provider or module failed to mark is visible in the private UI.
 
 ### `run.json`
 
 Holds the run's kind, commit, attempt number, start and end times, status and the lock identity used. A PR run also has
-`pr`, the PR's `title`, `head` with the full hash of the PR's commit, and `posted_at` once GitHub has the result. Plans take no lock, so theirs has no lock identity. An apply's is the `user@host` that OpenTofu writes into its locks. Status is `running`, `succeeded`, `failed`, `interrupted` or `blocked`. A drift check that finds drift has `succeeded`. Files are written to a temporary name and then renamed, so the UI never reads half a file.
+`pr`, the PR's `title`, `head` with the full hash of the PR's commit, and `posted_at` once GitHub has the check. It also has `removed_units`
+like `summary.json`, and `not_planned` with the value `merge_conflict` after one, because a run that fails early has no
+`summary.json`. The other value is `gave_up`, see "Attempts" in section 5. No other kind of run has either of the two.
+
+Plans take no lock, so theirs has no lock identity. An apply's is the `user@host` that OpenTofu writes into its locks. Status is `running`, `succeeded`, `failed`, `interrupted` or `blocked`. A drift check that finds drift has `succeeded`. Files are written to a temporary name and then renamed, so the UI never reads half a file.
 
 A run's directory is created and deleted under a name that starts with `.tmp-` and renamed, so readers find a run with its
 `run.json` or not at all. If gruntled is killed in between, readers ignore what is left, and a later run deletes it once it is an hour old.
@@ -699,7 +829,8 @@ when it lists the PRs again before a post:
 - `pull_requests` is there even if it is empty, because readers must be able to tell none from unknown.
 - `poll_interval` is `GRUNTLED_POLL_INTERVAL` in seconds, rounded up. The UI needs it to tell a slow server from a silent one.
 - `retain_applies` and `retain_runs` are the periods from section 10 in seconds. The UI says how long runs are kept only if it knows both.
-- `skipped` says why a PR is never planned: `fork` or `other_branch`.
+- `skipped` says why a PR isn't planned: `fork`, `other_branch` or `no_infrastructure_changes`. The last one is only about `head`.
+  A merge conflict isn't one of them, because it has a run.
 - `blocked` is there only while applies are blocked, and `next_drift_check` only with a drift schedule. The UI shows both, but
   the server doesn't write them until those features exist.
 - The last apply and the last drift check aren't in it, because the runs themselves say more.
@@ -714,6 +845,7 @@ clean or drifted only if all of this is true:
 - It started when its ID says, didn't end before that, and neither time is in the future. Clocks may differ by 5 minutes.
 - `summary.json` names the same run, kind, PR and commit and has a known schema.
 - Every unit is listed once, says whether it is provisional and has a known status that means success, with counts that fit it.
+- `run.json` and `summary.json` name the same `removed_units`, and neither has a `not_planned`. Only a failed plan of a PR can have one.
 - Counts have every kind of change and no unknown one. A missing number is never zero, and one above
   1,000,000,000 is wrong. A new kind therefore needs a new schema.
 - The result and the risk are the ones that these units lead to. The risk of an apply only has to be a known one.
@@ -736,26 +868,41 @@ then says that nobody knows, whatever the last drift check found. Without the fi
 |---|---|
 | All units planned, no destroys, replaces or forgets | `success` |
 | All units planned, some destroys, replaces or forgets | `neutral` |
-| Any unit failed, blocked or unknown, or a merge conflict | `failure` |
+| Any unit failed, blocked or unknown, a merge conflict, or gruntled gave up | `failure` |
+| No infrastructure changes | `success` |
+| The PR comes from a fork | `neutral` |
 
 `neutral` marks the risk without blocking the merge.
 
-The check is called `gruntled plan`. Its `external_id` is the run ID, so posting a result again updates the check instead
-of adding another. It shows the same table as the comment and links to the run. A run that failed before
-its units were known, such as after a merge conflict, has no `summary.json`. Its check fails without a table, and only the
-private log says why.
+The check is called `gruntled plan`. Its `external_id` is the run ID, or names the PR and the reason if there is no run. So
+posting a result again updates the check instead of adding another. It shows the same table as the comment and links to the
+run. A run that failed before its units were known has no `summary.json`. Its check fails without a table, and only the
+private log says why. After a merge conflict, the check says so, but only the private log names the files.
+
+Each PR has one comment, which shows the result for the commit that it names and is updated in place. It starts with an
+invisible marker, and only a comment that the App itself posted is updated. PRs that aren't planned get no comment, but one
+that already exists is updated, so that it doesn't go on showing a plan that no longer counts. That includes PRs that now
+target another branch, which get no check. If GitHub's answer to an update is lost, the comment counts as unknown and is
+updated again.
+
+Unit names come from directories in the PR, so they are untrusted. They are shown as code, and backticks, pipes and
+characters that can't be printed are replaced by `?`. So a name can't add links, mention anyone or break the table.
 
 Example comment:
 
 ```
-gruntled plan: HIGH risk
+gruntled plan: HIGH risk, not every unit was planned (commit c15c54e)
 
 | Unit                      | Status  | Create | Update | Replace | Destroy | Other |
 |---------------------------|---------|-------:|-------:|--------:|--------:|-------|
 | router-rb5009/firewall    | changes |      1 |      2 |       0 |       1 |       |
 | router-rb5009/dns-server  | failed  |      - |      - |       - |       - |       |
 
-25 units have no changes. Full plan: https://gruntled-mikrotik.example/runs/...
+1 unit removed, resources not destroyed: router-rb5009/old-vlan
+
+25 units have no changes.
+
+Full plan: https://gruntled-mikrotik.example/runs/...
 ```
 
 Applies post a check on the `main` commit. Failed units never include the error text.
@@ -809,8 +956,8 @@ Applies post a check on the `main` commit. Failed units never include the error 
 | All apply attempts fail | Alert once. The next push or schedule tries again |
 | State can't be saved | No retry. Write `blocked.json`, keep the checkout, alert |
 | Lock held by someone else | Counts as a failed attempt, so it retries |
-| GitHub unavailable | Keep the result on disk and post it later, unless the PR has been closed or has a new commit. If PRs can't be listed, polling backs off, up to 15 minutes, until a list works again. A download or post that fails is tried again with growing waits of its own, see section 5, and slows down neither polling nor other PRs. A commit that can't be downloaded counts as GitHub being unavailable, so its PR isn't blamed, unless the download is too slow |
-| Volume full | Start no new runs, and alert through `gruntled_volume_full`. Expired runs are still deleted. The next poll that finds enough space starts runs again. Section 5 says what happens to a plan that was running |
+- `skipped` says why a PR isn't planned: `fork`, `other_branch` or `no_infrastructure_changes`. The last one is only about `head`.
+  A merge conflict isn't one of them, because it has a run.
 
 Default retries are 3 attempts, waiting 1 minute and then 2, doubling up to 15 minutes. A newer push replaces a waiting retry.
 
@@ -878,7 +1025,7 @@ All variables use the `GRUNTLED_` prefix.
 | `GITHUB_APP_ID` | required | ID of the GitHub App. Its key is a secret, see section 8 |
 | `BRANCH` | `main` | Branch to apply, and that PRs must target to be planned. Elsewhere, this document calls it `main` |
 | `WORKING_DIR` | `infrastructure` | Where Terragrunt runs |
-| `INFRA_PATHS` | `root.hcl,infrastructure/**` | Paths that trigger runs |
+| `INFRA_PATHS` | `root.hcl,infrastructure/**` | Paths that trigger runs, separated by commas and relative to the root of the repo. `*` stands for part of a name and `**`, between slashes, for any number of directories. Braces, exclusions with `!` and `[!...]` aren't supported and stop the server at startup. `[^...]` is. `WORKING_DIR` always counts, see section 5 |
 | `POLL_INTERVAL` | `1m` | GitHub polling |
 | `PUBLIC_URL` | required by `serve` | Base URL for links. `ui` answers to this host too, see section 8, and doesn't work under a path |
 | `UI_ADDRESS` | `127.0.0.1:8080`, or `:8080` in the image | Where `gruntled ui` listens |
@@ -961,7 +1108,10 @@ What the pages do where the mocks leave it open, or show something that isn't sa
 - The other change kinds, such as forget and import, are shown when there are any.
 - Where changes are added up and some aren't known, the page says so next to the sum.
 - A text that is missing and one that can't be read are different things, and the page says which it is.
-- A PR that is never planned doesn't need attention, even if it was planned before its target changed.
+- A PR that isn't planned doesn't need attention, even if it was planned before its target changed.
+- A PR without infrastructure changes says so instead of waiting for a plan. A merge conflict needs attention and is called that,
+  but counts as failed in the filter. The same goes for a commit that gruntled gave up on.
+- A PR's plan names the units that the PR removes, because no unit's plan shows them.
 - A PR with a plan that isn't complete needs attention too, because its risk is high.
 - A run that isn't complete also shows the end of its private log.
 - An apply shows the plan from just before it and labels it as that. If a unit couldn't be planned, the page says that what changed
@@ -1000,7 +1150,7 @@ A JavaScript framework such as React or Svelte would add a Node build and a JSON
 
 ### Deleted units
 
-Terragrunt's `run --all` can't see a removed unit, so its resources stay live. When a PR removes a unit, the comment says "unit removed, resources not destroyed". Automatic destruction can be revisited after the repos are restructured.
+Terragrunt's `run --all` can't see a removed unit, so its resources stay live. When a PR removes a unit, the comment and the check say "unit removed, resources not destroyed" and name it. A unit counts as removed when merging the PR deletes its `terragrunt.hcl`, or a stack's `terragrunt.stack.hcl`. So a unit that moves counts too, because its state may stay behind. A unit that only disappears from a stack's file isn't noticed, because no file of its own is deleted. Automatic destruction can be revisited after the repos are restructured.
 
 ### Metrics
 
@@ -1028,7 +1178,8 @@ are left out until it does, because zeros would look as if all were well.
   in the metrics: the UI can't know until another run has started. A run that someone starts with the CLI on the same results
   directory shows the same way until 5 minutes after it has ended.
 - The queue length is the number of commits that wait for a plan to start. Each counts once, also while its download is under way, while it
-  waits for another attempt, and while the server can't plan anything. It is missing until GitHub has listed the PRs. Applies and drift
+  waits for another attempt, and while the server can't plan anything. A commit that gruntled gave up on, that changes no
+  infrastructure files or that is never planned doesn't count, even if saving or posting that has failed so far. It is missing until GitHub has listed the PRs. Applies and drift
   checks have to be added to it once they exist.
 - The times and units come from the results directory, so they survive a restart. A time is 0 if there is none, which is long enough ago
   to raise an alert.
@@ -1190,6 +1341,10 @@ They also run in CI. Level 3 must cover:
 - A container killed mid-apply, and one stopped normally mid-apply.
 - A second container on the same volume, and one that starts after another was killed.
 - A plan that is outdated, and one that never ends.
+- A PR that crashes the server at each attempt, and one with links that would need more memory than the server has.
+- A commit whose download needs more memory than the server has, and an outage of GitHub's downloads.
+- A PR that fills the volume, one that leaves no space for `main`, and one whose log is larger than the volume, while others
+  still get their plans.
 - A failed state save, then `unblock`.
 - A credential replaced while the server is running.
 - A results volume without any space, and old runs that expire with and without GitHub.
