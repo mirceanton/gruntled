@@ -443,10 +443,14 @@ which file. So the stand-in gets the files that the unit reads from `terragrunt 
 to each of them. Those whose outputs aren't the ones that Terragrunt found don't count. If none is left, the unit is refused.
 
 Terragrunt renders such a block as an object that always has the same ten keys, such as `name`, `outputs` and `skip`, even if they
-are null. The stand-in finds it by those, wherever `locals` keep it. An object that lacks one of them is an ordinary setting,
-even if it has a `config_path` and `mock_outputs`. Only an object that someone writes with all ten, a name and the right types
-can't be told from a block, so it is checked like one and can be refused. A block with an `expansion` has other keys, and only
-matters if `locals` keep its whole configuration, because it has no outputs itself.
+are null. The stand-in finds it by those, under whatever name `locals` keep it, as long as no key is missing. An object that lacks
+one of them is taken for an ordinary setting, even if it has a `config_path` and `mock_outputs`. It could also be a changed copy
+of a block, see the limits below. Only an object that someone writes with all ten, a name and the right types can't be told from
+a block, so it is checked like one and can be refused.
+
+A block with an `expansion` has other keys and no outputs, but the `inputs` of its configuration can have some of its mocks. The
+stand-in finds it only if `locals` keep the whole configuration with all of its keys, see the limits below. If they keep nothing but
+the block, no mock can get through.
 
 A project keeps working if its real outputs exist, even if it never sets `mock_outputs_allowed_terraform_commands`. Leaving
 `apply` out of that list avoids the refusal, except for a block with `enabled = false`, where Terragrunt ignores the list. Such a block must be enabled or lose its mocks. The check
@@ -457,10 +461,15 @@ looks at what Terragrunt fills in, not at what the unit does with it, so it also
 
 It can't see these:
 
-- Mocks of a configuration that is read with `read_terragrunt_config` anywhere but in the unit's own `locals`, or of which
-  the `locals` keep only a part, such as its `inputs` or a single output.
+- Mocks of a configuration that is read with `read_terragrunt_config` anywhere but in the unit's own `locals`.
+- Mocks of a configuration of which the `locals` keep only a part, such as its `inputs`, or a block's `outputs` or a single one.
+- Mocks in a changed copy: a block or configuration that lost or renamed keys, for example those that are null, or that is kept as
+  text, for example with `jsonencode`.
 - A configuration whose mocks depend on `get_terraform_command()`, because that is `render` during the check.
 - What a hook applies by itself, or a made-up value that isn't in `mock_outputs`, such as the default of `try`.
+
+For parts and changed copies, a list in `mock_outputs_allowed_terraform_commands` that isn't empty and lacks `apply` still helps,
+because Terragrunt itself then fills in no mocks during an apply. The exception is again a block with `enabled = false`.
 
 Plans don't lock, so they can't leave a stale lock behind. After an apply changes `main`, open PRs are planned again.
 

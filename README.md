@@ -149,6 +149,10 @@ which applies the rest. The counts are labelled "planned", because they come fro
   is missing, or because of `skip_outputs` or `enabled = false`. That is so even if the unit doesn't use the value. If it needs
   none, leave `apply` out of `mock_outputs_allowed_terraform_commands` or remove the mocks, for example with
   `try(dependency.x.outputs.y, null)`. With `enabled = false` Terragrunt ignores that list, so enable the block or remove its mocks. Mocks aren't allowed at all for an apply in a `dependency` with an `expansion` block.
+- **Mock values that `gruntled` can't see:** if a unit's `locals` keep only a part of a configuration that they read, such as
+  `read_terragrunt_config(...).inputs` or a block's `.outputs`, its mocks can be applied unnoticed. Keep the whole configuration or
+  block, unchanged, or set the block's `mock_outputs_allowed_terraform_commands` to a list without `apply`, such as `["plan"]`. An
+  empty list allows every command, and with `enabled = false` no list helps.
 
 ## Private UI
 
