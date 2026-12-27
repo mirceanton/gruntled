@@ -1,0 +1,95 @@
+
+OpenTofu used the selected providers to generate the following execution
+plan. Resource actions are indicated with the following symbols:
+  + create
+  ~ update in-place (current -> planned)
+  - destroy
+-/+ destroy and then create replacement
+ <= read (data resources)
+  . forget
+
+OpenTofu will perform the following actions:
+
+  # module.a.terraform_data.forgotten will be removed from the OpenTofu state but will not be destroyed
+  . resource "terraform_data" "forgotten" {
+    id     = "094e5ad0-d5e2-9c60-9113-a3a0fc7955af"
+    input  = "a"
+    output = "a"
+}
+
+  # module.a.terraform_data.gone will be destroyed
+  # (because terraform_data.gone is not in configuration)
+  - resource "terraform_data" "gone" {
+      - id     = "cdedf1a0-b8e8-7a6d-fb0a-2e34dd785566" -> null
+      - input  = "a" -> null
+      - output = "a" -> null
+    }
+
+  # module.a.terraform_data.old has moved to module.a.terraform_data.moved
+    resource "terraform_data" "moved" {
+        id     = "d6a59be5-4e85-ed0c-aef1-9f9eaf3d1c21"
+        # (2 unchanged attributes hidden)
+    }
+
+  # module.a.terraform_data.new will be created
+  + resource "terraform_data" "new" {
+      + id     = (known after apply)
+      + input  = "a"
+      + output = (known after apply)
+    }
+
+  # module.a.terraform_data.replaced must be replaced
+-/+ resource "terraform_data" "replaced" {
+      ~ id               = "4d919a7e-e3f6-d35e-ba9b-d48559939660" -> (known after apply)
+      ~ triggers_replace = "1" -> "2"
+    }
+
+  # module.a.terraform_data.tainted is tainted, so it must be replaced
+-/+ resource "terraform_data" "tainted" {
+      ~ id     = "8be32e99-3e8d-009e-abba-e2c1035110d5" -> (known after apply)
+      ~ output = "a" -> (known after apply)
+        # (1 unchanged attribute hidden)
+    }
+
+  # module.a.terraform_data.updated will be updated in-place
+  ~ resource "terraform_data" "updated" {
+        id     = "badebe55-cc6a-4470-e81c-420abef205f4"
+      ~ input  = "1" -> "2"
+      ~ output = "1" -> (known after apply)
+    }
+
+  # module.b.data.external.read will be read during apply
+  # (config refers to values not yet known)
+ <= data "external" "read" {
+      + id      = (known after apply)
+      + program = [
+          + "echo",
+          + (known after apply),
+        ]
+      + result  = (known after apply)
+    }
+
+  # module.b.terraform_data.imported will be updated in-place
+  # (imported from "some-id")
+  ~ resource "terraform_data" "imported" {
+        id     = "some-id"
+      + input  = "a"
+      + output = (known after apply)
+    }
+
+  # module.b.terraform_data.updated will be updated in-place
+  ~ resource "terraform_data" "updated" {
+        id     = "653d7f4d-112c-f379-9512-194237374e11"
+      ~ input  = "1" -> "2"
+      ~ output = "1" -> (known after apply)
+    }
+
+Plan: 1 to import, 3 to add, 3 to change, 3 to destroy, 1 to forget.
+
+Changes to Outputs:
+  ~ o = {
+      ~ first  = "1" -> "2"
+      ~ nested = {
+          ~ second = "1" -> "2"
+        }
+    }

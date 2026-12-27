@@ -72,26 +72,44 @@ func Start(root string, kind result.Kind, commit string, pr *PullRequest, now ti
 	} else {
 		base += fmt.Sprintf("-pr%d", pr.Number)
 	}
+	deleteLeftovers(runs)
+	temporary, err := os.MkdirTemp(runs, temporaryPrefix)
+	if err != nil {
+		return nil, err
+	}
+	run := &Run{record: record{
+		Kind: kind, Commit: commit, PR: pr.Number, Head: pr.Head, Attempt: 1, Status: Running, StartedAt: now,
+	}}
 	id := base
 	for n := 2; ; n++ {
-		err := os.Mkdir(filepath.Join(runs, id), 0o700)
+		run.ID, run.Dir, run.record.RunID = id, filepath.Join(runs, id), id
+		if err = saveJSON(temporary, "run.json", run.record); err == nil {
+			// It fails if the ID is taken, because no run's directory is empty.
+			err = os.Rename(temporary, run.Dir)
+		}
 		if err == nil {
-			break
+			return run, nil
 		}
 		if !errors.Is(err, fs.ErrExist) {
-			return nil, err
+			return nil, errors.Join(err, os.RemoveAll(temporary))
 		}
 		id = fmt.Sprintf("%s-%d", base, n)
 	}
-	run := &Run{
-		ID:  id,
-		Dir: filepath.Join(runs, id),
-		record: record{
-			RunID: id, Kind: kind, Commit: commit, PR: pr.Number, Head: pr.Head,
-			Attempt: 1, Status: Running, StartedAt: now,
-		},
+}
+
+// temporaryPrefix starts the names of runs that are being created or deleted. No reader takes them for a run, so a run
+// appears with its record and disappears as a whole, even if gruntled is killed in between.
+const temporaryPrefix = ".tmp-"
+
+// deleteLeftovers deletes what a killed process left behind. Another process could still use anything newer.
+func deleteLeftovers(runs string) {
+	leftovers, _ := filepath.Glob(filepath.Join(runs, temporaryPrefix+"*"))
+	for _, dir := range leftovers {
+		if info, err := os.Stat(dir); err == nil && time.Since(info.ModTime()) > time.Hour {
+			// The next run tries again.
+			_ = os.RemoveAll(dir)
+		}
 	}
-	return run, run.saveJSON("run.json", run.record)
 }
 
 // Finish records how the run ended. Call it after saving everything else.
@@ -130,12 +148,19 @@ func FindPlan(root string, pr PullRequest) (*Run, error) {
 }
 
 // Discard deletes a run that hasn't finished, as if it had never started.
-func (r *Run) Discard() error { return os.RemoveAll(r.Dir) }
+func (r *Run) Discard() error {
+	temporary, err := os.MkdirTemp(filepath.Dir(r.Dir), temporaryPrefix)
+	if err != nil {
+		return err
+	}
+	return errors.Join(os.Rename(r.Dir, filepath.Join(temporary, r.ID)), os.RemoveAll(temporary))
+}
 
-// SetTitle records the title of the run's pull request, for readers of the run.
-func (r *Run) SetTitle(title string) error {
+// SetTitle records the title of the run's pull request, for readers of the run. If it can't be saved now, Finish tries
+// again, because a missing title is no reason to give up a run.
+func (r *Run) SetTitle(title string) {
 	r.record.Title = title
-	return r.saveJSON("run.json", r.record)
+	_ = r.saveJSON("run.json", r.record)
 }
 
 // Commit returns the short hash of the run's commit, or nothing if no commit matches.

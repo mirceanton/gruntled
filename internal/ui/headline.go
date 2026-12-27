@@ -107,9 +107,9 @@ func (v *view) incomplete(run *store.SavedRun) string {
 	case len(run.Units) == 0 && run.Problem != "":
 		return "Its saved files can’t be relied on either: " + oneLine(run.Problem) + "."
 	case len(run.Units) == 0:
-		return "It failed before its units were known. Its log says why."
+		return "Nothing is known about its units. Its log may say why."
 	case len(parts) == 0:
-		return "Its log says why."
+		return "Its log may say why."
 	}
 	return upperFirst(join(parts)) + "."
 }
@@ -175,8 +175,12 @@ func (v *view) headline(run *store.SavedRun) statusCard {
 	case store.Applied:
 		card.Tone, card.Icon, card.Title = "ok", "circle-check", "Applied to "+amount(len(run.Units), "unit")
 		card.Text = "Every unit was applied, " + at.sentence() + "."
-		if all, _ := sum(run.Units); all != (result.Counts{}) {
+		all, missing := sum(run.Units)
+		if all != (result.Counts{}) {
 			card.Text += " The plan just before had " + toDo(all) + "."
+		}
+		if missing > 0 {
+			card.Text += " What changed in " + amount(missing, "unit") + " isn’t known."
 		}
 	default:
 		failed := withStatus(run, result.Failed)

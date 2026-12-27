@@ -5,6 +5,7 @@ import (
 	"iter"
 	"path"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -106,6 +107,32 @@ func fit(text string, style func(string) line, most int) (lines []line, size int
 	return lines, size, whole
 }
 
+// fitEnd is like fit, but keeps the end of the text. It works through all of it, so the text itself must be small enough.
+func fitEnd(text string, style func(string) line, most int) (lines []line, whole bool) {
+	size := 0
+	for _, text := range slices.Backward(slices.Collect(linesOf(text))) {
+		size += lineHTML
+		start := len(text)
+		for start > 0 {
+			r, length := utf8.DecodeLastRuneInString(text[:start])
+			if size += htmlSize(r); size > most {
+				break
+			}
+			start -= length
+		}
+		if size > most {
+			if start < len(text) {
+				lines = append(lines, style(text[start:]))
+			}
+			slices.Reverse(lines)
+			return lines, false
+		}
+		lines = append(lines, style(text))
+	}
+	slices.Reverse(lines)
+	return lines, true
+}
+
 // htmlSize returns how many bytes html/template writes for a character.
 func htmlSize(r rune) int {
 	switch r {
@@ -143,7 +170,10 @@ func blank(l line) line {
 	return l
 }
 
-var resourceHeader = regexp.MustCompile(`^  # (.+?) (will be created|will be destroyed|must be replaced|will be replaced|is tainted, so must be replaced|will be updated in-place|will no longer be managed)\b`)
+// resourceHeader has the wording of OpenTofu 1.13.2. It covers the whole line, because the keys in an address can contain
+// anything.
+var resourceHeader = regexp.MustCompile(`^  # (.+?) (will be created|will be destroyed|must be replaced|will be replaced, as requested|` +
+	`will be replaced due to changes in replace_triggered_by|is tainted, so it must be replaced|will be updated in-place|will be removed from the OpenTofu state but will not be destroyed)$`)
 
 // highlights shortens a plan to the addresses of its resources and the attributes that are updated or force a replacement.
 // With risky, it leaves out resources that are only created or updated. It is a preview: the counts next to it come from
@@ -160,7 +190,7 @@ func highlights(plan string, risky bool) []line {
 				inside = "-"
 			case "will be updated in-place":
 				inside = "~"
-			case "will no longer be managed":
+			case "will be removed from the OpenTofu state but will not be destroyed":
 				inside = "."
 			default:
 				inside = "-/+"
@@ -172,8 +202,13 @@ func highlights(plan string, risky bool) []line {
 			lines = append(lines, planLine(fmt.Sprintf("%3s %s", inside, found[1])))
 			continue
 		}
-		if strings.HasPrefix(text, "  # ") {
-			// Another kind of resource change, or the rest of a header.
+		if strings.HasPrefix(text, "  # (") {
+			// The rest of a header.
+			continue
+		}
+		if first, _ := utf8.DecodeRuneInString(text); strings.HasPrefix(text, "  # ") || unicode.IsLetter(first) {
+			// Another kind of resource change, or something else, such as the outputs. What follows belongs to that.
+			inside = ""
 			continue
 		}
 		attribute := strings.HasPrefix(text, "      ") && !strings.HasPrefix(text, "       ") && changeSign.MatchString(text)

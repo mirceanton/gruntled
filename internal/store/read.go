@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/mirceanton/gruntled/internal/result"
@@ -137,15 +138,23 @@ func newerFirst(a, b runID) int {
 // has been deleted since is left out.
 type Runs struct {
 	root string
+	now  func() time.Time
 	// ids has the newest run first.
 	ids  []runID
 	read map[string]*SavedRun
-	err  error
+	// unreadable is the ID of the first run that couldn't be read.
+	unreadable string
 }
 
-// OpenRuns looks up which runs there are under root.
-func OpenRuns(root string) (*Runs, error) {
-	runs := &Runs{root: root, read: make(map[string]*SavedRun)}
+// clockSkew is how much the clocks of the server and the reader may differ, and how far a clock may be set back during a run.
+const clockSkew = 5 * time.Minute
+
+// InFuture reports whether something can't have been saved yet, so that nothing that was saved with it can be believed.
+func InFuture(t, now time.Time) bool { return t.Sub(now) > clockSkew }
+
+// OpenRuns looks up which runs there are under root. now is only called while runs are read.
+func OpenRuns(root string, now func() time.Time) (*Runs, error) {
+	runs := &Runs{root: root, now: now, read: make(map[string]*SavedRun)}
 	entries, err := os.ReadDir(filepath.Join(root, "runs"))
 	if errors.Is(err, fs.ErrNotExist) {
 		// Nothing has run yet, unless the results directory itself is missing.
@@ -167,9 +176,9 @@ func OpenRuns(root string) (*Runs, error) {
 // Len returns how many runs there are.
 func (r *Runs) Len() int { return len(r.ids) }
 
-// Err returns the first error that kept a run from being read, except that it was deleted. Files that can't be used aren't
-// an error, see SavedRun.Problem.
-func (r *Runs) Err() error { return r.err }
+// Unreadable returns the ID of the first run that couldn't be read at all, or nothing. Deleted runs don't count, and
+// neither do files that can't be used, see SavedRun.Problem.
+func (r *Runs) Unreadable() string { return r.unreadable }
 
 // Newest returns the newest runs, newest first.
 func (r *Runs) Newest(most int) []*SavedRun {
@@ -193,8 +202,8 @@ func (r *Runs) Of(pr int, kinds ...result.Kind) iter.Seq[*SavedRun] {
 			}
 			run, err := r.get(id)
 			if err != nil {
-				if r.err == nil && !errors.Is(err, fs.ErrNotExist) {
-					r.err = err
+				if r.unreadable == "" && !errors.Is(err, fs.ErrNotExist) {
+					r.unreadable = id.name
 				}
 				continue
 			}
@@ -218,7 +227,7 @@ func (r *Runs) get(id runID) (*SavedRun, error) {
 	if run := r.read[id.name]; run != nil {
 		return run, nil
 	}
-	run, err := readRun(filepath.Join(r.root, "runs", id.name), id)
+	run, err := readRun(filepath.Join(r.root, "runs", id.name), id, r.now)
 	if err != nil {
 		return nil, err
 	}
@@ -229,7 +238,7 @@ func (r *Runs) get(id runID) (*SavedRun, error) {
 	return run, nil
 }
 
-func readRun(dir string, id runID) (*SavedRun, error) {
+func readRun(dir string, id runID, now func() time.Time) (*SavedRun, error) {
 	run := &SavedRun{ID: id.name, Kind: id.kind, PR: id.pr, StartedAt: id.startedAt, outcome: Unknown, dir: dir}
 	if info, err := os.Lstat(dir); err != nil {
 		return nil, err
@@ -237,7 +246,7 @@ func readRun(dir string, id runID) (*SavedRun, error) {
 		return nil, fs.ErrNotExist
 	}
 	// The record comes first, because it says that the run is over only once everything else has been saved.
-	status, err := run.readRecord()
+	status, err := run.readRecord(now())
 	if err == nil && status != Running {
 		err = run.readSummary(status == Succeeded)
 	}
@@ -258,7 +267,7 @@ func (r *SavedRun) Exists() bool {
 }
 
 // readRecord reads run.json. The outcome of a run that succeeded stays unknown until readSummary has confirmed it.
-func (r *SavedRun) readRecord() (Status, error) {
+func (r *SavedRun) readRecord(now time.Time) (Status, error) {
 	var saved record
 	if err := readJSON(r.dir, "run.json", &saved); err != nil {
 		return "", err
@@ -270,11 +279,15 @@ func (r *SavedRun) readRecord() (Status, error) {
 		return "", errors.New("run.json belongs to another run")
 	}
 	r.Title, r.Commit, r.Head, r.Attempt, r.EndedAt = saved.Title, saved.Commit, saved.Head, saved.Attempt, saved.EndedAt
-	if !saved.StartedAt.IsZero() {
-		r.StartedAt = saved.StartedAt
-	}
-	if r.PR != 0 && r.Head == "" {
+	if r.PR != 0 && (r.Commit == "" || !strings.HasPrefix(r.Head, r.Commit)) {
+		// It could be the plan of any commit.
+		r.Head, r.Commit = "", ""
 		return "", errors.New("run.json doesn't say which commit of the pull request was planned")
+	}
+	if !saved.StartedAt.Equal(r.StartedAt) || InFuture(r.StartedAt, now) ||
+		r.EndedAt != nil && (InFuture(*r.EndedAt, now) || InFuture(r.StartedAt, *r.EndedAt)) {
+		r.EndedAt = nil
+		return "", errors.New("run.json has times that can't be right")
 	}
 	switch saved.Status {
 	case Running:

@@ -1,7 +1,9 @@
 package ui
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"slices"
 	"strings"
 
@@ -54,7 +56,7 @@ func (v *view) run(run *store.SavedRun) runBody {
 	if apply {
 		body.PlansTitle = "What happened"
 	}
-	if all, complete := sum(run.Units); complete && run.Outcome().Successful() && !apply && all != (result.Counts{}) {
+	if all, missing := sum(run.Units); missing == 0 && len(run.Units) > 0 && run.Outcome().Successful() && !apply && all != (result.Counts{}) {
 		for i, kind := range all.Each() {
 			// The first four are always shown, and the others are rare.
 			if kind.Count > 0 || i < 4 {
@@ -75,7 +77,7 @@ func (v *view) run(run *store.SavedRun) runBody {
 			same = append(same, unit)
 			continue
 		}
-		if _, _, err := run.ErrorText(unit.Name, 0); unit.Status == result.Blocked && err != nil {
+		if _, _, err := run.ErrorText(unit.Name, 0); unit.Status == result.Blocked && errors.Is(err, fs.ErrNotExist) {
 			blocked = append(blocked, unit)
 			continue
 		}
@@ -153,8 +155,17 @@ func (v *view) unit(run *store.SavedRun, unit store.SavedUnit) plan {
 	if unit.Provisional {
 		block.Notes = append(block.Notes, "Provisional: a unit that this one depends on also changes in this run, so this plan may differ once that is applied.")
 	}
+	// It returns false if there is nothing to show, and says so itself if there is something that can't be read.
 	add := func(what string, read func(string, int) (string, bool, error), style func(string) line) (found bool) {
 		text, cut, err := read(unit.Name, mostText)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			note := "The " + what + " of this unit can’t be read"
+			if planned && !bad {
+				note += ", so only its counts are known"
+			}
+			block.Notes = append(block.Notes, note+".")
+			return true
+		}
 		if err != nil || strings.TrimSpace(text) == "" && !cut {
 			return false
 		}
@@ -171,12 +182,13 @@ func (v *view) unit(run *store.SavedRun, unit store.SavedUnit) plan {
 	if bad && !add("error", run.ErrorText, errorLine) {
 		block.Notes = append(block.Notes, "There is no error text for this unit. The log below may say why.")
 	}
+	texts := len(block.Texts)
 	if add("plan", run.PlanText, planLine) {
-		if bad {
+		if bad && len(block.Texts) > texts {
 			block.Notes = append(block.Notes, "The plan of this unit follows. It may be incomplete, and nothing says that it was applied.")
 		}
 	} else if planned && !bad {
-		block.Notes = append(block.Notes, "The text of this plan is missing or can’t be read, so only its counts are known.")
+		block.Notes = append(block.Notes, "The text of this plan is missing, so only its counts are known.")
 	}
 	return block
 }
@@ -184,13 +196,20 @@ func (v *view) unit(run *store.SavedRun, unit store.SavedUnit) plan {
 func (v *view) log(run *store.SavedRun) *plan {
 	block := &plan{Name: "What Terragrunt and OpenTofu printed"}
 	text, cut, err := run.LogEnd(mostLog)
-	if err != nil || strings.TrimSpace(text) == "" {
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
 		block.Notes = []string{"No log was saved."}
 		return block
+	case err != nil:
+		block.Notes = []string{"The log can’t be read."}
+		return block
+	case strings.TrimSpace(text) == "" && !cut:
+		block.Notes = []string{"The log is empty."}
+		return block
 	}
-	lines, _, whole := fit(text, errorLine, mostLogHTML)
+	lines, whole := fitEnd(text, errorLine, mostLogHTML)
 	if cut || !whole {
-		block.Notes = []string{"Only a part is shown. The whole log is in the run’s directory, " + run.ID + "."}
+		block.Notes = []string{"Only the end is shown. The whole log is in the run’s directory, " + run.ID + "."}
 	}
 	block.Texts = []code{{"Log", lines}}
 	return block

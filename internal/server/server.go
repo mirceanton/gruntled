@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -129,7 +130,9 @@ func (s *server) poll(ctx context.Context) (available bool) {
 
 // saveStatus saves what the private UI can't know otherwise, because it has no access to GitHub.
 func (s *server) saveStatus(open []forge.PullRequest) {
-	status := store.ServerStatus{Repo: s.config.github.Repo, Branch: s.config.branch, PolledAt: time.Now()}
+	status := store.ServerStatus{Repo: s.config.github.Repo, Branch: s.config.branch, PolledAt: time.Now(),
+		// Rounded up, so that a short interval doesn't look like an unknown one.
+		PollInterval: int64(math.Ceil(s.config.pollInterval.Seconds()))}
 	for _, pr := range open {
 		saved := store.OpenPullRequest{Number: pr.Number, Title: pr.Title, Head: pr.Head}
 		switch {
@@ -145,7 +148,8 @@ func (s *server) saveStatus(open []forge.PullRequest) {
 	}
 }
 
-// title returns the title of a pull request at the last poll, or nothing if saveStatus couldn't save it.
+// title returns the title of a pull request that saveStatus saved last. If it couldn't save the last poll, that is an older
+// title or nothing, which is good enough for something that only readers see.
 func (s *server) title(number int) string {
 	status, err := store.ReadServerStatus(s.config.run.Results)
 	if err != nil || status == nil {

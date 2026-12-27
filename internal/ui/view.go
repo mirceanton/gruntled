@@ -12,8 +12,8 @@ import (
 )
 
 const (
-	// contactLost is longer than the server ever waits between polls by default. During a run it may not poll at all, and
-	// contactLostInRun is longer than runs usually take.
+	// contactLost is how much longer than its poll interval the server may be silent. It waits up to 15 minutes while GitHub
+	// is unavailable. During a run it may not poll at all, and contactLostInRun is longer than runs usually take.
 	contactLost      = 20 * time.Minute
 	contactLostInRun = time.Hour
 	// Texts can be of any size, and a page must fit in memory. mostText is how much of one file is read, and pageText is
@@ -146,7 +146,7 @@ func (v *view) activity() (text, tone string) {
 	}
 	polled := v.moment(v.server.PolledAt)
 	switch {
-	case v.now.Sub(polled.Time) > limit:
+	case v.now.Sub(polled.Time)-time.Duration(v.server.PollInterval)*time.Second > limit:
 		return "No news from the server. It last checked GitHub " + polled.ago(), "warn"
 	case v.server.Blocked != nil:
 		text, tone = "Applies blocked. ", "quiet"
@@ -210,22 +210,35 @@ func plannedCounts(unit store.SavedUnit) *result.Counts {
 	return cmp.Or(unit.Counts, unit.PlannedCounts)
 }
 
-// sum adds up the changes of some units. complete is false if those of any unit aren't known.
-func sum(units []store.SavedUnit) (all result.Counts, complete bool) {
-	complete = len(units) > 0
+// sum adds up the changes of some units. missing is how many units it leaves out, because their changes aren't known.
+func sum(units []store.SavedUnit) (all result.Counts, missing int) {
 	for _, unit := range units {
-		c := plannedCounts(unit)
-		if c == nil {
-			complete = false
-			continue
+		if c := plannedCounts(unit); c != nil {
+			all = all.Plus(*c)
+		} else {
+			missing++
 		}
-		all = all.Plus(*c)
 	}
-	return all, complete
+	return all, missing
 }
 
+// countBadges adds up the changes of some units, and says so if some aren't known.
 func countBadges(units ...store.SavedUnit) changes {
-	all, complete := sum(units)
+	all, missing := sum(units)
+	return badgesOf(all, missing == 0 && len(units) > 0)
+}
+
+// runBadges is like countBadges for a whole run. A run that nobody can rely on may have more units than it says.
+func runBadges(run *store.SavedRun) changes {
+	all, missing := sum(run.Units)
+	c := badgesOf(all, missing == 0 && len(run.Units) > 0 && run.Outcome() != store.Unknown)
+	if !run.Outcome().Successful() {
+		c.Instead = "Changes not known"
+	}
+	return c
+}
+
+func badgesOf(all result.Counts, complete bool) changes {
 	c := changes{Instead: "No changes"}
 	for _, kind := range all.Each() {
 		if kind.Count > 0 {
@@ -234,6 +247,9 @@ func countBadges(units ...store.SavedUnit) changes {
 	}
 	if !complete {
 		c.Instead = "Changes not known"
+		if len(c.Badges) > 0 {
+			c.Badges = append(c.Badges, badge{Text: "rest not known", Tone: "quiet"})
+		}
 	}
 	return c
 }
@@ -241,12 +257,8 @@ func countBadges(units ...store.SavedUnit) changes {
 func (v *view) row(run *store.SavedRun) row {
 	r := row{
 		Icon: kindIcon(run), Title: v.commitText(run), Sub: kindName(run), Href: "/runs/" + run.ID,
-		Result: resultBadge(run), Changes: countBadges(run.Units...), When: v.moment(run.StartedAt),
+		Result: resultBadge(run), Changes: runBadges(run), When: v.moment(run.StartedAt),
 		Kind: kindName(run), Outcome: string(run.Outcome()),
-	}
-	if !run.Outcome().Successful() {
-		// Nobody knows what the units that are missing from the counts would have added.
-		r.Changes.Instead = "Changes not known"
 	}
 	if run.PR != 0 {
 		r.Title = strings.TrimSpace(fmt.Sprintf("#%d %s", run.PR, v.title(run)))

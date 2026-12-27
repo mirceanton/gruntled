@@ -5,11 +5,14 @@ import (
 	"html"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -166,7 +169,49 @@ func TestRunShowsErrors(t *testing.T) {
 func TestRunWithoutUnitsShowsItsLog(t *testing.T) {
 	r := newResults(t)
 	id := r.save(t, savedRun{kind: "plan", status: "failed", pr: 3, title: "Conflict", head: "a", commit: "a", start: at(26, 9, 0), log: "CONFLICT in \x1b[31mmain.tf\x1b[0m\n"})
-	inOrder(t, r.get(t, "/runs/"+id, 200), "The plan failed: It failed before its units were known. Its log says why.", "CONFLICT in main.tf")
+	inOrder(t, r.get(t, "/runs/"+id, 200), "The plan failed: Nothing is known about its units. Its log may say why.", "CONFLICT in main.tf")
+}
+
+// What can't be read isn't missing, because someone could still look at it.
+func TestFilesThatCannotBeRead(t *testing.T) {
+	r := newResults(t)
+	id := r.save(t, savedRun{kind: "plan", status: "failed", start: at(26, 9, 0), units: []unit{
+		{name: "a", status: "failed"}, {name: "b", status: "blocked"}, {name: "c", status: "changes", counts: counts{"create": 1}}}})
+	inOrder(t, r.get(t, "/runs/"+id, 200), "a Failed", "There is no error text for this unit", "1 unit didn’t run", "b",
+		"c 1 create", "The text of this plan is missing", "No log was saved.")
+	for _, name := range []string{"errors/a.txt", "errors/b.txt", "plans/a.txt", "plans/c.txt", "log.txt"} {
+		// A directory can't be read as a file, whoever tries.
+		if err := os.MkdirAll(filepath.Join(r.dir, "runs", id, "private", name), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	page := r.get(t, "/runs/"+id, 200)
+	inOrder(t, page, "a Failed", "The error of this unit can’t be read", "The plan of this unit can’t be read", "b Blocked", "The error of this unit can’t be read",
+		"c 1 create", "The plan of this unit can’t be read, so only its counts are known.", "The log can’t be read.")
+	without(t, page, "There is no error text", "is missing", "No log was saved")
+	inOrder(t, r.get(t, "/", 200), "Recent runs")
+}
+
+// The end of a log says why the run failed.
+func TestLogKeepsItsEnd(t *testing.T) {
+	r := newResults(t)
+	var log strings.Builder
+	for i := range 100_000 {
+		fmt.Fprintf(&log, "line %d\n", i)
+	}
+	log.WriteString("Error: the reason\n")
+	id := r.save(t, savedRun{kind: "plan", status: "failed", start: at(26, 9, 0), log: log.String()})
+	page := r.get(t, "/runs/"+id, 200)
+	inOrder(t, page, "Only the end is shown", "line 99998", "line 99999", "Error: the reason")
+	without(t, page, "line 1 ")
+
+	// So does the end of a single line that is too long.
+	id = r.save(t, savedRun{kind: "plan", status: "failed", start: at(26, 9, 1), log: strings.Repeat("<", 1<<20) + "é the reason"})
+	page = r.get(t, "/runs/"+id, 200)
+	inOrder(t, page, "Only the end is shown", "<<<é the reason")
+	if len(page) > 2<<20 {
+		t.Errorf("the page has %d bytes", len(page))
+	}
 }
 
 // Rare kinds of change must not be missing from the totals, and a forgotten resource is a high risk.
@@ -276,14 +321,14 @@ func TestUntrustedTextIsEscaped(t *testing.T) {
 	r := newResults(t)
 	const attack = `</pre><script>alert(1)</script><img src=x onerror=alert(1)>" onclick="x`
 	name := "a" + strings.NewReplacer("/", "", "\"", "'").Replace(attack)
-	id := r.save(t, savedRun{kind: "plan", status: "failed", pr: 1, title: attack, head: "h", commit: attack, start: at(26, 9, 0), log: attack, units: []unit{
+	id := r.save(t, savedRun{kind: "plan", status: "failed", pr: 1, title: attack, head: attack + "x", commit: attack, start: at(26, 9, 0), log: attack, units: []unit{
 		{name: name, status: "changes", counts: counts{"destroy": 1}, plan: "  # " + attack + " will be destroyed\n"},
 		{name: "b", status: "failed", err: attack},
 		{name: name + "2", status: "blocked"},
 	}})
 	drift := r.save(t, savedRun{kind: "drift", status: "succeeded", commit: attack, start: at(26, 10, 0), units: []unit{
 		{name: name, status: "changes", counts: counts{"destroy": 1}, plan: "  # " + attack + " will be destroyed\n"}}})
-	r.serverStatus(t, now, []openPR{{Number: 1, Title: attack, Head: "h"}}, "repo", "x/"+attack, "branch", attack)
+	r.serverStatus(t, now, []openPR{{Number: 1, Title: attack, Head: attack + "x"}}, "repo", "x/"+attack, "branch", attack)
 	check := func(page string) {
 		t.Helper()
 		if strings.Contains(page, "<script>") || strings.Contains(page, "<img") || strings.Contains(page, `" onclick="`) || strings.Contains(page, "github.com") {
@@ -549,14 +594,86 @@ func TestResultsThatCannotBeRead(t *testing.T) {
 	}
 }
 
-// Runs can be deleted at any time. The clock is read after a page has found its runs, and before it reads their plans.
+// A run that stays unreadable is one problem, and other pages that work don't mean that it is over.
+func TestRunThatCannotBeRead(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can read everything")
+	}
+	r, plan, _ := mocks(t)
+	var log strings.Builder
+	handler := r.handler(t, &log)
+	runs := filepath.Join(r.dir, "runs")
+	// This still allows listing the runs, but not opening any.
+	if err := os.Chmod(runs, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(runs, 0o700) })
+	for range 3 {
+		for target, want := range map[string]int{"/": 503, "/runs": 503, "/runs/" + plan: 503, "/healthz": 200, "/nope": 404} {
+			if w := request(handler, http.MethodGet, target); w.Code != want {
+				t.Errorf("%s: got %d", target, w.Code)
+			}
+		}
+	}
+	if strings.Count(log.String(), "\n") != 1 || !strings.Contains(log.String(), "can't be read") {
+		t.Errorf("got log %q", &log)
+	}
+	if err := os.Chmod(runs, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if w := request(handler, http.MethodGet, "/"); w.Code != 200 {
+			t.Errorf("got %d", w.Code)
+		}
+	}
+	if strings.Count(log.String(), "\n") != 2 || !strings.Contains(log.String(), "can be read again") || strings.Contains(log.String(), plan) {
+		t.Errorf("got log %q", &log)
+	}
+}
+
+// Building a page can take a lot of memory, so only a few are built at once. Sending them isn't limited, because it takes
+// as long as the reader likes.
+func TestFewPagesAreBuiltAtOnce(t *testing.T) {
+	r := newResults(t)
+	var now, most atomic.Int32
+	handler, err := ui.New(ui.Config{Results: r.dir, Now: func() time.Time {
+		building := now.Add(1)
+		defer now.Add(-1)
+		for old := most.Load(); building > old && !most.CompareAndSwap(old, building); old = most.Load() {
+		}
+		time.Sleep(20 * time.Millisecond)
+		return at(26, 14, 6)
+	}}, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var all sync.WaitGroup
+	for i := range 20 {
+		all.Go(func() {
+			r := httptest.NewRequest(http.MethodGet, []string{"/", "/runs", "/nope"}[i%3], nil)
+			r.Host = "localhost"
+			handler.ServeHTTP(httptest.NewRecorder(), r)
+		})
+	}
+	all.Wait()
+	if most.Load() > 2 {
+		t.Errorf("%d pages were built at once", most.Load())
+	}
+}
+
+// Runs can be deleted at any time. On the page of a run, the clock is read once for the times of the run, and again when
+// that run is known but its plans aren't.
 func TestRunsDeletedWhileReading(t *testing.T) {
-	for target, want := range map[string]int{"/": 200, "/runs": 200, "/runs/PLAN": 404} {
-		t.Run(target, func(t *testing.T) {
+	for i, target := range []string{"/", "/runs", "/runs/PLAN", "/runs/PLAN"} {
+		want, when := 200, 1
+		if i >= 2 {
+			want, when = 404, i-1
+		}
+		t.Run(fmt.Sprint(target, when), func(t *testing.T) {
 			r, plan, _ := mocks(t)
 			deleted := 0
 			handler, err := ui.New(ui.Config{Results: r.dir, PublicURL: "https://gruntled.example.invalid", Now: func() time.Time {
-				if deleted++; deleted == 1 {
+				if deleted++; deleted == when {
 					if err := os.RemoveAll(filepath.Join(r.dir, "runs", plan)); err != nil {
 						t.Error(err)
 					}
@@ -567,7 +684,7 @@ func TestRunsDeletedWhileReading(t *testing.T) {
 				t.Fatal(err)
 			}
 			w := request(handler, http.MethodGet, strings.Replace(target, "PLAN", plan, 1))
-			if deleted == 0 {
+			if deleted < when {
 				t.Fatal("nothing was deleted")
 			}
 			page := text(w.Body.String())

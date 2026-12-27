@@ -40,6 +40,8 @@ type unit struct {
 	counts       counts
 	provisional  bool
 	plan, err    string
+	// notPlanned is for a unit that was applied although nothing says what would change.
+	notPlanned bool
 }
 
 type savedRun struct {
@@ -73,6 +75,9 @@ func (r results) write(t *testing.T, name string, value any) {
 // save writes a run and returns its ID.
 func (r results) save(t *testing.T, run savedRun) string {
 	t.Helper()
+	if run.pr != 0 && run.commit == "" {
+		run.commit = run.head[:min(7, len(run.head))]
+	}
 	id := run.start.UTC().Format("20060102T150405Z") + "-" + run.kind
 	record := map[string]any{
 		"kind": run.kind, "attempt": max(run.attempt, 1), "status": run.status, "started_at": run.start.UTC(),
@@ -109,7 +114,9 @@ func (r results) save(t *testing.T, run savedRun) string {
 		case "no_changes":
 			saved["counts"] = all
 		case "applied":
-			saved["planned_counts"] = all
+			if !u.notPlanned {
+				saved["planned_counts"] = all
+			}
 		default:
 			outcome = "incomplete"
 			if u.counts != nil {

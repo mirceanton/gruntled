@@ -2,7 +2,9 @@ package ui
 
 import (
 	"cmp"
+	"errors"
 	"fmt"
+	"io/fs"
 	"slices"
 	"strings"
 
@@ -92,6 +94,10 @@ func (v *view) overview() overviewBody {
 	}
 	if v.server != nil {
 		for _, pr := range v.server.PullRequests {
+			if pr.Skipped != "" {
+				// It may have been planned before, but merging it no longer changes anything that is applied.
+				continue
+			}
 			if run := v.planOf(pr); run != nil {
 				if item := v.riskyPlan(run); item != nil {
 					body.Attention = append(body.Attention, *item)
@@ -128,6 +134,10 @@ func (v *view) pullRequest(pr store.OpenPullRequest) row {
 		Sub: "Waiting for a plan of its newest commit", Result: badge{"Not planned yet", "quiet", ""}, Changes: changes{Instead: "Changes not known yet"}}
 	if pr.Skipped != "" {
 		r.Result, r.Changes.Instead = badge{"Not planned", "quiet", ""}, "Never planned"
+		for range v.runs.Of(pr.Number, result.KindPlan) {
+			r.Changes.Instead = "Older plans no longer count"
+			break
+		}
 		r.Sub = cmp.Or(map[store.Skipped]string{store.SkippedFork: "From a fork", store.SkippedOtherBranch: "Targets another branch"}[pr.Skipped],
 			"Skipped for a reason that this version of gruntled doesn’t know")
 		return r
@@ -146,10 +156,9 @@ func (v *view) pullRequest(pr store.OpenPullRequest) row {
 	case run.Outcome() == store.IsRunning:
 		r.Icon, r.Spin, r.Sub, r.Result = "loader-circle", true, "Started "+when, badge{"Planning", "info", ""}
 	case run.Outcome() == store.Planned:
-		r.Sub, r.Result, r.Changes = "Planned "+when, riskBadge(run.Risk()), countBadges(run.Units...)
+		r.Sub, r.Result, r.Changes = "Planned "+when, riskBadge(run.Risk()), runBadges(run)
 	default:
-		r.Sub, r.Result, r.Changes = "Started "+when, resultBadge(run), countBadges(run.Units...)
-		r.Changes.Instead = "Changes not known"
+		r.Sub, r.Result, r.Changes = "Started "+when, resultBadge(run), runBadges(run)
 	}
 	return r
 }
@@ -221,19 +230,28 @@ func (v *view) riskyPlan(run *store.SavedRun) *attention {
 	return item
 }
 
-// preview shows the most important lines of some units' plans.
+// preview shows the most important lines of some units' plans, and names the plans that it can't search.
 func preview(run *store.SavedRun, l layout, units []store.SavedUnit, risky bool) *code {
 	var lines []line
 	for _, unit := range units {
 		if len(lines) > previewLines {
 			break
 		}
-		text, _, err := run.PlanText(unit.Name, mostText)
-		if err != nil {
+		name := "# " + l.name(unit.Name)
+		text, cut, err := run.PlanText(unit.Name, mostText)
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			lines = append(lines, line{"about", name + ": its plan is missing"})
+			continue
+		case err != nil:
+			lines = append(lines, line{"about", name + ": its plan can’t be read"})
 			continue
 		}
 		if found := highlights(text, risky); len(found) > 0 {
-			lines = append(append(lines, line{"about", "# " + l.name(unit.Name)}), found...)
+			lines = append(append(lines, line{"about", name}), found...)
+		}
+		if cut {
+			lines = append(lines, line{"about", name + ": its plan is too long to search all of it"})
 		}
 	}
 	if len(lines) == 0 {
@@ -252,9 +270,14 @@ func shorten(lines []line) []line {
 // firstError shows the start of the first unit's error, or nothing.
 func firstError(run *store.SavedRun) *code {
 	for _, unit := range withStatus(run, result.Failed, result.Unknown) {
-		if text, _, err := run.ErrorText(unit.Name, previewText); err == nil && strings.TrimSpace(text) != "" {
+		name := "# " + layoutOf(run).name(unit.Name)
+		text, _, err := run.ErrorText(unit.Name, previewText)
+		switch {
+		case err != nil && !errors.Is(err, fs.ErrNotExist):
+			return &code{"The first error", []line{{"about", name + ": its error can’t be read"}}}
+		case strings.TrimSpace(text) != "":
 			lines, _, _ := fit(text, errorLine, previewText)
-			return &code{"The first error", shorten(append([]line{{"about", "# " + layoutOf(run).name(unit.Name)}}, lines...))}
+			return &code{"The first error", shorten(append([]line{{"about", name}}, lines...))}
 		}
 	}
 	return nil

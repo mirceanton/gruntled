@@ -3,6 +3,7 @@ package store
 import (
 	"errors"
 	"io/fs"
+	"math"
 	"os"
 	"regexp"
 	"time"
@@ -20,6 +21,8 @@ type ServerStatus struct {
 	// PolledAt is when GitHub last listed the pull requests.
 	PolledAt     time.Time         `json:"polled_at"`
 	PullRequests []OpenPullRequest `json:"pull_requests"`
+	// PollInterval is how many seconds the server waits between polls while GitHub is available. It is 0 if that isn't known.
+	PollInterval int64 `json:"poll_interval,omitempty"`
 	// Blocked is set while applies are blocked, and NextDriftCheck while one is scheduled. The server does neither yet.
 	Blocked        *Blocked   `json:"blocked,omitempty"`
 	NextDriftCheck *time.Time `json:"next_drift_check,omitempty"`
@@ -80,6 +83,14 @@ func ReadServerStatus(root string) (*ServerStatus, error) {
 		return nil, errors.New("status.json was written by another version of gruntled")
 	case status.PullRequests == nil || status.PolledAt.IsZero():
 		return nil, errors.New("status.json is incomplete")
+	case status.PollInterval < 0 || status.PollInterval > math.MaxInt64/int64(time.Second):
+		return nil, errors.New("status.json has an impossible poll interval")
+	}
+	for _, pr := range status.PullRequests {
+		// Without these, a pull request could be shown with another one's plan.
+		if pr.Number <= 0 || pr.Head == "" {
+			return nil, errors.New("status.json has a pull request without a number or a commit")
+		}
 	}
 	return &status, nil
 }

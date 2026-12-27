@@ -15,7 +15,7 @@ import (
 )
 
 func get(root, id string) (*store.SavedRun, error) {
-	runs, err := store.OpenRuns(root)
+	runs, err := store.OpenRuns(root, clock)
 	if err != nil {
 		return nil, err
 	}
@@ -23,6 +23,9 @@ func get(root, id string) (*store.SavedRun, error) {
 }
 
 var start = time.Date(2026, 12, 26, 14, 3, 12, 0, time.UTC)
+
+// clock is when the runs are read.
+func clock() time.Time { return start.Add(2 * time.Hour) }
 
 // planned saves a run of two units, one with a plan that destroys something.
 func planned(t *testing.T, root string, kind result.Kind, status store.Status) *store.Run {
@@ -124,6 +127,12 @@ func TestOutcome(t *testing.T) {
 		"risk missing":         {result.KindPlan, store.Succeeded, replace("summary.json", `"risk"`, `"other"`), store.Unknown},
 		"risk too low":         {result.KindPlan, store.Succeeded, replace("summary.json", `"high"`, `"low"`), store.Unknown},
 		"another commit":       {result.KindPlan, store.Succeeded, replace("summary.json", "c15c54e", "0000000"), store.Unknown},
+		"huge counts":          {result.KindPlan, store.Succeeded, replace("summary.json", `"destroy": 1`, `"destroy": 4611686018427387904`), store.Unknown},
+		"started later":        {result.KindPlan, store.Succeeded, replace("run.json", "T14:03:12Z", "T14:03:52Z"), store.Unknown},
+		"no start":             {result.KindPlan, store.Succeeded, replace("run.json", `"started_at"`, `"other"`), store.Unknown},
+		"ended before":         {result.KindPlan, store.Succeeded, replace("run.json", "T14:04:12Z", "T13:04:12Z"), store.Unknown},
+		"clock was corrected":  {result.KindPlan, store.Succeeded, replace("run.json", "T14:04:12Z", "T14:03:10Z"), store.Planned},
+		"ends in the future":   {result.KindPlan, store.Succeeded, replace("run.json", "2026-12-26T14:04:12Z", "2099-12-26T14:04:12Z"), store.Unknown},
 		"another PR":           {result.KindPlan, store.Succeeded, replace("summary.json", `"kind"`, `"pr": 7, "kind"`), store.Unknown},
 		"PR not in the ID":     {result.KindPlan, store.Succeeded, replace("run.json", `"attempt"`, `"pr": 7, "head": "abc", "attempt"`), store.Unknown},
 		"clean with changes":   {result.KindDrift, store.Succeeded, replace("summary.json", `"drifted"`, `"clean"`), store.Unknown},
@@ -138,13 +147,13 @@ func TestOutcome(t *testing.T) {
 			if test.change != nil {
 				test.change(t, run.Dir)
 			}
-			saved, err := store.OpenRuns(root)
+			saved, err := store.OpenRuns(root, clock)
 			if err != nil {
 				t.Fatal(err)
 			}
 			runs := saved.Newest(10)
-			if saved.Len() != 1 || len(runs) != 1 || saved.Err() != nil {
-				t.Fatalf("got %v, %d, %v", runs, saved.Len(), saved.Err())
+			if saved.Len() != 1 || len(runs) != 1 || saved.Unreadable() != "" {
+				t.Fatalf("got %v, %d, %v", runs, saved.Len(), saved.Unreadable())
 			}
 			if got := runs[0].Outcome(); got != test.want {
 				t.Errorf("got %s, want %s (%s)", got, test.want, runs[0].Problem)
@@ -163,12 +172,49 @@ func TestOutcome(t *testing.T) {
 	}
 }
 
+// The record of a pull request's run names its commit twice.
+func TestCommitOfPullRequest(t *testing.T) {
+	for commit, want := range map[string]store.Outcome{"aaaaaaa": store.Planned, "deadbee": store.Unknown, "": store.Unknown} {
+		root := t.TempDir()
+		run, err := store.Start(root, result.KindPlan, commit, &store.PullRequest{Number: 7, Head: strings.Repeat("a", 40)}, start)
+		if err != nil {
+			t.Fatal(err)
+		}
+		units := []terragrunt.Unit{{Name: "network", Result: terragrunt.Succeeded, Plan: &terragrunt.Plan{}}}
+		summary := result.Summarise(run.ID, result.KindPlan, 7, commit, terragrunt.Versions{}, result.Classify(units))
+		if err := errors.Join(run.SaveResults(units, summary), run.Finish(store.Succeeded, start)); err != nil {
+			t.Fatal(err)
+		}
+		saved, err := get(root, run.ID)
+		if err != nil || saved.Outcome() != want {
+			t.Errorf("%q: got %+v, %v", commit, saved, err)
+		} else if want == store.Unknown && saved.Head+saved.Commit != "" {
+			t.Errorf("%q: it claims to know the commit: %+v", commit, saved)
+		}
+	}
+}
+
+// The clock may differ a little between two machines.
+func TestRunsFromTheFuture(t *testing.T) {
+	root := t.TempDir()
+	run := planned(t, root, result.KindPlan, store.Succeeded)
+	for before, want := range map[time.Duration]store.Outcome{time.Minute: store.Planned, time.Hour: store.Unknown} {
+		runs, err := store.OpenRuns(root, func() time.Time { return start.Add(-before) })
+		if err != nil {
+			t.Fatal(err)
+		}
+		if saved, err := runs.Get(run.ID); err != nil || saved.Outcome() != want {
+			t.Errorf("%v before it started: got %+v, %v", before, saved, err)
+		}
+	}
+}
+
 func TestListRunsNewestFirst(t *testing.T) {
 	root := t.TempDir()
-	if runs, err := store.OpenRuns(root); err != nil || len(runs.Newest(10)) != 0 || runs.Len() != 0 {
+	if runs, err := store.OpenRuns(root, clock); err != nil || len(runs.Newest(10)) != 0 || runs.Len() != 0 {
 		t.Errorf("before the first run: %v, %v", runs, err)
 	}
-	if _, err := store.OpenRuns(filepath.Join(root, "missing")); err == nil {
+	if _, err := store.OpenRuns(filepath.Join(root, "missing"), clock); err == nil {
 		t.Error("a missing results directory looks like one without runs")
 	}
 	for i := range 11 {
@@ -182,7 +228,7 @@ func TestListRunsNewestFirst(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	runs, err := store.OpenRuns(root)
+	runs, err := store.OpenRuns(root, clock)
 	if err != nil || runs.Len() != 11 {
 		t.Fatalf("got %v, %v", runs, err)
 	}
@@ -247,17 +293,22 @@ func TestServerStatus(t *testing.T) {
 	if status, err := store.ReadServerStatus(root); status != nil || err != nil {
 		t.Errorf("without a server: %v, %v", status, err)
 	}
-	want := store.ServerStatus{Repo: "example/infrastructure", Branch: "main", PolledAt: start,
+	want := store.ServerStatus{Repo: "example/infrastructure", Branch: "main", PolledAt: start, PollInterval: 90,
 		PullRequests: []store.OpenPullRequest{{Number: 7, Title: "Add <b>", Head: "abc"}, {Number: 8, Title: "Fork", Head: "def", Skipped: "fork"}}}
 	if err := store.SaveServerStatus(root, want); err != nil {
 		t.Fatal(err)
 	}
 	got, err := store.ReadServerStatus(root)
-	if err != nil || got.Repo != want.Repo || !got.PolledAt.Equal(start) || len(got.PullRequests) != 2 || got.PullRequests[0] != want.PullRequests[0] {
+	if err != nil || got.Repo != want.Repo || !got.PolledAt.Equal(start) || got.PollInterval != 90 || len(got.PullRequests) != 2 || got.PullRequests[0] != want.PullRequests[0] {
 		t.Errorf("got %+v, %v", got, err)
 	}
 	for _, damaged := range []string{"{", `{"schema": 2}`, `{"schema": 1, "polled_at": "2026-12-26T14:03:12Z"}`, `{"schema": 1, "pull_requests": []}`,
-		`{"schema": 1, "polled_at": "2026-12-26T14:03:12Z", "pull_requests": null}`} {
+		`{"schema": 1, "polled_at": "2026-12-26T14:03:12Z", "pull_requests": null}`,
+		`{"schema": 1, "polled_at": "2026-12-26T14:03:12Z", "pull_requests": [{"title": "No number", "head": "abc"}]}`,
+		`{"schema": 1, "polled_at": "2026-12-26T14:03:12Z", "pull_requests": [null]}`,
+		`{"schema": 1, "polled_at": "2026-12-26T14:03:12Z", "pull_requests": [{"number": -7, "head": "abc"}]}`,
+		`{"schema": 1, "polled_at": "2026-12-26T14:03:12Z", "pull_requests": [{"number": 7}]}`,
+		`{"schema": 1, "polled_at": "2026-12-26T14:03:12Z", "pull_requests": [], "poll_interval": -1}`} {
 		if err := os.WriteFile(filepath.Join(root, "status.json"), []byte(damaged), 0o600); err != nil {
 			t.Fatal(err)
 		}

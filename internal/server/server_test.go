@@ -58,11 +58,11 @@ func TestPullRequestsAreSaved(t *testing.T) {
 	if !slices.Equal(status.PullRequests, want) {
 		t.Errorf("got %+v", status.PullRequests)
 	}
-	if status.Repo != github.Repo || status.Branch != "main" || status.PolledAt.Before(before) {
+	if status.Repo != github.Repo || status.Branch != "main" || status.PollInterval != 1 || status.PolledAt.Before(before) {
 		t.Errorf("got %+v", status)
 	}
 	// The run keeps the title after the pull request is closed.
-	saved, err := store.OpenRuns(e.results)
+	saved, err := store.OpenRuns(e.results, time.Now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -196,7 +196,7 @@ func (e *environment) check(t *testing.T, commit string) github.Check {
 // runs returns the content of every run.json.
 func (e *environment) runs(t *testing.T) []map[string]any {
 	t.Helper()
-	files, err := filepath.Glob(filepath.Join(e.results, "runs", "*", "run.json"))
+	files, err := filepath.Glob(filepath.Join(e.results, "runs", "[0-9]*", "run.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -739,7 +739,7 @@ func TestChecksAreUpdatedInPlace(t *testing.T) {
 
 	// The server stops after posting the check, but before recording that.
 	stop()
-	files, err := filepath.Glob(filepath.Join(e.results, "runs", "*", "run.json"))
+	files, err := filepath.Glob(filepath.Join(e.results, "runs", "[0-9]*", "run.json"))
 	if err != nil || len(files) != 1 {
 		t.Fatalf("got runs %v and error %v", files, err)
 	}

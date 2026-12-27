@@ -43,10 +43,10 @@ func start(ctx context.Context, config Config, kind result.Kind) (*store.Run, er
 		commit = git.Commit(ctx, config.Repo)
 	}
 	saved, err := store.Start(config.Results, kind, commit, config.PullRequest, time.Now())
-	if err != nil || config.Title == "" {
-		return saved, err
+	if err == nil && config.Title != "" {
+		saved.SetTitle(config.Title)
 	}
-	return saved, saved.SetTitle(config.Title)
+	return saved, err
 }
 
 // Fail records a run that failed before Terragrunt could start. reason is private.

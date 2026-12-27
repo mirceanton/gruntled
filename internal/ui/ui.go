@@ -15,7 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync/atomic"
+	"sync"
 	"syscall"
 	"time"
 	// The image has no time zones of its own, and TZ says which one to show.
@@ -25,8 +25,12 @@ import (
 	"github.com/mirceanton/gruntled/internal/store"
 )
 
-// stalled is how long a reader can stop reading before the connection is closed.
+// stalled is how long a connection can take no more data before it is closed. The system may only take more once the
+// reader has read a few hundred kilobytes.
 const stalled = 2 * time.Minute
+
+// atOnce is how many pages are built at once. Each can take far more memory while it is built than when it is sent.
+const atOnce = 2
 
 // Config says what to serve.
 type Config struct {
@@ -132,13 +136,27 @@ type handler struct {
 	log *slog.Logger
 	// publicHost is the host in PublicURL.
 	publicHost string
-	// failing says whether the last attempt to read the results failed, so that each problem is logged once.
-	failing atomic.Bool
+	// problem is why results can't be read, so that each problem is logged once. It is nil if they can.
+	mu      sync.Mutex
+	problem *problem
+	// building has one element for each page that is being built.
+	building chan struct{}
 }
+
+// answer is a page before it is built.
+type answer struct {
+	code int
+	// name is that of the template.
+	name string
+	page page
+}
+
+// problem is about one run, or about the whole results directory if run is empty.
+type problem struct{ run string }
 
 // New returns the pages. What it writes to log can be public.
 func New(config Config, log *slog.Logger) (http.Handler, error) {
-	h := &handler{Config: config, log: log}
+	h := &handler{Config: config, log: log, building: make(chan struct{}, atOnce)}
 	if config.PublicURL != "" {
 		public, err := url.Parse(config.PublicURL)
 		if err != nil || public.Hostname() == "" || public.Scheme != "http" && public.Scheme != "https" ||
@@ -148,11 +166,11 @@ func New(config Config, log *slog.Logger) (http.Handler, error) {
 		h.publicHost = strings.ToLower(public.Hostname())
 	}
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /{$}", h.overview)
-	mux.HandleFunc("GET /runs", h.runs)
-	mux.HandleFunc("GET /runs/{id}", h.run)
+	mux.HandleFunc("GET /{$}", h.page(h.overview))
+	mux.HandleFunc("GET /runs", h.page(h.runs))
+	mux.HandleFunc("GET /runs/{id}", h.page(h.run))
 	mux.HandleFunc("GET /assets/{file...}", asset)
-	mux.HandleFunc("GET /", h.notFound)
+	mux.HandleFunc("GET /", h.page(h.notFound))
 	return h.protect(mux), nil
 }
 
@@ -215,18 +233,30 @@ func (h *handler) health(w http.ResponseWriter) {
 
 // open looks up which runs there are, and logs when that isn't possible.
 func (h *handler) open() (*store.Runs, error) {
-	runs, err := store.OpenRuns(h.Results)
-	h.noteReading(err)
-	return runs, err
-}
-
-func (h *handler) noteReading(err error) {
-	if failed := err != nil; h.failing.Swap(failed) != failed {
-		if failed {
-			h.log.Error("GRUNTLED_RESULTS_DIR can't be read")
-		} else {
+	runs, err := store.OpenRuns(h.Results, h.Now)
+	if err != nil {
+		h.report(problem{})
+		return nil, err
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.problem != nil {
+		// Being able to list the runs says nothing about one that couldn't be read.
+		if _, err := runs.Get(h.problem.run); err == nil || errors.Is(err, fs.ErrNotExist) {
+			h.problem = nil
 			h.log.Info("GRUNTLED_RESULTS_DIR can be read again")
 		}
+	}
+	return runs, nil
+}
+
+// report logs a problem, unless there already is one.
+func (h *handler) report(p problem) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.problem == nil {
+		h.problem = &p
+		h.log.Error("GRUNTLED_RESULTS_DIR can't be read")
 	}
 }
 
@@ -235,91 +265,104 @@ func (h *handler) view(runs *store.Runs) *view {
 	v := newView(h.Now(), runs)
 	var err error
 	v.server, err = store.ReadServerStatus(h.Results)
+	if v.server != nil && store.InFuture(v.server.PolledAt, v.now) {
+		// Otherwise the server would never look silent.
+		v.server, err = nil, errors.New("status.json is from the future")
+	}
 	v.unreadable = err != nil
 	return v
 }
 
-func (h *handler) overview(w http.ResponseWriter, _ *http.Request) {
-	h.pageOfRuns(w, func(v *view) (string, page) { return "overview", v.page("Overview", "/", v.overview()) })
+func (h *handler) overview(*http.Request) answer {
+	return h.pageOfRuns(func(v *view) (string, page) { return "overview", v.page("Overview", "/", v.overview()) })
 }
 
-func (h *handler) runs(w http.ResponseWriter, r *http.Request) {
+func (h *handler) runs(r *http.Request) answer {
 	query := r.URL.Query()
-	h.pageOfRuns(w, func(v *view) (string, page) {
+	return h.pageOfRuns(func(v *view) (string, page) {
 		return "runs", v.page("Runs", "/runs", v.history(query.Get("kind"), query.Get("result")))
 	})
 }
 
 // pageOfRuns shows a page about many runs. If one of them can't be read, the page would be wrong without saying so.
-func (h *handler) pageOfRuns(w http.ResponseWriter, build func(*view) (name string, content page)) {
+func (h *handler) pageOfRuns(build func(*view) (name string, content page)) answer {
 	runs, err := h.open()
 	if err != nil {
-		h.unreadable(w)
-		return
+		return h.unreadable()
 	}
 	name, content := build(h.view(runs))
-	if err := runs.Err(); err != nil {
-		h.noteReading(err)
-		h.unreadable(w)
-		return
+	if run := runs.Unreadable(); run != "" {
+		h.report(problem{run})
+		return h.unreadable()
 	}
-	h.render(w, http.StatusOK, name, content)
+	return answer{http.StatusOK, name, content}
 }
 
-func (h *handler) run(w http.ResponseWriter, r *http.Request) {
+func (h *handler) run(r *http.Request) answer {
 	runs, err := h.open()
 	if err != nil {
-		h.unreadable(w)
-		return
+		return h.unreadable()
 	}
 	run, err := runs.Get(r.PathValue("id"))
 	if errors.Is(err, fs.ErrNotExist) {
-		h.notFound(w, r)
-		return
+		return h.notFound(r)
 	}
 	if err != nil {
-		h.noteReading(err)
-		h.unreadable(w)
-		return
+		h.report(problem{r.PathValue("id")})
+		return h.unreadable()
 	}
 	v := h.view(runs)
 	body := v.run(run)
 	// Texts that were deleted meanwhile look as if they had never been saved.
 	if !run.Exists() {
-		h.notFound(w, r)
-		return
+		return h.notFound(r)
 	}
-	h.render(w, http.StatusOK, "run", v.page(runTitle(run, v.title(run)), "/runs", body))
+	return answer{http.StatusOK, "run", v.page(runTitle(run, v.title(run)), "/runs", body)}
 }
 
-func (h *handler) notFound(w http.ResponseWriter, _ *http.Request) {
+func (h *handler) notFound(*http.Request) answer {
 	runs, err := h.open()
 	if err != nil {
 		runs = &store.Runs{}
 	}
-	h.render(w, http.StatusNotFound, "problem", h.view(runs).page("Not found", "", statusCard{
+	return answer{http.StatusNotFound, "problem", h.view(runs).page("Not found", "", statusCard{
 		Tone: "quiet", Icon: "search-x", Title: "Nothing here", Text: "There is no such page, or the run has been deleted.",
-	}))
+	})}
 }
 
-func (h *handler) unreadable(w http.ResponseWriter) {
+func (h *handler) unreadable() answer {
 	v := newView(h.Now(), &store.Runs{})
-	h.render(w, http.StatusServiceUnavailable, "problem", v.page("Results can’t be read", "", statusCard{
+	return answer{http.StatusServiceUnavailable, "problem", v.page("Results can’t be read", "", statusCard{
 		Tone: "bad", Icon: "circle-x", Title: "The results can’t be read",
 		Text: "So nothing is known about any run. Check that GRUNTLED_RESULTS_DIR is mounted and that gruntled can read it.",
-	}))
+	})}
 }
 
-// render writes a page once all of it is known, so that an error can't leave half of one that looks complete.
-func (h *handler) render(w http.ResponseWriter, code int, name string, data page) {
+// page sends a page once all of it is built, so that an error can't leave half of one that looks complete.
+func (h *handler) page(content func(*http.Request) answer) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case h.building <- struct{}{}:
+		case <-r.Context().Done():
+			return
+		}
+		code, data := h.build(content, r)
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+		w.WriteHeader(code)
+		send(w, data)
+	}
+}
+
+// build makes room for the next page when it is done, whatever happens.
+func (h *handler) build(content func(*http.Request) answer, r *http.Request) (code int, data []byte) {
+	defer func() { <-h.building }()
+	a := content(r)
 	var out bytes.Buffer
-	if err := pages.ExecuteTemplate(&out, name, data); err != nil {
+	if err := pages.ExecuteTemplate(&out, a.name, a.page); err != nil {
 		panic(err)
 	}
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Content-Length", strconv.Itoa(out.Len()))
-	w.WriteHeader(code)
-	send(w, out.Bytes())
+	return a.code, out.Bytes()
 }
 
 // send writes a page of any size to a reader of any speed. Only one who has stopped reading is cut off.

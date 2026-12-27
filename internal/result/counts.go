@@ -45,6 +45,9 @@ func (c Counts) Plus(other Counts) Counts {
 	return c
 }
 
+// mostChanges is far more than any unit has, and little enough to add up those of every unit.
+const mostChanges = 1_000_000_000
+
 // UnmarshalJSON fails if any kind of change is missing or unknown. It must never pass for zero.
 func (c *Counts) UnmarshalJSON(data []byte) error {
 	var saved map[string]*int
@@ -54,7 +57,7 @@ func (c *Counts) UnmarshalJSON(data []byte) error {
 	kinds := c.changes()
 	for _, kind := range kinds {
 		count := saved[kind.name]
-		if count == nil || *count < 0 {
+		if count == nil || *count < 0 || *count > mostChanges {
 			return fmt.Errorf("the number of changes of the kind %s isn't known", kind.name)
 		}
 		*kind.count = *count

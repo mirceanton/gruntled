@@ -477,6 +477,9 @@ private/log.txt              full Terragrunt log
 Holds the run's kind, commit, attempt number, start and end times, status and the lock identity used. A PR run also has
 `pr`, the PR's `title`, `head` with the full hash of the PR's commit, and `posted_at` once GitHub has the result. Plans take no lock, so theirs has no lock identity. Status is `running`, `succeeded`, `failed`, `interrupted` or `blocked`. A drift check that finds drift has `succeeded`. Files are written to a temporary name and then renamed, so the UI never reads half a file.
 
+A run's directory is created and deleted under a name that starts with `.tmp-` and renamed, so readers find a run with its
+`run.json` or not at all. If gruntled is killed in between, readers ignore what is left, and a later run deletes it once it is an hour old.
+
 ### `status.json`
 
 The UI container can't reach GitHub, so the server saves what it learns there after every successful poll:
@@ -487,6 +490,7 @@ The UI container can't reach GitHub, so the server saves what it learns there af
   "repo": "owner/name",
   "branch": "main",
   "polled_at": "2026-12-26T14:06:00Z",
+  "poll_interval": 60,
   "pull_requests": [
     { "number": 189, "title": "Add a rule", "head": "c15c54e..." },
     { "number": 190, "title": "From a fork", "head": "7be10d2...", "skipped": "fork" }
@@ -497,6 +501,7 @@ The UI container can't reach GitHub, so the server saves what it learns there af
 ```
 
 - `pull_requests` is there even if it is empty, because readers must be able to tell none from unknown.
+- `poll_interval` is `GRUNTLED_POLL_INTERVAL` in seconds, rounded up. The UI needs it to tell a slow server from a silent one.
 - `skipped` says why a PR is never planned: `fork` or `other_branch`.
 - `blocked` is there only while applies are blocked, and `next_drift_check` only with a drift schedule. The UI shows both, but
   the server doesn't write them until those features exist.
@@ -507,10 +512,13 @@ The UI container can't reach GitHub, so the server saves what it learns there af
 Runs are read while they are written and deleted, and by versions that didn't write them. So a run is shown as planned, applied,
 clean or drifted only if all of this is true:
 
-- `run.json` names this run, with the kind and PR that are in its ID, says `succeeded` and has an end. For a PR, it names the commit.
+- `run.json` names this run, with the kind and PR that are in its ID, says `succeeded` and has an end. For a PR, it names the
+  commit, and `head` starts with it.
+- It started when its ID says, didn't end before that, and neither time is in the future. Clocks may differ by 5 minutes.
 - `summary.json` names the same run, kind, PR and commit and has a known schema.
 - Every unit is listed once, says whether it is provisional and has a known status that means success, with counts that fit it.
-- Counts have every kind of change and no unknown one. A missing number is never zero. A new kind therefore needs a new schema.
+- Counts have every kind of change and no unknown one. A missing number is never zero, and one above
+  1,000,000,000 is wrong. A new kind therefore needs a new schema.
 - The result and the risk are the ones that these units lead to. The risk of an apply only has to be a known one.
 
 Otherwise the run is failed, interrupted, blocked or running if `run.json` says so, and unknown if not. The page says what is wrong
@@ -521,7 +529,7 @@ A plan is compared with the newest commit of its PR, so the plan of an older com
 damaged that it doesn't name its commit, it hides the older ones, because it could be for the same commit. The ID still says which
 PR it was for.
 
-A `status.json` that can't be read, or lacks `polled_at` or `pull_requests`, could have said that applies are blocked. The overview
+A `status.json` that can't be read, or lacks `polled_at`, `pull_requests` or a PR's number or commit, or was polled in the future, could have said that applies are blocked. The overview
 then says that nobody knows, whatever the last drift check found. Without the file there is no server, so nothing is missing.
 
 ## 7. GitHub output
@@ -724,14 +732,19 @@ What the pages do where the mocks leave it open, or show something that isn't sa
 - Units are grouped by directory. A directory that lies next to units, such as `services/dhcp`, belongs to its parent's group.
 - Failed and unknown units come first, then blocked ones, then destroys and forgets, replacements, updates, and creates.
 - The other change kinds, such as forget and import, are shown when there are any.
+- Where changes are added up and some aren't known, the page says so next to the sum.
+- A text that is missing and one that can't be read are different things, and the page says which it is.
+- A PR that is never planned doesn't need attention, even if it was planned before its target changed.
 - A PR with a plan that isn't complete needs attention too, because its risk is high.
 - A run that isn't complete also shows the end of its private log.
 - A provisional unit doesn't name the unit it depends on, and a PR's run doesn't name the commit of `main` it was merged into.
 - One plan or error is shown up to 1 MiB, and all of them on a page up to 16 MiB of HTML. The page says when something is left out.
-- A slow reader gets the whole page. Only one who reads nothing for 2 minutes is cut off.
+- A connection that takes no more data for 2 minutes is cut off, so a slow reader gets the whole page. Operating systems accept data in
+  large steps, though: macOS on both ends took none for 133 seconds from a reader of 2 kB/s. Below about 5 kB/s, a reader can be cut off.
+- Only 2 pages are built at once, and others wait, because building one takes much more memory than sending it.
 - The history lists the newest 1,000 runs. Older ones still open from their links, and the overview looks through all runs for the
   last apply, the last drift check and the plans of open PRs.
-- If the server hasn't polled for 20 minutes, or for an hour during a run, the header says that there is no news from it, whatever
+- If the last poll was more than the poll interval plus 20 minutes ago, or plus an hour during a run, the header says that there is no news from it, whatever
   the last run says. "Applies blocked" comes before what is running.
 - Times are in the time zone that `TZ` names, or UTC.
 
