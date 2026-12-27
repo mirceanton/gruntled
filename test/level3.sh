@@ -182,7 +182,17 @@ docker stop "${prefix}crashing" >/dev/null
 
 # expect_tests <name> <server>: waits for the tests in a container. The server must still run, without a restart.
 expect_tests() {
-  docker logs --follow "$prefix$1" 2>&1
+  # The tests would wait long for a server that is dead.
+  while [[ $(docker inspect --format '{{.State.Running}}' "$prefix$1") == true ]]; do
+    if [[ $(docker inspect --format '{{.State.Running}}' "$prefix$2") != true ]]; then
+      echo "FAIL: the server '$2' ended during the tests '$1': $(docker inspect --format '{{json .State}}' "$prefix$2")" >&2
+      docker logs "$prefix$1" >&2
+      docker logs "$prefix$2" >&2
+      return 1
+    fi
+    sleep 1
+  done
+  docker logs "$prefix$1" 2>&1
   if [[ $(docker wait "$prefix$1") != 0 || $(docker inspect --format '{{.State.Running}} {{.RestartCount}}' "$prefix$2") != "true 0" ]]; then
     echo "FAIL: the server '$2' didn't pass the tests '$1':" >&2
     docker logs "$prefix$2" >&2
