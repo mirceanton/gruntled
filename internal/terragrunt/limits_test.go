@@ -2,11 +2,13 @@ package terragrunt
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -62,10 +64,21 @@ func TestLongErrors(t *testing.T) {
 
 // Something that a hook started can go on writing after Terragrunt has ended. It must not hold up the run.
 func TestLogOfAProcessThatStays(t *testing.T) {
+	const leave = "GRUNTLED_TEST_LEAVE_A_PROCESS"
+	if os.Getenv(leave) != "" {
+		// This is the command below.
+		stays := exec.Command("sleep", "10")
+		stays.Stdout, stays.SysProcAttr = os.Stdout, &syscall.SysProcAttr{Setpgid: true}
+		fmt.Println("before")
+		if err := stays.Start(); err != nil {
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
 	var log bytes.Buffer
 	start := time.Now()
-	// Job control gives sleep a process group of its own.
-	cmd := command(t.Context(), t.TempDir(), nil, "sh", "-c", "set -m; echo before; sleep 10 & exit 0")
+	cmd := exec.Command(os.Args[0], "-test.run", "^"+t.Name()+"$")
+	cmd.Env = append(os.Environ(), leave+"=1")
 	if err := runWithLog(cmd, &log); err != nil {
 		t.Errorf("got error %v", err)
 	}
