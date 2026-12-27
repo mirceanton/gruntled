@@ -53,6 +53,7 @@ type savedRun struct {
 	log                               string
 	removedUnits                      []string
 	notPlanned                        string
+	logCut                            int64
 }
 
 func (r results) write(t *testing.T, name string, value any) {
@@ -95,6 +96,9 @@ func (r results) save(t *testing.T, run savedRun) string {
 	}
 	if run.notPlanned != "" {
 		record["not_planned"] = run.notPlanned
+	}
+	if run.logCut != 0 {
+		record["log_cut"] = run.logCut
 	}
 	if run.status != "running" {
 		record["ended_at"] = run.start.Add(run.took).UTC()

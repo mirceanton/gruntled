@@ -392,7 +392,8 @@ a restart loses none and tries them right away. The waits between attempts to pl
 6. Save `tofu show -no-color` output for each unit in the private bundle. Run `tofu` itself, because `terragrunt show`
    refuses a plan made with mock outputs. It doesn't read the unit's code, so plan encryption must be set through
    `TF_ENCRYPTION`. If the plan of a unit that succeeded can't be shown, the unit is `unknown`.
-   A unit whose plan isn't full is `unknown` too, see below.
+   A unit whose plan isn't full is `unknown` too, see below. So is one whose readable plan is too long to be saved, see
+   "Private bundle" in section 6, because nobody could review it.
 7. Delete `/scratch/<id>` and the download directory, including after a failure.
 8. Write `summary.json`, then update the check and comment.
 
@@ -409,7 +410,13 @@ some of them:
 - **When a checkout fails**, git's exit code says whether it, or a process it started, was killed. Otherwise the server
   looks for damage in its clone, checks out `main` alone and compares the size of the PR's files with the free space. If
   all of that is fine, the PR is to blame, for example because of a file name that is too long.
-  If `main` alone fails, no PR is to blame, so the commit is tried again for as long as it takes.
+  If `main` alone fails, no PR is to blame, so the commit is tried again for as long as it takes. A volume without enough
+  space for `main` is different, see the next point.
+- **When a volume runs out of space** before Terragrunt runs, the PR's commits may be what fills it, even if only `main`
+  doesn't fit next to them. So the server deletes the clone and the checkout, then downloads and checks out `main` alone. If
+  that works, the attempt counts. If not, the volume is too small for any plan, and no PR is to blame.
+- **When the clone is damaged**, it is deleted and the next attempt downloads it again. Usually a disk or a crash is to blame, so this
+  doesn't count the first time for a commit. If it happens again with that commit, it does.
 - **When a plan doesn't cover every unit**, the server may be to blame if Terragrunt was killed, a volume ran out of space
   during the plan, or the server's check of itself fails now. The same goes if git can't list the checkout's submodules or
   `gruntled` can't be put in place of OpenTofu, because nothing from the PR has run by then. If not, the PR is to blame,
@@ -434,7 +441,8 @@ count doesn't. Both are accepted, because the next attempt decides again.
 #### Cleaning up
 
 What one PR leaves on a volume must not keep the others from being planned. So before the server checks itself for a plan, and
-right after an attempt during which a volume ran out of space, it deletes what earlier plans left. This is never charged to a PR.
+right after an attempt during which a volume ran out of space, it deletes what earlier plans left. That includes attempts that
+only compare a commit because the server can't plan. This is never charged to a PR.
 It stops when the plan is cancelled, and goes on later where it stopped.
 
 | What a PR can leave | What happens to it |
@@ -452,6 +460,9 @@ moved to `/data/work/unsaved-state`, and the server's log says so. One with the 
 a commit and is just deleted. The directory holds at most 64 MiB, because a PR can write files with this name as well. Any
 more are deleted, which the log says too. Nothing is blocked, and nobody but the operator deletes what is in there.
 
+This finds only files that are still there at the next cleanup. A plan deletes its own download directory when it ends, and an
+`errored.tfstate` that a hook left in there is deleted with it.
+
 #### Attempts
 
 A commit gets at most 5 attempts, so no PR can block the queue or crash the server forever. The number is in
@@ -462,8 +473,11 @@ attempt ends. If that can't be written, the attempt doesn't start, and the serve
 |---|---|
 | The server may be to blame, but the PR could be too, see above | Yes |
 | The commit can't be downloaded, but `main` can | Yes |
+| A volume ran out of space, but `main` alone fits | Yes |
+| The clone was damaged, again with this commit | Yes |
 | Never: the server crashed, was killed or ran out of memory | Yes |
-| The PR can't be to blame: the server can't plan anything, GitHub is unavailable or `main` can't be checked out | No |
+| The PR can't be to blame: the server can't plan anything, GitHub is unavailable, or `main` can't be checked out or doesn't fit on its own | No |
+| The clone was damaged, for the first time with this commit | No |
 | Cancelled, or stopped with the server, even if that happens while the server works out who is to blame | No |
 
 - The waits between attempts start at the poll interval and double, up to 15 minutes. After a crash, the wait starts with
@@ -758,8 +772,22 @@ A resource that is forgotten and then created again is high risk because of the 
 ```
 private/plans/<unit>.txt     tofu show output
 private/errors/<unit>.txt    error text from the report
-private/log.txt              full Terragrunt log
+private/log.txt              Terragrunt log
 ```
+
+A PR can make all of these huge, and they stay for as long as the run. So a plan or drift check saves at most:
+
+| What | Limit | What happens to the rest |
+|---|---|---|
+| Log | 16 MiB | The first and the last 8 MiB stay. A line between them says how much was cut, and so does `log_cut` in `run.json` |
+| Readable plans of all units | 32 MiB | A unit whose plan doesn't fit is `unknown`, so the plan isn't complete. Its error text says why |
+| Error texts | 1 MiB for a unit, 8 MiB for all | The beginning and the end stay, with a line between them |
+
+The limits are far above what a normal plan needs. The log takes no space in scratch: `gruntled` reads
+everything that Terragrunt prints and keeps only the beginning and the end, in memory. So Terragrunt never fails because of
+the limit. The log of an apply is never cut and goes through a file in scratch, because it can contain a printed state. An apply's plans
+and errors aren't cut either. Names and the number of units have no limit. A `summary.json` above 16 MiB is saved
+but not read, so what happened in that run is shown as unknown and never counts as complete.
 
 `tofu show` hides only values marked sensitive. Anything a provider or module failed to mark is visible in the private UI.
 
@@ -1315,7 +1343,8 @@ They also run in CI. Level 3 must cover:
 - A plan that is outdated, and one that never ends.
 - A PR that crashes the server at each attempt, and one with links that would need more memory than the server has.
 - A commit whose download needs more memory than the server has, and an outage of GitHub's downloads.
-- A PR that fills the volume, while others still get their plans.
+- A PR that fills the volume, one that leaves no space for `main`, and one whose log is larger than the volume, while others
+  still get their plans.
 - A failed state save, then `unblock`.
 - A credential replaced while the server is running.
 - A results volume without any space, and old runs that expire with and without GitHub.

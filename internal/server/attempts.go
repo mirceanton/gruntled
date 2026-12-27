@@ -1,9 +1,11 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"fmt"
 
+	"github.com/mirceanton/gruntled/internal/git"
 	"github.com/mirceanton/gruntled/internal/reason"
 	"github.com/mirceanton/gruntled/internal/result"
 	"github.com/mirceanton/gruntled/internal/store"
@@ -20,6 +22,8 @@ type attempts struct {
 	Running bool `json:"running,omitempty"`
 	// Crashed means that the last attempt never ended.
 	Crashed bool `json:"crashed,omitempty"`
+	// Damaged means that an attempt found the clone damaged, and wasn't counted because of that.
+	Damaged bool `json:"damaged,omitempty"`
 	waiting
 }
 
@@ -135,4 +139,40 @@ func (s *server) failAttempt(pr store.PullRequest, err error) error {
 // giveUp saves a failed run for a commit that had all its attempts. It needs nothing from the commit.
 func (s *server) giveUp(pr store.PullRequest, details string) error {
 	return s.saveFailed(pr, result.GaveUp, fmt.Sprintf("gave up after %d attempts\n%s", result.MaxAttempts, details))
+}
+
+// failDamaged ends an attempt that found the clone damaged. Usually a disk or a crash is to blame, so the first time doesn't
+// count. But nobody can tell, so it does if this happens again.
+func (s *server) failDamaged(pr store.PullRequest, err error) error {
+	if s.answers.attemptsOf(pr).Damaged {
+		return s.failAttempt(pr, err)
+	}
+	s.recordAttempt(pr, errors.Join(s.answers.updateAttempts(pr, func(known *attempts) { known.Damaged = true }), s.answers.failAttempt(pr, false)))
+	return err
+}
+
+// failFull ends an attempt during which a volume ran out of space. It counts, unless the branch doesn't even fit on its own.
+func (s *server) failFull(ctx, limited context.Context, pr store.PullRequest, err error) error {
+	fits := s.branchFits(ctx, limited)
+	switch {
+	case ctx.Err() != nil:
+		return err
+	case !fits && limited.Err() == nil:
+		s.recordAttempt(pr, s.answers.failAttempt(pr, false))
+		return err
+	}
+	return s.failAttempt(pr, err)
+}
+
+// branchFits reports whether the branch can be fetched and checked out if there is nothing of any pull request.
+func (s *server) branchFits(ctx, limited context.Context) bool {
+	s.ranOut = true
+	if s.cleanUp(ctx) != nil {
+		return false
+	}
+	space := s.config.watchSpace()
+	defer space.stop()
+	branch := "refs/heads/" + s.config.branch
+	return s.forge.FetchBranch(limited, s.clone(), s.config.branch) == nil &&
+		git.CheckOutMerged(limited, s.clone(), s.config.run.Repo, s.config.branch, branch) == nil && space.problem() == nil
 }

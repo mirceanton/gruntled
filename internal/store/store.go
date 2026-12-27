@@ -53,6 +53,8 @@ type record struct {
 	// These are in summary.json too, but a run that fails early has none.
 	RemovedUnits []string          `json:"removed_units,omitempty"`
 	NotPlanned   result.NotPlanned `json:"not_planned,omitempty"`
+	// LogCut is how many bytes the saved log lacks.
+	LogCut int64 `json:"log_cut,omitempty"`
 }
 
 // PullRequest is one commit of a pull request.
@@ -218,8 +220,9 @@ func (r *Run) Summary() (result.PublicSummary, error) {
 	return summary, nil
 }
 
-// SaveLog saves what the tools printed in the private bundle.
-func (r *Run) SaveLog(text []byte) error {
+// SaveLog saves what the tools printed in the private bundle. cut is how many bytes were left out of it, and Finish saves that.
+func (r *Run) SaveLog(text []byte, cut int64) error {
+	r.record.LogCut = cut
 	return r.save(logName, text)
 }
 

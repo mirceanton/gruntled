@@ -665,17 +665,7 @@ func (s *server) plan(ctx context.Context, pr store.PullRequest) error {
 	limited, stop := context.WithTimeout(ctx, s.config.runTimeout)
 	defer stop()
 	space := s.config.watchSpace()
-	defer func() {
-		space.stop()
-		if space.problem() == nil {
-			return
-		}
-		// Until there is space again, not even the end of the attempt can be saved.
-		s.ranOut = true
-		if err := s.cleanUp(ctx); err != nil && ctx.Err() == nil {
-			s.report("a volume ran out of space and stays full for now", err)
-		}
-	}()
+	defer s.freeSpace(ctx, space)
 
 	repo := s.clone()
 	err = s.forge.Fetch(limited, repo, s.config.branch, pr.Head)
@@ -686,11 +676,14 @@ func (s *server) plan(ctx context.Context, pr store.PullRequest) error {
 			return err
 		// All of these can mean that the commit is too big.
 		case full != nil:
-			return s.failAttempt(pr, reason.Wrap(reason.Of(full), errors.New(err.Error())))
+			return s.failFull(ctx, limited, pr, reason.Wrap(reason.Of(full), errors.New(err.Error())))
 		case limited.Err() != nil:
 			return s.failAttempt(pr, reason.Wrap("fetching the commit took longer than GRUNTLED_RUN_TIMEOUT", err))
 		case errors.Is(err, git.ErrSlow):
 			return s.failAttempt(pr, err)
+		// The clone is gone, so the branch could be downloaded whatever the reason was.
+		case errors.Is(err, git.ErrDamaged):
+			return s.failDamaged(pr, err)
 		case errors.Is(err, git.ErrMissing):
 			s.recordAttempt(pr, s.answers.failAttempt(pr, false))
 			return err
@@ -701,6 +694,11 @@ func (s *server) plan(ctx context.Context, pr store.PullRequest) error {
 		switch {
 		case ctx.Err() != nil:
 			return err
+		// What the commit left may be in the way.
+		case branchErr != nil && space.problem() != nil:
+			return s.failFull(ctx, limited, pr, reason.Wrap(reason.Of(space.problem()), errors.New(err.Error())))
+		case errors.Is(branchErr, git.ErrDamaged):
+			return s.failDamaged(pr, branchErr)
 		case branchErr != nil && limited.Err() == nil:
 			s.recordAttempt(pr, s.answers.failAttempt(pr, false))
 			return err
@@ -729,9 +727,14 @@ func (s *server) plan(ctx context.Context, pr store.PullRequest) error {
 		return errors.Join(reason.Wrap(unusable.Reason, err), s.saveFailed(pr, why, unusable.Details))
 	case limited.Err() != nil:
 		return s.failAttempt(pr, reason.Wrap("checking out the commit took longer than GRUNTLED_RUN_TIMEOUT", errors.Join(limited.Err(), err)))
+	case errors.Is(err, git.ErrBranch) && (errors.Is(err, git.ErrSpace) || space.problem() != nil):
+		// The commits of the pull request take space in the clone, whether or not they can be checked out.
+		return s.failFull(ctx, limited, pr, reason.Wrap("GRUNTLED_WORK_DIR ran out of space", err))
 	case errors.Is(err, git.ErrBranch):
 		s.recordAttempt(pr, s.answers.failAttempt(pr, false))
 		return reason.Wrap("GRUNTLED_BRANCH can't be checked out", err)
+	case errors.Is(err, git.ErrDamaged):
+		return s.failDamaged(pr, reason.Wrap("the clone was damaged and will be fetched again", err))
 	case err != nil:
 		return s.failAttempt(pr, reason.Wrap("the merged commit could not be checked out", err))
 	case compareErr != nil:
@@ -756,6 +759,9 @@ func (s *server) plan(ctx context.Context, pr store.PullRequest) error {
 	// Trying again would only take as long again, while everything else waits.
 	case errors.Is(err, run.ErrTimeLimit):
 		return reason.Wrap("it took longer than GRUNTLED_RUN_TIMEOUT", err)
+	case !excused && space.problem() != nil:
+		// Not even the start or the end of the run could be saved. If one was saved, this attempt is forgotten.
+		return s.failFull(ctx, limited, pr, reason.Wrap(reason.Of(space.problem()), err))
 	default:
 		s.recordAttempt(pr, s.answers.failAttempt(pr, excused))
 	}
@@ -784,6 +790,8 @@ func (s *server) planNothing(ctx context.Context, pr store.PullRequest) (answere
 	// The server's check of itself may have used up the attempt's time.
 	limited, stop := context.WithTimeout(ctx, s.config.runTimeout)
 	defer stop()
+	space := s.config.watchSpace()
+	defer s.freeSpace(ctx, space)
 	err = s.forge.Fetch(limited, s.clone(), s.config.branch, pr.Head)
 	var changes *git.Changes
 	if err == nil {

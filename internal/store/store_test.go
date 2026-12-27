@@ -124,7 +124,7 @@ func TestRunsComeAndGoWhole(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := errors.Join(run.SaveLog([]byte("log")), run.Discard()); err != nil {
+		if err := errors.Join(run.SaveLog([]byte("log"), 0), run.Discard()); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -208,7 +208,7 @@ func TestNewFilesAppearWhole(t *testing.T) {
 	run := newRun(t, t.TempDir())
 	data := bytes.Repeat([]byte("x"), 32<<20)
 	saved := make(chan error)
-	go func() { saved <- run.SaveLog(data) }()
+	go func() { saved <- run.SaveLog(data, 0) }()
 	for {
 		if info, err := os.Stat(filepath.Join(run.Dir, "private/log.txt")); err == nil {
 			if info.Size() != int64(len(data)) {

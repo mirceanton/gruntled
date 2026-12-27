@@ -225,6 +225,9 @@ func (e *UnusableError) Error() string { return e.Reason + ": " + e.Details }
 // ErrBranch means that the branch can't be checked out even on its own.
 var ErrBranch = errors.New("the branch can't be checked out")
 
+// ErrSpace means that there isn't enough space for that, next to everything else in the clone.
+var ErrSpace = errors.New("not enough space for the branch")
+
 // CheckOutMerged merges commit into a branch of the bare repo in dir and checks the result out in checkout, replacing
 // what is there. If anything has run in there, call disk.RemoveAll first, so that no state is lost. The branch itself doesn't change. The error is an UnusableError if the commit is to blame. After any
 // other, trying again can help.
@@ -243,11 +246,13 @@ func CheckOutMerged(ctx context.Context, dir, checkout, branch, commit string) e
 		return errors.Join(fmt.Errorf("%w: %w", ErrDamaged, err), os.RemoveAll(dir))
 	}
 	branchErr := checkOutMerged(ctx, dir, checkout, branch, branch)
-	fit := fits(ctx, dir, commit)
+	fit, branchFits := fits(ctx, dir, commit), fits(ctx, dir, branch)
 	switch {
 	// Then neither says anything about the branch or the commit.
 	case ctx.Err() != nil:
 		return errors.Join(ctx.Err(), err)
+	case branchErr != nil && !branchFits:
+		return fmt.Errorf("%w: %w: %w", ErrBranch, ErrSpace, branchErr)
 	case branchErr != nil:
 		return fmt.Errorf("%w: %w", ErrBranch, branchErr)
 	case !fit:

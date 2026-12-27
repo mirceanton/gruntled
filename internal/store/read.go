@@ -64,6 +64,8 @@ type SavedRun struct {
 	RemovedUnits []string
 	// NotPlanned says why a run that failed planned nothing. It is empty if that isn't known.
 	NotPlanned result.NotPlanned
+	// LogCut is how many bytes were left out when the log was saved.
+	LogCut int64
 	// AllApplied is true if an apply failed only after it had applied every unit, for example while it was cleaning up.
 	AllApplied bool
 	// Problem says why the files can't be relied on. It is empty if they can.
@@ -292,6 +294,7 @@ func (r *SavedRun) readRecord(now time.Time) (Status, error) {
 		return "", errors.New("run.json belongs to another run")
 	}
 	r.Title, r.Commit, r.Head, r.Attempt, r.EndedAt = saved.Title, saved.Commit, saved.Head, saved.Attempt, saved.EndedAt
+	r.LogCut = max(0, saved.LogCut)
 	if r.PR != 0 && (r.Commit == "" || !strings.HasPrefix(r.Head, r.Commit)) {
 		// It could be the plan of any commit.
 		r.Head, r.Commit = "", ""

@@ -954,3 +954,72 @@ terraform {
 	hub.SetPullRequest(3, last)
 	expectCheck(t, hub, last, "")
 }
+
+// TestSmallVolume needs a volume of 64 MiB for all of the server's data.
+func TestSmallVolume(t *testing.T) {
+	hub := serveSecrets(t)
+	// Without a provider, a plan needs hardly any space.
+	for _, dir := range []string{"app", "database", "dns", "network", "secrets"} {
+		if err := os.RemoveAll(filepath.Join(hub.Work, "infrastructure", dir)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	random := func(name string, size int) {
+		data := make([]byte, size)
+		_, _ = rand.Read(data)
+		if err := os.WriteFile(filepath.Join(hub.Work, name), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	random("large", 8<<20)
+	hub.Push(t)
+
+	// Its objects fit, but then main can't be checked out next to them.
+	hub.Checkout(t, "objects")
+	random("infrastructure/larger", 50<<20)
+	objects := hub.Push(t)
+	hub.SetPullRequest(1, objects)
+	waitFor(t, "an attempt that counts", func() bool { count, _ := attemptsOf(t, "1"); return count > 0 })
+
+	// This one prints more than the volume can hold.
+	hub.Checkout(t, "printing")
+	file, err := os.OpenFile(filepath.Join(hub.Work, "infrastructure", "standalone", "terragrunt.hcl"), os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = file.WriteString(`
+terraform {
+  before_hook "print" {
+    commands = ["plan"]
+    execute  = ["sh", "-c", "yes $(printf %01000d 0) | head -c 80000000"]
+  }
+}
+`)
+	if err := errors.Join(err, file.Close()); err != nil {
+		t.Fatal(err)
+	}
+	printing := hub.Push(t)
+	hub.SetPullRequest(2, printing)
+	expectCheck(t, hub, printing, "")
+	var saved struct {
+		LogCut int64 `json:"log_cut"`
+	}
+	record, err := os.ReadFile(onlyRun(t, "pr2", "run.json"))
+	if err := errors.Join(err, json.Unmarshal(record, &saved)); err != nil {
+		t.Fatal(err)
+	}
+	log, err := os.ReadFile(onlyRun(t, "pr2", "private/log.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(log) > 17<<20 || saved.LogCut < 40<<20 || !strings.Contains(string(log), fmt.Sprintf("gruntled cut %d bytes here", saved.LogCut)) {
+		t.Errorf("the log has %d bytes, and %d were cut", len(log), saved.LogCut)
+	}
+
+	expectCheck(t, hub, objects, "Gave up")
+	hub.Checkout(t, "after")
+	touch(t, hub)
+	after := hub.Push(t)
+	hub.SetPullRequest(3, after)
+	expectCheck(t, hub, after, "")
+}

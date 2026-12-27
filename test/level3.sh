@@ -8,7 +8,7 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 # shellcheck source=test/common.sh
 source "$root/test/common.sh"
-remove_on_exit runner second bound-first bound-second ui level3 crashing crashes rustfs network network2 secrets secrets2 data data2 downloads killed network3 secrets3 data3 filled small network4 secrets4 data4 image
+remove_on_exit runner second bound-first bound-second ui level3 crashing crashes rustfs network network2 secrets secrets2 data data2 downloads killed network3 secrets3 data3 filled small network4 secrets4 data4 tight tiny network5 secrets5 data5 image
 
 start_rustfs &
 docker build --quiet --tag "${prefix}image" "$root" >/dev/null
@@ -194,6 +194,14 @@ docker volume create --opt type=tmpfs --opt device=tmpfs --opt o=size=300m "${pr
 start_tests filled 4 FilledVolume
 start_runner small 4 --memory 2g --memory-swap 2g --env GRUNTLED_POLL_INTERVAL=200ms
 expect_tests filled small
+
+# A pull request whose objects leave no space for main, and one that prints without end.
+docker network create "${prefix}network5" >/dev/null
+docker network connect --alias rustfs "${prefix}network5" "${prefix}rustfs"
+docker volume create --opt type=tmpfs --opt device=tmpfs --opt o=size=64m "${prefix}data5" >/dev/null
+start_tests tight 5 SmallVolume
+start_runner tiny 5 --memory 2g --memory-swap 2g --env GRUNTLED_POLL_INTERVAL=200ms
+expect_tests tight tiny
 
 # A server that is killed must not keep the next one from starting.
 docker start "${prefix}runner" >/dev/null

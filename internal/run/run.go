@@ -81,7 +81,9 @@ func Fail(ctx context.Context, config Config, kind result.Kind, why result.NotPl
 	if kind == result.KindPlan {
 		saved.SetNotPlanned(why)
 	}
-	return errors.Join(saved.SaveLog([]byte(details+"\n")), saved.Finish(store.Failed, time.Now()))
+	var log shortLog
+	fmt.Fprintln(&log, details)
+	return errors.Join(saved.SaveLog(log.text()), saved.Finish(store.Failed, time.Now()))
 }
 
 // Outcome is what came out of a run that could classify its units.
@@ -203,9 +205,16 @@ func runUnits(ctx context.Context, config Config, kind result.Kind, saved *store
 	}
 	defer func() { err = errors.Join(err, os.RemoveAll(scratch)) }()
 
-	log, err := os.Create(filepath.Join(scratch, "log.txt"))
-	if err != nil {
-		return done, tools, err
+	// An apply can print a state that isn't saved anywhere else, so its log is never cut.
+	var log io.Writer
+	var short shortLog
+	var file *os.File
+	if log = &short; kind == result.KindApply {
+		if file, err = os.Create(filepath.Join(scratch, "log.txt")); err != nil {
+			return done, tools, err
+		}
+		defer func() { err = errors.Join(err, file.Close()) }()
+		log = file
 	}
 	defer func() {
 		if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
@@ -214,19 +223,21 @@ func runUnits(ctx context.Context, config Config, kind result.Kind, saved *store
 		if err != nil {
 			fmt.Fprintln(log, err)
 		}
-		// Not by its name, because what ran could have put something else there.
-		_, readErr := log.Seek(0, io.SeekStart)
-		var text []byte
-		if readErr == nil {
-			text, readErr = io.ReadAll(log)
+		text, cut := short.text()
+		var readErr error
+		if file != nil {
+			// Not by its name, because what ran could have put something else there.
+			if _, readErr = file.Seek(0, io.SeekStart); readErr == nil {
+				text, readErr = io.ReadAll(file)
+			}
 		}
 		if readErr == nil {
-			readErr = saved.SaveLog(text)
+			readErr = saved.SaveLog(text, cut)
 		}
 		if err != nil && readErr == nil {
 			err = fmt.Errorf("%w (details are in the private log of run %s)", err, saved.ID)
 		}
-		err = errors.Join(err, readErr, log.Close())
+		err = errors.Join(err, readErr)
 	}()
 	dir := filepath.Join(config.Repo, config.WorkingDir)
 	missing, inside, err := git.MissingSubmodules(ctx, dir, log)
@@ -239,7 +250,7 @@ func runUnits(ctx context.Context, config Config, kind result.Kind, saved *store
 	if tools, err = terragrunt.ToolVersions(ctx, dir, config.Env, log); err != nil {
 		return done, tools, err
 	}
-	units, err := terragrunt.PlanAll(ctx, dir, config.Env, scratch, missing, log)
+	units, err := terragrunt.PlanAll(ctx, dir, config.Env, scratch, missing, kind != result.KindApply, log)
 	if kind != result.KindApply {
 		return terragrunt.Applied{Units: units}, tools, err
 	}
@@ -252,6 +263,6 @@ func runUnits(ctx context.Context, config Config, kind result.Kind, saved *store
 	if config.Applying != nil {
 		config.Applying()
 	}
-	done, err = terragrunt.ApplyAll(ctx, dir, config.Env, scratch, missing, units, log)
+	done, err = terragrunt.ApplyAll(ctx, dir, config.Env, scratch, missing, units, file)
 	return done, tools, err
 }

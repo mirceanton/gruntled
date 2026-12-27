@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -246,5 +247,70 @@ esac
 	summary, err := os.ReadFile(filepath.Join(outcome.Dir, "summary.json"))
 	if err != nil || !strings.Contains(string(summary), `"result": "complete"`) {
 		t.Errorf("got summary %s and error %v", summary, err)
+	}
+}
+
+// Anyone who opens a pull request can make a tool print without end. But an apply can print a state that is nowhere else.
+func TestLongLogIsCut(t *testing.T) {
+	old := maxLog
+	maxLog = 2000
+	t.Cleanup(func() { maxLog = old })
+	bin := t.TempDir()
+	const script = "#!/bin/sh\necho first >&2; i=0; while [ $i -lt 2000 ]; do echo line >&2; i=$((i+1)); done; echo last >&2; exit 1\n"
+	if err := os.WriteFile(filepath.Join(bin, "terragrunt"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
+	for _, kind := range []result.Kind{result.KindPlan, result.KindDrift, result.KindApply} {
+		dir := t.TempDir()
+		config := Config{Repo: dir, Results: filepath.Join(dir, "results"), Scratch: filepath.Join(dir, "scratch")}
+		if _, err := Execute(t.Context(), config, kind); err == nil {
+			t.Fatal("it worked")
+		}
+		saved, err := store.OpenRuns(config.Results, time.Now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		run := saved.Newest(1)[0]
+		text, _, err := run.LogEnd(1 << 20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.HasPrefix(text, "first\n") || !strings.Contains(text, "\nlast\n") {
+			t.Errorf("%s: the beginning or the end is missing from:\n%s", kind, text)
+		}
+		cut := strings.Contains(text, fmt.Sprintf("gruntled cut %d bytes here", run.LogCut))
+		if want := kind != result.KindApply; cut != want || (run.LogCut > 0) != want || (len(text) < 2200) != want {
+			t.Errorf("%s: %d bytes are left, %d were cut, marked: %t", kind, len(text), run.LogCut, cut)
+		}
+	}
+}
+
+func TestShortLog(t *testing.T) {
+	old := maxLog
+	maxLog = 10
+	t.Cleanup(func() { maxLog = old })
+	for _, test := range []struct {
+		parts      []string
+		start, end string
+		cut        int64
+	}{
+		{nil, "", "", 0},
+		{[]string{"0123456789"}, "01234", "56789", 0},
+		{[]string{"01", "23456", "789"}, "01234", "56789", 0},
+		{[]string{"0123456789a"}, "01234", "6789a", 1},
+		{[]string{"0123", "456789abc", "d", "efghijklm", "n"}, "01234", "jklmn", 14},
+	} {
+		var log shortLog
+		for _, part := range test.parts {
+			if n, err := log.Write([]byte(part)); n != len(part) || err != nil {
+				t.Errorf("got %d, %v", n, err)
+			}
+		}
+		text, cut := log.text()
+		if cut != test.cut || !strings.HasPrefix(string(text), test.start) || !strings.HasSuffix(string(text), test.end) ||
+			cut == 0 && string(text) != test.start+test.end {
+			t.Errorf("%q: got %q, %d", test.parts, text, cut)
+		}
 	}
 }

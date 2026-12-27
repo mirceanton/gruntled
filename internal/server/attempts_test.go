@@ -326,6 +326,107 @@ func TestCleanupsDoNotDisturbPlans(t *testing.T) {
 	}
 }
 
+// A commit whose objects fit leaves too little space to check out the branch next to them. But if the branch never fits, that
+// isn't the commit's fault.
+func TestCommitThatLeavesNoSpaceForTheBranch(t *testing.T) {
+	for _, always := range []bool{false, true} {
+		t.Run(fmt.Sprintf("the branch never fits: %t", always), func(t *testing.T) {
+			e := setUp(t)
+			full := filepath.Join(e.calls, "full")
+			fill(t, func(string) bool { return exists(full) })
+			commit := e.open(t, 1)
+			condition := fmt.Sprintf("GIT_DIR=%q git cat-file -e %s 2>/dev/null", filepath.Join(e.work, "repo.git"), commit)
+			if always {
+				condition = fmt.Sprintf("[ -e %q ]", filepath.Join(e.calls, "always"))
+				write(t, filepath.Join(e.calls, "always"), "")
+			}
+			e.shim(t, "worktree add", fmt.Sprintf("if %s; then touch %q; sleep 0.1; rm %q; exit 128; fi", condition, full, full))
+			e.start(t)
+			if !always {
+				if check := e.check(t, commit); check.Output.Title != "Gave up" {
+					t.Errorf("got check %+v", check)
+				}
+				if got := strings.Count(e.log.String(), "msg=planning pr=1 "); got != 5 {
+					t.Errorf("got %d attempts, want 5", got)
+				}
+				return
+			}
+			eventually(t, "many attempts", func() bool { return strings.Count(e.log.String(), "could not update") > 6 })
+			if got := e.attempts(t, 1); got.Count > 1 || len(e.github.Checks(commit)) > 0 {
+				t.Errorf("the pull request was blamed: %+v", got)
+			}
+			if err := os.Remove(filepath.Join(e.calls, "always")); err != nil {
+				t.Fatal(err)
+			}
+			if check := e.check(t, commit); check.Conclusion != "success" {
+				t.Errorf("got check %+v", check)
+			}
+		})
+	}
+}
+
+// The checkout leaves so little space on a volume that not even the run can be created.
+func TestCommitThatLeavesNoSpaceForARun(t *testing.T) {
+	e := setUp(t)
+	e.github.Checkout(t, "big")
+	write(t, filepath.Join(e.github.Work, "infrastructure", "big"), "")
+	commit := e.github.Push(t)
+	e.github.SetPullRequest(1, commit)
+	big, runs := filepath.Join(e.work, "plan", "infrastructure", "big"), filepath.Join(e.results, "runs")
+	fill(t, func(string) bool { return exists(big) })
+	real, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.shim(t, "worktree add", fmt.Sprintf(`%q "$@"; code=$?; if [ -e %q ]; then chmod 500 %q; else chmod 700 %q; fi; exit $code`, real, big, runs, runs))
+	t.Cleanup(func() { _ = os.Chmod(runs, 0o700) })
+	e.start(t)
+	if check := e.check(t, commit); check.Output.Title != "Gave up" {
+		t.Errorf("got check %+v", check)
+	}
+	if got := strings.Count(e.log.String(), "msg=planning pr=1 "); got != 5 {
+		t.Errorf("got %d attempts, want 5", got)
+	}
+}
+
+// A damaged clone is rarely the commit's fault, but if it happens every time, it can be.
+func TestDamagedCloneIsForgivenOnce(t *testing.T) {
+	for _, step := range []string{"fetch", "checkout"} {
+		t.Run(step, func(t *testing.T) {
+			e := setUp(t)
+			commit := e.open(t, 1)
+			containing := map[string]string{"fetch": "refs/heads/main " + commit, "checkout": "worktree add"}[step]
+			e.shim(t, containing, fmt.Sprintf("echo garbage >%q; exit 128", filepath.Join(e.work, "repo.git", "refs", "heads", "garbage")))
+			e.start(t)
+			if check := e.check(t, commit); check.Output.Title != "Gave up" {
+				t.Errorf("got check %+v", check)
+			}
+			if got := strings.Count(e.log.String(), "msg=planning pr=1 "); got != 6 {
+				t.Errorf("got %d attempts, want one that doesn't count and 5 that do", got)
+			}
+			if !strings.Contains(e.log.String(), "the clone was damaged") {
+				t.Error("the clone wasn't damaged")
+			}
+		})
+	}
+}
+
+// A server that can't plan still fetches each commit once, and that can fill the volume too.
+func TestVolumeThatFillsWithoutAPlan(t *testing.T) {
+	e := setUp(t)
+	e.secret(t, "TG_CONFIG", "other.hcl")
+	t.Setenv("GRUNTLED_POLL_INTERVAL", "10s")
+	full, junk := filepath.Join(e.calls, "full"), filepath.Join(e.work, "repo.git", "objects", "junk")
+	fill(t, func(string) bool { return exists(full) })
+	commit := e.open(t, 1)
+	e.shim(t, "refs/heads/main "+commit, fmt.Sprintf("touch %q %q; sleep 0.2; rm %q; exit 128", junk, full, full))
+	e.start(t)
+	eventually(t, "the attempt", func() bool { return strings.Contains(e.log.String(), "could not update") })
+	if exists(junk) {
+		t.Error("the volume stays full until the next plan")
+	}
+}
+
 // Deleting what one pull request left can take longer than any limit. That isn't the next one's fault.
 func TestSlowCleanupIsNobodysFault(t *testing.T) {
 	e := setUp(t)

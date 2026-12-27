@@ -98,6 +98,19 @@ func (s *server) cleanUp(ctx context.Context) error {
 	return reason.Wrap("what earlier plans left can't be deleted", err)
 }
 
+// freeSpace cleans up at the end of an attempt if a volume ran out of space during it. Until then, not even the end of the
+// attempt can be saved.
+func (s *server) freeSpace(ctx context.Context, space *spaceWatch) {
+	space.stop()
+	if space.problem() == nil {
+		return
+	}
+	s.ranOut = true
+	if err := s.cleanUp(ctx); err != nil && ctx.Err() == nil {
+		s.report("a volume ran out of space and stays full for now", err)
+	}
+}
+
 // keepState moves a file out of the last plan's checkout if it holds a state that isn't saved anywhere else.
 func (s *server) keepState(ctx context.Context, file string) error {
 	if filepath.Base(file) != unsavedState {
