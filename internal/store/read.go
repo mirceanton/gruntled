@@ -60,6 +60,8 @@ type SavedRun struct {
 	Tools   terragrunt.Versions
 	// Units is empty if the run has no usable summary.
 	Units []SavedUnit
+	// AllApplied is true if an apply failed only after it had applied every unit, for example while it was cleaning up.
+	AllApplied bool
 	// Problem says why the files can't be relied on. It is empty if they can.
 	Problem string
 
@@ -346,11 +348,13 @@ func (r *SavedRun) readSummary(succeeded bool) error {
 		// Only an apply can have done something before it was interrupted, see section 6 of docs/design.md.
 		r.Units = nil
 	}
+	want := result.Summarise(r.ID, r.Kind, r.PR, r.Commit, r.Tools, units)
 	if !succeeded {
+		// Even if every unit that is listed was applied, there may be others that the apply couldn't list. Then it isn't complete.
+		r.AllApplied = r.outcome == DidFail && r.Kind == result.KindApply && saved.Result == result.Complete && want.Result == result.Complete
 		return nil
 	}
 
-	want := result.Summarise(r.ID, r.Kind, r.PR, r.Commit, r.Tools, units)
 	outcome := map[result.Completion]Outcome{result.Complete: Planned, result.Clean: Clean, result.Drifted: Drifted}[want.Result]
 	risk := saved.Risk == want.Risk
 	if r.Kind == result.KindApply {

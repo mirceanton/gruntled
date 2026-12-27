@@ -2,6 +2,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"flag"
@@ -12,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"text/tabwriter"
 
@@ -50,7 +52,7 @@ func main() {
 	command, full, err := parseArgs(os.Args[1:])
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "gruntled:", err)
-		fmt.Fprintln(os.Stderr, "usage: gruntled plan|drift [--output full] | gruntled serve | gruntled ui | gruntled version")
+		fmt.Fprintln(os.Stderr, "usage: gruntled plan|apply|drift [--output full] | gruntled serve | gruntled ui | gruntled version")
 		os.Exit(1)
 	}
 	if command == "version" {
@@ -62,7 +64,19 @@ func main() {
 	}
 	// Never restore the default handling: a second signal must not stop the cleanup after the first.
 	ctx, _ := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
-	outcome, err := plan(ctx, os.Stdout, result.Kind(command), full || printsFullByDefault(os.Stdout))
+	var applying atomic.Bool
+	if command == string(result.KindApply) {
+		// Ctrl-C also ends whatever reads the output. Writing to it must not end gruntled before the apply has stopped.
+		signal.Notify(make(chan os.Signal, 1), syscall.SIGPIPE)
+		context.AfterFunc(ctx, func() {
+			if !applying.Load() {
+				return
+			}
+			fmt.Fprintln(os.Stderr, "gruntled: stopping. This can take a while, because state must be saved. Killing gruntled now could lose it")
+		})
+	}
+	outcome, err := execute(ctx, os.Stdout, result.Kind(command), full || printsFullByDefault(os.Stdout),
+		func() { applying.Store(true) })
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "gruntled:", err)
 		os.Exit(1)
@@ -84,8 +98,8 @@ func exitCode(outcome *run.Outcome) int {
 
 // parseArgs returns the command, and reports whether private output was requested.
 func parseArgs(args []string) (command string, full bool, err error) {
-	if len(args) == 0 || args[0] != "plan" && args[0] != "drift" && args[0] != "version" {
-		return "", false, errors.New("the command must be plan, drift, serve, ui or version")
+	if len(args) == 0 || args[0] != "plan" && args[0] != "apply" && args[0] != "drift" && args[0] != "version" {
+		return "", false, errors.New("the command must be plan, apply, drift, serve, ui or version")
 	}
 	command = args[0]
 	flags := flag.NewFlagSet(command, flag.ContinueOnError)
@@ -113,34 +127,46 @@ func printsFullByDefault(stdout *os.File) bool {
 	return term.IsTerminal(int(stdout.Fd())) && (ci == "" || ci == "false")
 }
 
-// plan plans every unit, for a plan or a drift check. It prints and returns the results. Only the
-// public summary is printed unless full is set.
-func plan(ctx context.Context, w io.Writer, kind result.Kind, full bool) (*run.Outcome, error) {
+// execute carries out a run, and prints and returns the results. Only the public summary is printed unless full is set.
+// applying is called when an apply is about to start.
+func execute(ctx context.Context, w io.Writer, kind result.Kind, full bool, applying func()) (*run.Outcome, error) {
 	config, err := run.ConfigFromEnv(".")
 	if err != nil {
 		return nil, err
 	}
-	outcome, err := run.Execute(ctx, config, kind)
-	if err != nil {
-		return nil, err
+	config.Applying = applying
+	outcome, runErr := run.Execute(ctx, config, kind)
+	if outcome == nil {
+		return nil, runErr
+	}
+	if len(outcome.Unsaved) > 0 {
+		// Whatever happens to the rest of the output, nobody may miss this.
+		defer fmt.Fprintf(os.Stderr, "gruntled: a state couldn't be saved, the private log of run %s says where it is. Recover it before the next apply\n",
+			outcome.Summary.RunID)
 	}
 	if full {
 		printPrivate(w, outcome.Units)
 	}
 	if err := printSummary(w, outcome.Summary); err != nil {
-		return nil, err
+		return nil, errors.Join(runErr, err)
 	}
 	if full {
 		if outcome.Unexplained() {
 			if err := printLogEnd(w, outcome.LogFile); err != nil {
-				return nil, err
+				return nil, errors.Join(runErr, err)
 			}
 		}
 		fmt.Fprintf(w, "\nSaved in %s\n", outcome.Dir)
-	} else if outcome.Unexplained() {
+		return outcome, runErr
+	}
+	if outcome.Unexplained() {
 		fmt.Fprintf(os.Stderr, "gruntled: some units are unknown, details are in the private log of run %s\n", outcome.Summary.RunID)
 	}
-	return outcome, nil
+	if outcome.Locked() {
+		// Who holds it is a user and host name, so that is private.
+		fmt.Fprintf(os.Stderr, "gruntled: the state of some units is locked, the private errors of run %s say by whom\n", outcome.Summary.RunID)
+	}
+	return outcome, runErr
 }
 
 func printPrivate(w io.Writer, units []terragrunt.Unit) {
@@ -171,10 +197,13 @@ func printLogEnd(w io.Writer, file string) error {
 // summary, because it also runs in public CI.
 func printSummary(w io.Writer, summary result.PublicSummary) error {
 	table := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	if summary.Kind == result.KindApply {
+		fmt.Fprintln(table, "\t\tPLANNED")
+	}
 	fmt.Fprintln(table, "UNIT\tSTATUS\tCREATE\tUPDATE\tREPLACE\tDESTROY\tIMPORT\tFORGET\tMOVE\tOUTPUT\tPROVISIONAL")
 	for _, unit := range summary.Units {
 		counts := "-\t-\t-\t-\t-\t-\t-\t-"
-		if c := unit.Counts; c != nil {
+		if c := cmp.Or(unit.Counts, unit.PlannedCounts); c != nil {
 			counts = fmt.Sprintf("%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d",
 				c.Create, c.Update, c.Replace, c.Destroy, c.Import, c.Forget, c.Move, c.Output)
 		}

@@ -23,6 +23,7 @@ func TestExitCode(t *testing.T) {
 		{store.Succeeded, result.Clean, 0},
 		{store.Succeeded, result.Drifted, 2},
 		{store.Failed, result.Incomplete, 1},
+		{store.Interrupted, result.Incomplete, 1},
 		// The run's status decides, whatever its result says.
 		{store.Failed, result.Clean, 1},
 		{store.Failed, result.Drifted, 1},

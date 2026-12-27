@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/mirceanton/gruntled/internal/git"
@@ -29,7 +30,10 @@ type Config struct {
 	Env []string
 	// Excuse is asked about a run that is about to fail, with its error if there is one. If it returns an error, something
 	// other than the project is to blame, so the run is deleted and that error is returned. It can be nil.
+	// It isn't asked about an apply that has started, whose record and downloads must stay whatever is to blame.
 	Excuse func(error) error
+	// Applying is called when the plan is done and an apply is about to start. It can be nil.
+	Applying func()
 }
 
 // start records a new run.
@@ -65,6 +69,8 @@ type Outcome struct {
 	Summary result.PublicSummary
 	// Units holds the readable plans and errors. It is private.
 	Units []terragrunt.Unit
+	// Unsaved holds the files with state that an apply couldn't save, see terragrunt.Applied. It is private.
+	Unsaved []string
 	// Dir is where the run was saved, and LogFile is its private log.
 	Dir, LogFile string
 }
@@ -80,29 +86,55 @@ func (o *Outcome) Unexplained() bool {
 	return false
 }
 
+// Locked reports whether a unit wasn't applied because someone else holds the lock of its state. Its Lock says who.
+func (o *Outcome) Locked() bool {
+	return slices.ContainsFunc(o.Units, func(u terragrunt.Unit) bool { return u.Lock != nil })
+}
+
 // ErrTimeLimit means that a run was stopped because the deadline of its context had passed.
 var ErrTimeLimit = errors.New("the run was stopped at its time limit")
 
-// Execute plans every unit and saves the run. A unit that isn't planned makes the run's status failed, but isn't an
-// error, and neither is drift. If ctx is cancelled, Execute stops Terragrunt, deletes the scratch files and records the
-// run as interrupted. If the deadline of ctx passes, it does the same but records the run as failed, because an
-// interrupted run is worth repeating and this one would only take as long again. Excuse isn't asked about it.
+// Execute plans every unit, applies them all if kind is an apply, and saves the run. A unit that isn't planned or applied
+// makes the run's status failed, but isn't an error, and neither is drift. If ctx is cancelled, Execute stops Terragrunt,
+// deletes the scratch files and records the run as interrupted. If the deadline of ctx passes, it does the same but records
+// the run as failed, because an interrupted run is worth repeating and this one would only take as long again. Excuse isn't
+// asked about it.
+//
+// Once an apply has started, Execute always returns what is known about the units, even along with an error.
 func Execute(ctx context.Context, config Config, kind result.Kind) (*Outcome, error) {
 	saved, err := start(ctx, config, kind)
 	if err != nil {
 		return nil, err
 	}
 
-	units, tools, err := planAll(ctx, config, saved)
+	done, tools, err := runUnits(ctx, config, kind, saved)
+	units, applied := done.Units, done.Started
+	classify := result.Classify
+	if kind == result.KindApply {
+		classify = result.ClassifyApply
+	}
 	outcome := &Outcome{
 		Status:  store.Failed,
-		Summary: result.Summarise(saved.ID, kind, saved.PR(), saved.Commit(), tools, result.Classify(units)),
+		Summary: result.Summarise(saved.ID, kind, saved.PR(), saved.Commit(), tools, classify(units)),
 		Units:   units,
+		Unsaved: done.Unsaved,
 		Dir:     saved.Dir,
 		LogFile: saved.LogFile(),
 	}
 	tooLong := errors.Is(err, ErrTimeLimit)
 	switch {
+	case applied:
+		// Something may have changed, so what is known must be saved whatever else happened.
+		if !done.Complete {
+			outcome.Summary.Result = result.Incomplete
+		}
+		if errors.Is(err, context.Canceled) {
+			outcome.Status, err = store.Interrupted, errors.New("interrupted")
+		}
+		err = errors.Join(err, saved.SaveResults(units, outcome.Summary))
+		if err == nil && outcome.Summary.Result == result.Complete {
+			outcome.Status = store.Succeeded
+		}
 	case tooLong:
 	case errors.Is(ctx.Err(), context.Canceled):
 		outcome.Status, err = store.Interrupted, errors.New("interrupted")
@@ -112,32 +144,36 @@ func Execute(ctx context.Context, config Config, kind result.Kind) (*Outcome, er
 			outcome.Status = store.Succeeded
 		}
 	}
-	if outcome.Status == store.Failed && config.Excuse != nil && !tooLong {
+	if outcome.Status == store.Failed && config.Excuse != nil && !applied && !tooLong {
 		if problem := config.Excuse(err); problem != nil {
 			return nil, errors.Join(problem, err, saved.Discard())
 		}
 	}
 	if err := errors.Join(err, saved.Finish(outcome.Status, time.Now())); err != nil {
+		if applied {
+			return outcome, err
+		}
 		return nil, err
 	}
 	return outcome, nil
 }
 
-// planAll plans every unit and saves the log. It deletes everything else Terragrunt wrote for the run.
-func planAll(ctx context.Context, config Config, saved *store.Run) (units []terragrunt.Unit, tools terragrunt.Versions, err error) {
+// runUnits plans every unit, applies them all if kind is an apply, and saves the log. After a plan it only sets the units.
+// It deletes everything else Terragrunt wrote for the run, except the downloads of an apply that didn't fully succeed.
+func runUnits(ctx context.Context, config Config, kind result.Kind, saved *store.Run) (done terragrunt.Applied, tools terragrunt.Versions, err error) {
 	if err := os.MkdirAll(config.Scratch, 0o700); err != nil {
-		return nil, tools, err
+		return done, tools, err
 	}
 	// Plan JSON holds sensitive values in plain text, so it must not outlive this function.
 	scratch := filepath.Join(config.Scratch, saved.ID)
 	if err := os.Mkdir(scratch, 0o700); err != nil {
-		return nil, tools, err
+		return done, tools, err
 	}
 	defer func() { err = errors.Join(err, os.RemoveAll(scratch)) }()
 
 	log, err := os.Create(filepath.Join(scratch, "log.txt"))
 	if err != nil {
-		return nil, tools, err
+		return done, tools, err
 	}
 	defer func() {
 		if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
@@ -158,14 +194,27 @@ func planAll(ctx context.Context, config Config, saved *store.Run) (units []terr
 	dir := filepath.Join(config.Repo, config.WorkingDir)
 	missing, inside, err := git.MissingSubmodules(ctx, dir, log)
 	if err != nil {
-		return nil, tools, err
+		return done, tools, err
 	}
 	if inside {
-		return nil, tools, fmt.Errorf("%s is in a submodule that isn't checked out: %s", config.WorkingDir, terragrunt.CheckOutSubmodules)
+		return done, tools, fmt.Errorf("%s is in a submodule that isn't checked out: %s", config.WorkingDir, terragrunt.CheckOutSubmodules)
 	}
 	if tools, err = terragrunt.ToolVersions(ctx, dir, config.Env, log); err != nil {
-		return nil, tools, err
+		return done, tools, err
 	}
-	units, err = terragrunt.PlanAll(ctx, dir, config.Env, scratch, missing, log)
-	return units, tools, err
+	units, err := terragrunt.PlanAll(ctx, dir, config.Env, scratch, missing, log)
+	if kind != result.KindApply {
+		return terragrunt.Applied{Units: units}, tools, err
+	}
+	if err != nil {
+		return done, tools, err
+	}
+	if err := saved.SetLockIdentity(terragrunt.LockIdentity(config.Env)); err != nil {
+		return done, tools, err
+	}
+	if config.Applying != nil {
+		config.Applying()
+	}
+	done, err = terragrunt.ApplyAll(ctx, dir, config.Env, scratch, missing, units, log)
+	return done, tools, err
 }

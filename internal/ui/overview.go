@@ -84,8 +84,12 @@ func (v *view) overview() overviewBody {
 			Text: "After a drift check, this shows whether the infrastructure matches the code."}
 	}
 	if !applied {
+		text := "Infrastructure and code may differ until an apply succeeds."
+		if apply.AllApplied {
+			text = v.incomplete(apply)
+		}
 		body.Attention = append(body.Attention, attention{
-			Tone: "bad", Icon: "rocket", Title: v.headline(apply).Title, Text: "Infrastructure and code may differ until an apply succeeds.",
+			Tone: "bad", Icon: "rocket", Title: v.headline(apply).Title, Text: text,
 			Button: "View apply", Href: "/runs/" + apply.ID, Preview: firstError(apply),
 		})
 	}
