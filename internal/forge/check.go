@@ -3,12 +3,61 @@ package forge
 import (
 	"fmt"
 	"strings"
+	"unicode"
 
 	"github.com/mirceanton/gruntled/internal/result"
 )
 
+// unplanned is what to say about a pull request without units.
+type unplanned struct {
+	conclusion, title, text string
+	// quiet means that it isn't worth a comment.
+	quiet bool
+	// hasRun means that a run has the details.
+	hasRun bool
+}
+
+// whyUnplanned holds everything that depends on why nothing was planned. A reason that isn't here is a failure.
+var whyUnplanned = map[result.NotPlanned]unplanned{
+	result.Fork: {
+		conclusion: "neutral", title: "Not planned", quiet: true,
+		text: "Pull requests from forks are never planned, because that would run their code with access to the infrastructure.",
+	},
+	result.NoInfrastructureChanges: {
+		conclusion: "success", title: "No infrastructure changes", quiet: true,
+		text: "This pull request changes none of the files in `GRUNTLED_INFRA_PATHS`, so there is nothing to plan.",
+	},
+	result.MergeConflict: {
+		conclusion: "failure", title: "Merge conflict", hasRun: true,
+		text: "This pull request conflicts with the branch it targets, so nothing was planned. Resolve the conflict and push the result.",
+	},
+	result.GaveUp: {
+		conclusion: "failure", title: "Gave up", hasRun: true,
+		text: fmt.Sprintf("gruntled gave up after %d attempts, so nothing was planned. Push a new commit to try again.", result.MaxAttempts),
+	},
+	// This only replaces a comment that is there from before the pull request got another target.
+	result.OtherBranch: {
+		conclusion: "neutral", title: "Not planned", quiet: true,
+		text: "This pull request targets a branch that gruntled doesn't apply, so there is nothing to plan.",
+	},
+}
+
+// explain returns what to say about a summary without units, or nil if it has some.
+func explain(summary result.PublicSummary) *unplanned {
+	if why, known := whyUnplanned[summary.NotPlanned]; known {
+		return &why
+	}
+	if summary.NotPlanned == "" && len(summary.Units) > 0 {
+		return nil
+	}
+	return &unplanned{conclusion: "failure", title: "The run failed", text: "No unit was planned.", hasRun: true}
+}
+
 // conclusion returns a check's conclusion, as defined in section 7 of docs/design.md. Anything unrecognised is a failure.
 func conclusion(summary result.PublicSummary) string {
+	if why := explain(summary); why != nil {
+		return why.conclusion
+	}
 	if summary.Result != result.Complete {
 		return "failure"
 	}
@@ -24,9 +73,10 @@ func conclusion(summary result.PublicSummary) string {
 }
 
 func title(summary result.PublicSummary) string {
+	if why := explain(summary); why != nil {
+		return why.title
+	}
 	switch {
-	case len(summary.Units) == 0:
-		return "The run failed"
 	case summary.Result != result.Complete:
 		return "Not every unit was planned"
 	case summary.Risk == result.None:
@@ -37,14 +87,18 @@ func title(summary result.PublicSummary) string {
 	}
 }
 
-// text returns a check's Markdown text. It takes only the public summary, because anyone can read it.
+// text returns a check's Markdown text. It takes only the public summary, because anyone can read it. link leads to the
+// run, if there is one.
 func text(summary result.PublicSummary, link string) string {
-	// GitHub refuses a text of more than 65535 characters.
-	const most = 60000
-	details := "Full plan: " + link + "\n"
-	if len(summary.Units) == 0 {
-		return "No unit was planned.\n\n" + details
+	if why := explain(summary); why != nil {
+		text := why.text + "\n"
+		if why.hasRun {
+			text += "\n" + removed(summary.RemovedUnits) + "Details: " + link + "\n"
+		}
+		return text
 	}
+	// GitHub refuses a text of more than 65535 characters. The rest is for everything around the table.
+	const most = 50000
 	var table strings.Builder
 	unchanged, left := 0, 0
 	for _, unit := range summary.Units {
@@ -56,7 +110,7 @@ func text(summary result.PublicSummary, link string) string {
 		if c := unit.Counts; c != nil {
 			counts = fmt.Sprintf("%d | %d | %d | %d | %s", c.Create, c.Update, c.Replace, c.Destroy, other(*c))
 		}
-		row := fmt.Sprintf("| `%s` | %s | %s |\n", cell.Replace(unit.Name), unit.Status, counts)
+		row := fmt.Sprintf("| %s | %s | %s |\n", code(unit.Name), unit.Status, counts)
 		if table.Len()+len(row) > most {
 			left++
 			continue
@@ -71,6 +125,7 @@ func text(summary result.PublicSummary, link string) string {
 	if left > 0 {
 		b.WriteString(plural(left, "more unit") + " not shown.\n\n")
 	}
+	b.WriteString(removed(summary.RemovedUnits))
 	if unchanged > 0 {
 		verb := "have"
 		if unchanged == 1 {
@@ -78,11 +133,61 @@ func text(summary result.PublicSummary, link string) string {
 		}
 		b.WriteString(plural(unchanged, "unit") + " " + verb + " no changes.\n\n")
 	}
-	return b.String() + details
+	return b.String() + "Full plan: " + link + "\n"
 }
 
-// cell keeps a unit's name inside its table cell. The name comes from a directory in the pull request.
-var cell = strings.NewReplacer("|", "", "`", "", "\n", " ", "\r", " ")
+// commentMarker starts the comment that shows a summary, so that it can be found again. It is invisible.
+func commentMarker(summary result.PublicSummary) string {
+	return "<!-- gruntled " + string(summary.Kind) + " -->"
+}
+
+// comment returns a comment's Markdown text.
+func comment(summary result.PublicSummary, link string) string {
+	heading := title(summary)
+	if explain(summary) == nil && summary.Risk != result.None {
+		heading = strings.ToUpper(string(summary.Risk)) + " risk"
+		if summary.Result != result.Complete {
+			heading += ", not every unit was planned"
+		}
+	}
+	return fmt.Sprintf("%s\n**gruntled %s: %s** (commit %s)\n\n%s",
+		commentMarker(summary), summary.Kind, heading, code(summary.Commit), text(summary, link))
+}
+
+// removed returns the note about units that were removed. No plan shows them, because Terragrunt can't see them any more.
+func removed(names []string) string {
+	if len(names) == 0 {
+		return ""
+	}
+	const most = 10000
+	list, shown := "", 0
+	for _, name := range names {
+		next := code(name)
+		if shown > 0 {
+			next = ", " + next
+		}
+		if len(list)+len(next) > most {
+			break
+		}
+		list += next
+		shown++
+	}
+	if left := len(names) - shown; left > 0 {
+		list = strings.TrimSpace(list + fmt.Sprintf(" and %d more", left))
+	}
+	return "**" + plural(len(names), "unit") + " removed, resources not destroyed:** " + list + "\n\n"
+}
+
+// code shows a name as it is, even in a table. The name comes from a directory in the pull request, so nothing in it may
+// end the code, where it could mention someone, add a link or pass for something else.
+func code(name string) string {
+	return "`" + strings.Map(func(r rune) rune {
+		if r == '`' || r == '|' || !unicode.IsPrint(r) {
+			return '?'
+		}
+		return r
+	}, name) + "`"
+}
 
 // other lists the counts without a column of their own.
 func other(c result.Counts) string {

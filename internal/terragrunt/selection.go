@@ -213,3 +213,10 @@ func isConfigFile(name string) bool {
 func containsIgnored(path string) bool {
 	return slices.ContainsFunc(strings.Split(path, "/"), ignoredDirectory)
 }
+
+// IsUnitFile reports whether Terragrunt looks for a unit or a stack in a file, whose path is relative to the working
+// directory.
+func IsUnitFile(path string) bool {
+	name := filepath.Base(path)
+	return (name == unitFile || name == stackFile) && !containsIgnored(path)
+}

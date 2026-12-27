@@ -142,7 +142,7 @@ func replaceFile(file, text string) error {
 
 // readRecord returns the problem in a record, or nil if that says there is none. Without a record, the problem is missing.
 func readRecord(file, missing string) error {
-	text, err := os.ReadFile(file)
+	text, err := readFile(file)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 		return errors.New(missing)

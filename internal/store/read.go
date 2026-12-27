@@ -60,6 +60,12 @@ type SavedRun struct {
 	Tools   terragrunt.Versions
 	// Units is empty if the run has no usable summary.
 	Units []SavedUnit
+	// RemovedUnits names the units that the pull request deletes. No plan shows them.
+	RemovedUnits []string
+	// NotPlanned says why a run that failed planned nothing. It is empty if that isn't known.
+	NotPlanned result.NotPlanned
+	// LogCut is how many bytes were left out when the log was saved.
+	LogCut int64
 	// AllApplied is true if an apply failed only after it had applied every unit, for example while it was cleaning up.
 	AllApplied bool
 	// Problem says why the files can't be relied on. It is empty if they can.
@@ -291,6 +297,7 @@ func (r *SavedRun) readRecord(now time.Time) (Status, error) {
 		return "", errors.New("run.json belongs to another run")
 	}
 	r.Title, r.Commit, r.Head, r.Attempt, r.EndedAt = saved.Title, saved.Commit, saved.Head, saved.Attempt, saved.EndedAt
+	r.LogCut = max(0, saved.LogCut)
 	if r.PR != 0 && (r.Commit == "" || !strings.HasPrefix(r.Head, r.Commit)) {
 		// It could be the plan of any commit.
 		r.Head, r.Commit = "", ""
@@ -314,6 +321,19 @@ func (r *SavedRun) readRecord(now time.Time) (Status, error) {
 	default:
 		return "", undecided("run.json has a status that this version of gruntled doesn't know")
 	}
+	if len(saved.RemovedUnits) > 0 && r.Kind != result.KindPlan {
+		return "", errors.New("run.json contradicts itself")
+	}
+	r.RemovedUnits = saved.RemovedUnits
+	switch {
+	case saved.NotPlanned == "":
+	case saved.NotPlanned != result.MergeConflict && saved.NotPlanned != result.GaveUp:
+		return "", undecided("run.json has a reason for not planning that this version of gruntled doesn't know")
+	case saved.Status != Failed || r.Kind != result.KindPlan || r.PR == 0:
+		return "", errors.New("run.json contradicts itself")
+	default:
+		r.NotPlanned = saved.NotPlanned
+	}
 	return saved.Status, nil
 }
 
@@ -329,6 +349,9 @@ func (r *SavedRun) readSummary(succeeded bool) error {
 		Risk   result.Risk         `json:"risk"`
 		Tools  terragrunt.Versions `json:"tools"`
 		Units  []SavedUnit         `json:"units"`
+		// These are in run.json too.
+		RemovedUnits []string          `json:"removed_units"`
+		NotPlanned   result.NotPlanned `json:"not_planned"`
 	}
 	switch err := readJSON(r.dir, "summary.json", &saved); {
 	case errors.Is(err, fs.ErrNotExist) && !succeeded:
@@ -340,6 +363,8 @@ func (r *SavedRun) readSummary(succeeded bool) error {
 		return undecided("summary.json was written by another version of gruntled")
 	case saved.RunID != r.ID || saved.Kind != r.Kind || saved.PR != r.PR || saved.Commit != r.Commit:
 		return errors.New("summary.json belongs to another run")
+	case !slices.Equal(saved.RemovedUnits, r.RemovedUnits) || saved.NotPlanned != r.NotPlanned:
+		return errors.New("summary.json and run.json don't agree")
 	}
 	var units []result.Unit
 	names := make(map[string]bool)

@@ -142,7 +142,11 @@ func (v *view) pullRequest(pr store.OpenPullRequest) row {
 			r.Changes.Instead = "Older plans no longer count"
 			break
 		}
-		r.Sub = cmp.Or(map[store.Skipped]string{store.SkippedFork: "From a fork", store.SkippedOtherBranch: "Targets another branch"}[pr.Skipped],
+		if pr.Skipped == result.NoInfrastructureChanges {
+			r.Sub, r.Result, r.Changes.Instead = "Its newest commit changes no infrastructure files", badge{"Nothing to plan", "quiet", ""}, "No infrastructure changes"
+			return r
+		}
+		r.Sub = cmp.Or(map[result.NotPlanned]string{result.Fork: "From a fork", result.OtherBranch: "Targets another branch"}[pr.Skipped],
 			"Skipped for a reason that this version of gruntled doesn’t know")
 		return r
 	}
@@ -161,6 +165,9 @@ func (v *view) pullRequest(pr store.OpenPullRequest) row {
 		r.Icon, r.Spin, r.Sub, r.Result = "loader-circle", true, "Started "+when, badge{"Planning", "info", ""}
 	case run.Outcome() == store.Planned:
 		r.Sub, r.Result, r.Changes = "Planned "+when, riskBadge(run.Risk()), runBadges(run)
+		if n := len(run.RemovedUnits); n > 0 {
+			r.Sub += ", removes " + amount(n, "unit")
+		}
 	default:
 		r.Sub, r.Result, r.Changes = "Started "+when, resultBadge(run), runBadges(run)
 	}
@@ -206,6 +213,9 @@ func (v *view) riskyPlan(run *store.SavedRun) *attention {
 	}
 	if !run.Outcome().Successful() {
 		item.Title, item.Text, item.Button = pr+" has no complete plan", v.incomplete(run), "View run"
+		if why := notPlanned[run.NotPlanned]; why.title != "" {
+			item.Title = pr + " " + why.attention
+		}
 		item.Preview = firstError(run)
 		return item
 	}

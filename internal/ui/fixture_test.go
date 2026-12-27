@@ -51,6 +51,9 @@ type savedRun struct {
 	took                              time.Duration
 	units                             []unit
 	log                               string
+	removedUnits                      []string
+	notPlanned                        string
+	logCut                            int64
 }
 
 func (r results) write(t *testing.T, name string, value any) {
@@ -88,6 +91,15 @@ func (r results) save(t *testing.T, run savedRun) string {
 		record["pr"], record["title"] = run.pr, run.title
 	}
 	record["run_id"] = id
+	if run.removedUnits != nil {
+		record["removed_units"] = run.removedUnits
+	}
+	if run.notPlanned != "" {
+		record["not_planned"] = run.notPlanned
+	}
+	if run.logCut != 0 {
+		record["log_cut"] = run.logCut
+	}
 	if run.status != "running" {
 		record["ended_at"] = run.start.Add(run.took).UTC()
 	}
@@ -142,11 +154,15 @@ func (r results) save(t *testing.T, run savedRun) string {
 	if run.kind == "drift" && outcome == "complete" {
 		outcome = map[bool]string{true: "drifted", false: "clean"}[changed]
 	}
-	r.write(t, dir+"summary.json", map[string]any{
+	summary := map[string]any{
 		"schema": 1, "run_id": id, "kind": run.kind, "result": outcome, "risk": []string{"none", "low", "medium", "high"}[risk],
 		"pr": run.pr, "commit": run.commit,
 		"tools": map[string]string{"terragrunt": "1.2.0", "opentofu": "1.13.2"}, "units": units,
-	})
+	}
+	if run.removedUnits != nil {
+		summary["removed_units"] = run.removedUnits
+	}
+	r.write(t, dir+"summary.json", summary)
 	return id
 }
 

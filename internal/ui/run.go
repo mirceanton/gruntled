@@ -101,6 +101,13 @@ func (v *view) run(run *store.SavedRun) runBody {
 		body.Plans = slices.Insert(body.Plans, at, plan{Name: amount(len(blocked), "unit") + " didn’t run", Open: true,
 			Badge: &reason, Names: unitNames(blocked)})
 	}
+	if n := len(run.RemovedUnits); n > 0 {
+		block := plan{Name: amount(n, "unit") + " removed", Open: true, Badge: &badge{"Resources not destroyed", "warn", "triangle-alert"}}
+		for _, name := range run.RemovedUnits {
+			block.Names = append(block.Names, oneLine(name))
+		}
+		body.Plans = append(body.Plans, block)
+	}
 	if len(same) > 0 {
 		body.Plans = append(body.Plans, plan{Name: amount(len(same), "unit") + " with no changes", Names: unitNames(same),
 			Open: len(body.Plans) == 0 && run.Outcome() == store.Planned})
@@ -172,7 +179,7 @@ func (v *view) unit(run *store.SavedRun, unit store.SavedUnit) plan {
 		lines, size, whole := fit(text, style, v.textLeft)
 		v.textLeft -= size
 		if cut || !whole {
-			block.Notes = append(block.Notes, fmt.Sprintf("This %s is too long to show in full. The whole text is in the run’s directory, %s.", what, run.ID))
+			block.Notes = append(block.Notes, fmt.Sprintf("This %s is too long to show in full. What was saved is in the run’s directory, %s.", what, run.ID))
 		}
 		if len(lines) > 0 {
 			block.Texts = append(block.Texts, code{upperFirst(what) + " of " + block.Name, lines})
@@ -209,7 +216,10 @@ func (v *view) log(run *store.SavedRun) *plan {
 	}
 	lines, whole := fitEnd(text, errorLine, mostLogHTML)
 	if cut || !whole {
-		block.Notes = []string{"Only the end is shown. The whole log is in the run’s directory, " + run.ID + "."}
+		block.Notes = []string{"Only the end is shown. The saved log is in the run’s directory, " + run.ID + "."}
+	}
+	if run.LogCut > 0 {
+		block.Notes = append(block.Notes, fmt.Sprintf("The log was too long to be saved in full. %d bytes are missing from its middle.", run.LogCut))
 	}
 	block.Texts = []code{{"Log", lines}}
 	return block

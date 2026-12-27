@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -33,6 +34,8 @@ type Config struct {
 	Attempt int
 	// PullRequest is what the checkout holds, merged into the branch it targets. It is nil outside the server.
 	PullRequest *store.PullRequest
+	// RemovedUnits names the units that the pull request deletes. They are published.
+	RemovedUnits []string
 	// Title is that of the pull request. It is only for readers of the run.
 	Title string
 	// Env is the whole environment of Terragrunt and OpenTofu. If it is nil, they get the one of this process.
@@ -42,6 +45,9 @@ type Config struct {
 	// It isn't asked about an apply that has started or a run that left a state, whose record and downloads must stay whatever is
 	// to blame.
 	Excuse func(error) error
+	// LastAttempt means that a plan isn't tried again, so what Excuse returns doesn't delete it. The run then says that
+	// gruntled gave up. It doesn't matter for other kinds of run.
+	LastAttempt bool
 	// Started is told the ID of the run as soon as it is on disk. It can be nil.
 	Started func(id string)
 	// Applying is called when the plan is done and an apply is about to start. It can be nil.
@@ -49,7 +55,11 @@ type Config struct {
 }
 
 // start records a new run.
-func start(ctx context.Context, config Config, kind result.Kind) (*store.Run, error) {
+func start(ctx context.Context, config *Config, kind result.Kind) (*store.Run, error) {
+	if kind != result.KindPlan {
+		// Only a plan of a pull request can say these things.
+		config.RemovedUnits, config.LastAttempt = nil, false
+	}
 	commit := ""
 	if config.PullRequest != nil {
 		// The checkout is a merge that exists nowhere else, so its own commit would mean nothing to anyone.
@@ -65,8 +75,11 @@ func start(ctx context.Context, config Config, kind result.Kind) (*store.Run, er
 	if err == nil && config.Started != nil {
 		config.Started(saved.ID)
 	}
-	if err == nil && config.Title != "" {
-		saved.SetTitle(config.Title)
+	if err == nil {
+		saved.SetRemovedUnits(config.RemovedUnits)
+		if config.Title != "" {
+			saved.SetTitle(config.Title)
+		}
 	}
 	if err == nil && config.Attempt > 1 {
 		saved.SetAttempt(config.Attempt)
@@ -96,13 +109,19 @@ func inLog(err error, run *store.Run) error {
 	return fmt.Errorf("%w (details are in the private log of run %s)", err, run.ID)
 }
 
-// Fail records a run that failed before Terragrunt could start. reason is private.
-func Fail(ctx context.Context, config Config, kind result.Kind, reason string) error {
-	saved, err := start(ctx, config, kind)
+// Fail records a run that failed before Terragrunt could start. why is public, and empty unless there is a public reason.
+// details are private.
+func Fail(ctx context.Context, config Config, kind result.Kind, why result.NotPlanned, details string) error {
+	saved, err := start(ctx, &config, kind)
 	if err != nil {
 		return err
 	}
-	return unusable(resultsSetting, errors.Join(saved.SaveLog([]byte(reason+"\n")), saved.Finish(store.Failed, time.Now())))
+	if kind == result.KindPlan {
+		saved.SetNotPlanned(why)
+	}
+	var log shortLog
+	fmt.Fprintln(&log, details)
+	return unusable(resultsSetting, errors.Join(saved.SaveLog(log.text()), saved.Finish(store.Failed, time.Now())))
 }
 
 // Outcome is what came out of a run that could classify its units.
@@ -148,7 +167,7 @@ var ErrTimeLimit = errors.New("the run was stopped at its time limit")
 //
 // Once an apply has started, Execute always returns what is known about the units, even along with an error.
 func Execute(ctx context.Context, config Config, kind result.Kind) (*Outcome, error) {
-	saved, err := start(ctx, config, kind)
+	saved, err := start(ctx, &config, kind)
 	if err != nil {
 		return nil, err
 	}
@@ -171,6 +190,7 @@ func Execute(ctx context.Context, config Config, kind result.Kind) (*Outcome, er
 		Dir:     saved.Dir,
 		LogFile: saved.LogFile(),
 	}
+	outcome.Summary.RemovedUnits = config.RemovedUnits
 	tooLong := errors.Is(err, ErrTimeLimit)
 	switch {
 	case applied:
@@ -198,7 +218,16 @@ func Execute(ctx context.Context, config Config, kind result.Kind) (*Outcome, er
 	}
 	if outcome.Status == store.Failed && config.Excuse != nil && !applied && !tooLong && !unsaved {
 		if problem := config.Excuse(err); problem != nil {
-			return nil, errors.Join(problem, err, unusable(resultsSetting, saved.Discard()))
+			// A plan that was cancelled doesn't count as an attempt.
+			if !config.LastAttempt || errors.Is(problem, context.Canceled) {
+				return nil, errors.Join(problem, err, unusable(resultsSetting, saved.Discard()))
+			}
+			// Its private files stay, but what is known about the units isn't their fault.
+			outcome.Summary = result.Summarise(saved.ID, kind, saved.PR(), saved.Commit(), tools, nil)
+			outcome.Summary.NotPlanned = result.GaveUp
+			saved.SetNotPlanned(result.GaveUp)
+			saved.SetRemovedUnits(nil)
+			err = errors.Join(problem, err, unusable(resultsSetting, saved.SaveResults(units, outcome.Summary)))
 		}
 	}
 	if err := errors.Join(err, unusable(resultsSetting, saved.Finish(outcome.Status, time.Now()))); err != nil {
@@ -216,7 +245,7 @@ func runUnits(ctx context.Context, config Config, kind result.Kind, saved *store
 	// Without scratch there is no log yet, so this says more in the run's own.
 	noScratch := func(err error) error {
 		public := unusable(scratchSetting, err)
-		if err := saved.SaveLog([]byte(err.Error() + "\n")); err != nil {
+		if err := saved.SaveLog([]byte(err.Error()+"\n"), 0); err != nil {
 			return errors.Join(public, unusable(resultsSetting, err))
 		}
 		return inLog(public, saved)
@@ -231,9 +260,16 @@ func runUnits(ctx context.Context, config Config, kind result.Kind, saved *store
 	}
 	defer func() { err = errors.Join(err, unusable(scratchSetting, os.RemoveAll(scratch))) }()
 
-	log, err := os.Create(filepath.Join(scratch, "log.txt"))
-	if err != nil {
-		return done, tools, noScratch(err)
+	// An apply can print a state that isn't saved anywhere else, so its log is never cut.
+	var log io.Writer
+	var short shortLog
+	var file *os.File
+	if log = &short; kind == result.KindApply {
+		if file, err = os.Create(filepath.Join(scratch, "log.txt")); err != nil {
+			return done, tools, noScratch(err)
+		}
+		defer func() { err = errors.Join(err, unusable(scratchSetting, file.Close())) }()
+		log = file
 	}
 	defer func() {
 		if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
@@ -242,15 +278,22 @@ func runUnits(ctx context.Context, config Config, kind result.Kind, saved *store
 		if err != nil {
 			fmt.Fprintln(log, err)
 		}
-		text, readErr := os.ReadFile(log.Name())
-		readErr = unusable(scratchSetting, readErr)
+		text, cut := short.text()
+		var readErr error
+		if file != nil {
+			// Not by its name, because what ran could have put something else there.
+			if _, readErr = file.Seek(0, io.SeekStart); readErr == nil {
+				text, readErr = io.ReadAll(file)
+			}
+			readErr = unusable(scratchSetting, readErr)
+		}
 		if readErr == nil {
-			readErr = unusable(resultsSetting, saved.SaveLog(text))
+			readErr = unusable(resultsSetting, saved.SaveLog(text, cut))
 		}
 		if err != nil && readErr == nil {
 			err = inLog(err, saved)
 		}
-		err = errors.Join(err, readErr, unusable(scratchSetting, log.Close()))
+		err = errors.Join(err, readErr)
 	}()
 	dir := filepath.Join(config.Repo, config.WorkingDir)
 	if kind == result.KindApply {
@@ -268,7 +311,7 @@ func runUnits(ctx context.Context, config Config, kind result.Kind, saved *store
 	if tools, err = terragrunt.ToolVersions(ctx, dir, config.Env, log); err != nil {
 		return done, tools, err
 	}
-	units, err := terragrunt.PlanAll(ctx, dir, config.Env, scratch, missing, log)
+	units, err := terragrunt.PlanAll(ctx, dir, config.Env, scratch, missing, kind != result.KindApply, log)
 	if kind != result.KindApply {
 		return terragrunt.Applied{Units: units}, tools, err
 	}
@@ -290,7 +333,7 @@ func runUnits(ctx context.Context, config Config, kind result.Kind, saved *store
 		config.Applying()
 	}
 	blocks := terragrunt.Blocks{State: config.State, RunID: saved.ID}
-	done, err = terragrunt.ApplyAll(ctx, dir, config.Env, scratch, blocks, missing, units, log)
+	done, err = terragrunt.ApplyAll(ctx, dir, config.Env, scratch, blocks, missing, units, file)
 	if done.Unsaved.Possible && !done.Unsaved.Recorded {
 		// The stand-in records what it applies, but a hook of the plan or something else can have left a state too.
 		problem := addBlock(config, dir, saved.ID, log)

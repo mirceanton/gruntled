@@ -7,6 +7,8 @@ import (
 	"os"
 	"regexp"
 	"time"
+
+	"github.com/mirceanton/gruntled/internal/result"
 )
 
 const statusName = "status.json"
@@ -37,17 +39,9 @@ type OpenPullRequest struct {
 	Title  string `json:"title"`
 	// Head is the full hash of its newest commit.
 	Head string `json:"head"`
-	// Skipped says why it is never planned. It is empty if it is planned.
-	Skipped Skipped `json:"skipped,omitempty"`
+	// Skipped says why it isn't planned. It is empty if it is.
+	Skipped result.NotPlanned `json:"skipped,omitempty"`
 }
-
-// Skipped is a reason to never plan a pull request.
-type Skipped string
-
-const (
-	SkippedFork        Skipped = "fork"
-	SkippedOtherBranch Skipped = "other_branch"
-)
 
 var repo = regexp.MustCompile(`^[\w.-]+/[\w.-]+$`)
 

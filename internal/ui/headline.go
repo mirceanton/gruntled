@@ -84,6 +84,10 @@ func (v *view) gitHubURL(run *store.SavedRun) string {
 // incomplete says what kept a run from covering every unit.
 func (v *view) incomplete(run *store.SavedRun) string {
 	switch run.Outcome() {
+	case store.DidFail:
+		if why := notPlanned[run.NotPlanned]; why.text != "" {
+			return why.text
+		}
 	case store.WasInterrupted:
 		if run.Kind == result.KindApply {
 			return "It was stopped before it finished, so some units may have been applied."
@@ -142,12 +146,12 @@ func (v *view) headline(run *store.SavedRun) statusCard {
 		case level == result.High:
 			card.Text = risky(all) + " In all, "
 		case len(changed) == 0:
-			card.Text = "none of the " + amount(len(run.Units), "unit") + " change."
+			card.Text = "none of the " + amount(len(run.Units), "unit") + " change." + removes(run)
 			return card
 		default:
 			card.Text = "nothing will be destroyed or replaced. In all, "
 		}
-		card.Text += changing(len(changed), len(run.Units))
+		card.Text += changing(len(changed), len(run.Units)) + removes(run)
 	case store.Clean:
 		card.Tone, card.Icon = "ok", "circle-check"
 		card.Title = "All " + amount(len(run.Units), "unit") + " match the code"
@@ -195,6 +199,9 @@ func (v *view) headline(run *store.SavedRun) statusCard {
 			store.Unknown: "has no known result"}[run.Outcome()]
 		if run.PR != 0 {
 			card.Lead = "The plan " + word + ":"
+			if why := notPlanned[run.NotPlanned]; why.title != "" {
+				card.Lead = why.title + ":"
+			}
 		} else {
 			card.Title = what + " " + word
 			if run.Outcome() == store.DidFail && len(failed) > 0 {
@@ -207,6 +214,14 @@ func (v *view) headline(run *store.SavedRun) statusCard {
 		}
 	}
 	return card
+}
+
+// removes says that a pull request deletes units, because their resources then stay and no plan shows them.
+func removes(run *store.SavedRun) string {
+	if len(run.RemovedUnits) == 0 {
+		return ""
+	}
+	return " It also removes " + amount(len(run.RemovedUnits), "unit") + " without destroying the resources."
 }
 
 func changing(changed, all int) string {

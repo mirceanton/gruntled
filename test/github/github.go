@@ -58,6 +58,15 @@ type app struct {
 	ID int `json:"id"`
 }
 
+// Comment is a comment on a pull request.
+type Comment struct {
+	ID   int    `json:"id"`
+	Body string `json:"body"`
+	// App is nil if a person wrote it.
+	App *app `json:"performed_via_github_app"`
+	pr  int
+}
+
 // Server is a running fake.
 type Server struct {
 	// URL is the API, and GitURL is Repo's git remote.
@@ -65,19 +74,21 @@ type Server struct {
 	// Work is a clone of Repo. Edit it, then call Push.
 	Work string
 
-	mu       sync.Mutex
-	key      *rsa.PublicKey
-	tokens   int
-	token    string
-	down     bool
-	stalled  bool
-	loseNext bool
-	onCheck  func(*http.Request) int
-	packs    int
-	refused  []string
-	pulls    []pull
-	checks   []Check
-	received bytes.Buffer
+	mu        sync.Mutex
+	key       *rsa.PublicKey
+	tokens    int
+	token     string
+	down      bool
+	stalled   bool
+	loseNext  bool
+	onCheck   func(*http.Request) int
+	onComment func(*http.Request) int
+	packs     int
+	refused   []string
+	pulls     []pull
+	checks    []Check
+	comments  []Comment
+	received  bytes.Buffer
 }
 
 type pull struct {
@@ -128,9 +139,12 @@ func Start(t testing.TB, address string) *Server {
 	mux.HandleFunc("GET /repos/"+Repo+"/installation", s.asApp(s.getInstallation))
 	mux.HandleFunc(fmt.Sprintf("POST /app/installations/%d/access_tokens", installation), s.asApp(s.createToken))
 	mux.HandleFunc("GET /repos/"+Repo+"/pulls", s.asInstallation(s.listPulls))
-	mux.HandleFunc("POST /repos/"+Repo+"/check-runs", s.asInstallation(s.hooked(s.createCheck)))
-	mux.HandleFunc("PATCH /repos/"+Repo+"/check-runs/{id}", s.asInstallation(s.hooked(s.updateCheck)))
-	mux.HandleFunc("GET /repos/"+Repo+"/commits/{commit}/check-runs", s.asInstallation(s.hooked(s.listChecks)))
+	mux.HandleFunc("POST /repos/"+Repo+"/check-runs", s.asInstallation(s.hooked(&s.onCheck, s.createCheck)))
+	mux.HandleFunc("PATCH /repos/"+Repo+"/check-runs/{id}", s.asInstallation(s.hooked(&s.onCheck, s.updateCheck)))
+	mux.HandleFunc("GET /repos/"+Repo+"/commits/{commit}/check-runs", s.asInstallation(s.hooked(&s.onCheck, s.listChecks)))
+	mux.HandleFunc("GET /repos/"+Repo+"/issues/{pr}/comments", s.asInstallation(s.hooked(&s.onComment, s.listComments)))
+	mux.HandleFunc("POST /repos/"+Repo+"/issues/{pr}/comments", s.asInstallation(s.hooked(&s.onComment, s.createComment)))
+	mux.HandleFunc("PATCH /repos/"+Repo+"/issues/comments/{id}", s.asInstallation(s.hooked(&s.onComment, s.updateComment)))
 	mux.Handle("/git/", s.withGitCredentials(backend))
 	server := &http.Server{Handler: s.record(mux), ReadHeaderTimeout: time.Minute}
 	go func() { _ = server.Serve(listener) }()
@@ -193,8 +207,8 @@ func (s *Server) StallGit(stalled bool) {
 	s.stalled = stalled
 }
 
-// LoseNextCheck makes the connection break after the next check has been created, but before the answer.
-func (s *Server) LoseNextCheck() {
+// LoseNextAnswer makes the connection break after the next check or comment has been created, or a comment has been changed, but before the answer.
+func (s *Server) LoseNextAnswer() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.loseNext = true
@@ -208,10 +222,17 @@ func (s *Server) OnCheck(hook func(*http.Request) (status int)) {
 	s.onCheck = hook
 }
 
-func (s *Server) hooked(next http.HandlerFunc) http.HandlerFunc {
+// OnComment is OnCheck for requests about comments.
+func (s *Server) OnComment(hook func(*http.Request) (status int)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onComment = hook
+}
+
+func (s *Server) hooked(on *func(*http.Request) int, next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
-		hook := s.onCheck
+		hook := *on
 		s.mu.Unlock()
 		if hook != nil {
 			if status := hook(r); status != 0 {
@@ -231,12 +252,42 @@ func (s *Server) AddCheck(check Check) {
 	s.checks = append(s.checks, check)
 }
 
+// AddComment adds a comment that another App posted, or a person if app is 0.
+func (s *Server) AddComment(pr, appID int, body string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	comment := Comment{ID: len(s.comments) + 1, Body: body, pr: pr}
+	if appID != 0 {
+		comment.App = &app{appID}
+	}
+	s.comments = append(s.comments, comment)
+}
+
 // PushFile commits an empty file and pushes it, even if no file system can hold a file with that name.
 func (s *Server) PushFile(t testing.TB, name string) string {
 	t.Helper()
 	s.git(t, "add", ".")
 	empty := strings.TrimSpace(s.git(t, "hash-object", "-w", os.DevNull))
 	s.git(t, "update-index", "--add", "--cacheinfo", "100644,"+empty+","+name)
+	s.git(t, "commit", "--quiet", "--message", "test")
+	s.git(t, "push", "--quiet", "--force", "origin", "HEAD")
+	return strings.TrimSpace(s.git(t, "rev-parse", "HEAD"))
+}
+
+// PushLinks commits symbolic links that all have the same target, and pushes them, even if no file system can hold them.
+func (s *Server) PushLinks(t testing.TB, target []byte, names ...string) string {
+	t.Helper()
+	file := filepath.Join(t.TempDir(), "target")
+	if err := os.WriteFile(file, target, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s.git(t, "add", ".")
+	hash := strings.TrimSpace(s.git(t, "hash-object", "-w", "--no-filters", file))
+	args := []string{"update-index", "--add"}
+	for _, name := range names {
+		args = append(args, "--cacheinfo", "120000,"+hash+","+name)
+	}
+	s.git(t, args...)
 	s.git(t, "commit", "--quiet", "--message", "test")
 	s.git(t, "push", "--quiet", "--force", "origin", "HEAD")
 	return strings.TrimSpace(s.git(t, "rev-parse", "HEAD"))
@@ -310,6 +361,29 @@ func (s *Server) Checks(sha string) []Check {
 	for _, check := range s.checks {
 		if check.HeadSHA == sha {
 			found = append(found, check)
+		}
+	}
+	return found
+}
+
+// Comments returns the comments on a pull request that the App posted.
+func (s *Server) Comments(pr int) []Comment {
+	var own []Comment
+	for _, comment := range s.allComments(pr) {
+		if comment.App != nil && strconv.Itoa(comment.App.ID) == AppID {
+			own = append(own, comment)
+		}
+	}
+	return own
+}
+
+func (s *Server) allComments(pr int) []Comment {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	found := []Comment{}
+	for _, comment := range s.comments {
+		if comment.pr == pr {
+			found = append(found, comment)
 		}
 	}
 	return found
@@ -533,6 +607,71 @@ func (s *Server) listChecks(w http.ResponseWriter, r *http.Request) {
 	}
 	from, to := pageOf(r, len(found))
 	reply(w, http.StatusOK, map[string]any{"total_count": len(found), "check_runs": found[from:to]})
+}
+
+func (s *Server) listComments(w http.ResponseWriter, r *http.Request) {
+	number, _ := strconv.Atoi(r.PathValue("pr"))
+	found := s.allComments(number)
+	from, to := pageOf(r, len(found))
+	reply(w, http.StatusOK, found[from:to])
+}
+
+func (s *Server) createComment(w http.ResponseWriter, r *http.Request) {
+	body, ok := readComment(w, r)
+	if !ok {
+		return
+	}
+	number, _ := strconv.Atoi(r.PathValue("pr"))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !slices.ContainsFunc(s.pulls, func(pull pull) bool { return pull.Number == number }) {
+		reply(w, http.StatusNotFound, map[string]string{"message": "Not Found"})
+		return
+	}
+	id, _ := strconv.Atoi(AppID)
+	comment := Comment{ID: len(s.comments) + 1, Body: body, App: &app{id}, pr: number}
+	s.comments = append(s.comments, comment)
+	if s.loseNext {
+		s.loseNext = false
+		panic(http.ErrAbortHandler)
+	}
+	reply(w, http.StatusCreated, comment)
+}
+
+func (s *Server) updateComment(w http.ResponseWriter, r *http.Request) {
+	body, ok := readComment(w, r)
+	if !ok {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, old := range s.comments {
+		if strconv.Itoa(old.ID) != r.PathValue("id") {
+			continue
+		}
+		if old.App == nil || strconv.Itoa(old.App.ID) != AppID {
+			reply(w, http.StatusForbidden, map[string]string{"message": "Resource not accessible by integration"})
+			return
+		}
+		s.comments[i].Body = body
+		if s.loseNext {
+			s.loseNext = false
+			panic(http.ErrAbortHandler)
+		}
+		reply(w, http.StatusOK, s.comments[i])
+		return
+	}
+	reply(w, http.StatusNotFound, map[string]string{"message": "Not Found"})
+}
+
+// readComment reads a comment's text from a request and refuses what GitHub would refuse.
+func readComment(w http.ResponseWriter, r *http.Request) (body string, ok bool) {
+	var comment struct{ Body string }
+	if err := json.NewDecoder(r.Body).Decode(&comment); err != nil || comment.Body == "" || len(comment.Body) > 65536 {
+		reply(w, http.StatusUnprocessableEntity, map[string]string{"message": "Validation Failed"})
+		return "", false
+	}
+	return comment.Body, true
 }
 
 // readCheck reads a check from a request and refuses what GitHub would refuse.

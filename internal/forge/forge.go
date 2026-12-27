@@ -19,8 +19,14 @@ type Forge interface {
 	ListPullRequests(ctx context.Context) ([]PullRequest, error)
 	// Fetch updates a branch of the bare repo in dir and adds a commit to it. It creates the repo if needed.
 	Fetch(ctx context.Context, dir, branch, commit string) error
-	// SetCheck posts the result of a run on a commit, or updates it if it was posted before.
-	SetCheck(ctx context.Context, commit string, summary result.PublicSummary) error
+	// FetchBranch is Fetch without a commit. After a Fetch that failed, an error means that the commit isn't the reason.
+	FetchBranch(ctx context.Context, dir, branch string) error
+	// SetCheck posts a result on a commit, or updates it if it was posted before. A check that only says that a fork isn't
+	// planned never joins another one, which it would hide. Then posted is false.
+	SetCheck(ctx context.Context, commit string, summary result.PublicSummary) (posted bool, err error)
+	// UpsertComment makes the only comment on the summary's pull request show it. If nothing had to be planned, it doesn't
+	// create a comment, but still replaces the result of an earlier commit. posted is false if there is no comment.
+	UpsertComment(ctx context.Context, summary result.PublicSummary) (posted bool, err error)
 }
 
 // PullRequest is an open pull request.

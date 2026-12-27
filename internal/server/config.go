@@ -25,8 +25,8 @@ type config struct {
 	// branch is what pull requests are merged into before they are planned.
 	branch       string
 	pollInterval time.Duration
-	// runTimeout limits one attempt to plan a pull request, from reading the secrets to saving the results. If the attempt
-	// fails, it also limits the check whether the server is to blame.
+	// runTimeout limits one attempt to plan a pull request, from fetching it to saving the results. What the server does for
+	// itself before and after that has the same limit once more for each step: cleaning up, and checking itself.
 	runTimeout time.Duration
 	// retention says how long runs are kept.
 	retention store.Retention
@@ -35,7 +35,12 @@ type config struct {
 	// secretsDir holds one directory of secrets for Terragrunt and one for the server itself.
 	secretsDir, workDir, cacheDir, stateDir string
 	run                                     run.Config
+	// infraPaths holds the patterns of the files that plans read, and infraSetting is what they were made from.
+	infraPaths   []string
+	infraSetting string
 }
+
+const defaultInfraPaths = "root.hcl,infrastructure/**"
 
 func configFromEnv(ctx context.Context) (config, error) {
 	c := config{
@@ -86,9 +91,18 @@ func configFromEnv(ctx context.Context) (config, error) {
 			return c, err
 		}
 	}
-	c.run, err = run.ConfigFromEnv(filepath.Join(c.workDir, planDir))
+	if c.run, err = run.ConfigFromEnv(filepath.Join(c.workDir, planDir)); err != nil {
+		return c, err
+	}
 	c.run.State = c.stateDir
+	c.infraSetting = setting("INFRA_PATHS", defaultInfraPaths)
+	c.infraPaths, err = parseInfraPaths(c.infraSetting, c.run.WorkingDir)
 	return c, err
+}
+
+// comparison names everything that decides whether a commit changes infrastructure files.
+func (c config) comparison() string {
+	return fmt.Sprintf("%q %q %q", c.branch, c.run.WorkingDir, c.infraSetting)
 }
 
 // period reads a setting that is a number of days, such as 30d, or any other duration.

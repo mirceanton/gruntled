@@ -283,7 +283,7 @@ func blameUnits(found []foundUnit, units []Unit, unsaved []string, dir, applies 
 		owner, length := "", -1
 		for _, unit := range found {
 			dirs := []string{filepath.Join(dir, unit.path)}
-			if text, err := os.ReadFile(filepath.Join(applies, unit.path, planFile) + dirSuffix); err == nil {
+			if text, err := readFile(filepath.Join(applies, unit.path, planFile) + dirSuffix); err == nil {
 				dirs = append(dirs, string(text))
 			}
 			for _, parent := range dirs {
@@ -529,7 +529,7 @@ func saveLostOutput(blocks Blocks, applies string, log io.Writer) {
 		}
 		complete := true
 		for _, file := range output.Outputs() {
-			text, err := os.ReadFile(file)
+			text, err := readFile(file)
 			if err == nil && len(text) > 0 {
 				_, err = fmt.Fprintf(log, "Terragrunt or gruntled's part of an apply ended before OpenTofu did. OpenTofu printed all of this:\n%s\n", text)
 			}

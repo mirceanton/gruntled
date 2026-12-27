@@ -6,7 +6,9 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 func TestParsePlan(t *testing.T) {
@@ -175,5 +177,25 @@ func TestToolVersions(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A project's code can put anything in scratch, and reading a pipe would never end.
+func TestReadPipe(t *testing.T) {
+	pipe := filepath.Join(t.TempDir(), "pipe")
+	if err := syscall.Mkfifo(pipe, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if report, plan := readReport(pipe), readPlan(pipe); len(report) > 0 || plan != nil {
+			t.Errorf("got %v and %v", report, plan)
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("reading a pipe doesn't end")
 	}
 }

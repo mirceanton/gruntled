@@ -2,13 +2,13 @@
 package terragrunt
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,9 +17,9 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/mirceanton/gruntled/internal/disk"
-	"github.com/mirceanton/gruntled/internal/process"
 )
 
 // Unit is what Terragrunt recorded about one unit in a run.
@@ -128,7 +128,10 @@ var ErrUnsavedByHook = errors.New("a hook may have left a state that couldn't be
 // It leaves saved plans and plan JSON in scratch. Plan JSON holds sensitive values in plain text, so the caller must
 // delete scratch. Nothing writes to it any more once PlanAll returns, even if ctx is cancelled. What the tools print
 // goes to log, which is private. missingSubmodules holds the absolute paths of submodules that aren't checked out.
-func PlanAll(ctx context.Context, dir string, env []string, scratch string, missingSubmodules []string, log *os.File) (units []Unit, err error) {
+//
+// With limited, plans and errors that are too long to be saved are left out or shortened. A unit without its plan never
+// counts as planned.
+func PlanAll(ctx context.Context, dir string, env []string, scratch string, missingSubmodules []string, limited bool, log io.Writer) (units []Unit, err error) {
 	if err := errors.Join(checkConfigName(env), checkExcludesFile(dir)); err != nil {
 		return nil, err
 	}
@@ -164,10 +167,9 @@ func PlanAll(ctx context.Context, dir string, env []string, scratch string, miss
 		"--out-dir", plans, "--json-out-dir", jsonDir,
 		"--report-file", reportFile, "--report-format", "json",
 		"--", "plan", "-lock=false")
-	cmd.Stdout, cmd.Stderr = log, log
 	// The exit code can't be trusted either way, so all that matters here is whether Terragrunt ran to its end.
 	var exitError *exec.ExitError
-	if err := process.Run(cmd); err != nil && (!errors.As(err, &exitError) || !exitError.Exited()) {
+	if err := runWithLog(cmd, log); err != nil && (!errors.As(err, &exitError) || !exitError.Exited()) {
 		return nil, fmt.Errorf("terragrunt run: %w", err)
 	}
 
@@ -179,6 +181,11 @@ func PlanAll(ctx context.Context, dir string, env []string, scratch string, miss
 		return nil, fmt.Errorf("no units found in %s", dir)
 	}
 
+	most := int64(math.MaxInt64)
+	if limited {
+		most = maxPlanTexts
+	}
+	var used atomic.Int64
 	units = make([]Unit, len(found))
 	var wait sync.WaitGroup
 	slots := make(chan struct{}, runtime.NumCPU())
@@ -195,7 +202,7 @@ func PlanAll(ctx context.Context, dir string, env []string, scratch string, miss
 			slots <- struct{}{}
 			defer func() { <-slots }()
 			file := filepath.Join(plans, unit.path, planFile)
-			show(ctx, dir, env, file, &units[i])
+			show(ctx, dir, env, file, &used, most, &units[i])
 			if err := planCheck(file); err != nil && units[i].Result == Succeeded {
 				units[i].Plan = nil
 				units[i].ErrorText += err.Error() + "\n"
@@ -203,6 +210,9 @@ func PlanAll(ctx context.Context, dir string, env []string, scratch string, miss
 		})
 	}
 	wait.Wait()
+	if limited {
+		limitErrors(units)
+	}
 	return units, ctx.Err()
 }
 
@@ -290,7 +300,8 @@ func createDownloadDir(dir, prefix string) (string, error) {
 }
 
 func removeDownloadDir(path string) error {
-	err := disk.RemoveAll(path)
+	// It must go after a cancelled run too.
+	err := disk.RemoveAll(context.Background(), path, nil)
 	// This fails if the directory wasn't there only for gruntled. A link to another place never was.
 	parent := filepath.Dir(path)
 	if info, statErr := os.Lstat(parent); statErr == nil && info.IsDir() {
@@ -312,15 +323,22 @@ func rootName(dir string) (string, error) {
 // show sets the unit's readable plan. A failed unit can have a partial plan or none, but a unit that succeeded must
 // have one that can be reviewed.
 //
-// It runs tofu itself, because Terragrunt can't show a plan that was made with a dependency's mock outputs.
-func show(ctx context.Context, dir string, env []string, file string, unit *Unit) {
-	var stderr bytes.Buffer
-	text, err := output(ctx, dir, env, &stderr, "tofu", "show", "-no-color", file)
+// It runs tofu itself, because Terragrunt can't show a plan that was made with a dependency's mock outputs. The texts of all
+// units may take up most bytes together, and used counts them.
+func show(ctx context.Context, dir string, env []string, file string, used *atomic.Int64, most int64, unit *Unit) {
+	text, stderr := limitedBuffer{most: most}, limitedBuffer{most: int64(maxErrorText)}
+	err := outputTo(ctx, dir, env, &text, &stderr, "tofu", "show", "-no-color", file)
+	if err == nil && (text.over || !takeSpace(used, int64(text.Len()), most)) {
+		err = errPlanTooLong
+		if unit.Result != Succeeded {
+			unit.ErrorText += err.Error() + "\n"
+		}
+	}
 	if err == nil {
-		unit.PlanText = strings.TrimSpace(string(text)) + "\n"
+		unit.PlanText = strings.TrimSpace(text.String()) + "\n"
 	} else if unit.Result == Succeeded {
 		unit.Plan = nil
-		unit.ErrorText += fmt.Sprintf("%v\n%s", err, &stderr)
+		unit.ErrorText += fmt.Sprintf("%v\n%s", err, stderr.String())
 	}
 }
 
@@ -372,7 +390,7 @@ func (e reportEntry) errorText() string {
 // readReport returns the entry of each unit in a report, or nothing if the report is missing or invalid.
 func readReport(path string) map[string]reportEntry {
 	entries := make(map[string]reportEntry)
-	data, err := os.ReadFile(path)
+	data, err := readFile(path)
 	if err != nil {
 		return entries
 	}
@@ -389,9 +407,21 @@ func readReport(path string) map[string]reportEntry {
 	return entries
 }
 
+// readFile is os.ReadFile for files in scratch, where a project's code can write too. Reading a pipe would never end.
+func readFile(path string) ([]byte, error) {
+	info, err := os.Lstat(path)
+	if err == nil && !info.Mode().IsRegular() {
+		err = errors.New("not a file")
+	}
+	if err != nil {
+		return nil, err
+	}
+	return os.ReadFile(path)
+}
+
 // readPlan returns nil if the plan JSON is missing or invalid.
 func readPlan(path string) *Plan {
-	data, err := os.ReadFile(path)
+	data, err := readFile(path)
 	if err != nil {
 		return nil
 	}

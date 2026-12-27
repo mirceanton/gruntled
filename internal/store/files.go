@@ -13,6 +13,9 @@ import (
 // maxJSON is the largest JSON file that is read. A summary has a few hundred bytes for each unit.
 const maxJSON = 16 << 20
 
+// SaveJSON saves value as a JSON file in dir. Nobody can read half of it, and after an error the old file is still there.
+func SaveJSON(dir, name string, value any) error { return saveJSON(dir, name, value) }
+
 // saveJSON saves value as a JSON file in dir. See save.
 func saveJSON(dir, name string, value any) error {
 	data, err := json.MarshalIndent(value, "", "  ")

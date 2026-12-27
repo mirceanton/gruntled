@@ -2,7 +2,10 @@
 package disk
 
 import (
+	"context"
 	"errors"
+	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -26,21 +29,96 @@ var Free = func(dir string) (uint64, error) {
 	return stat.Bavail * uint64(stat.Bsize), nil
 }
 
-// RemoveAll deletes a directory and everything in it, like os.RemoveAll, but also when directories in it are read-only.
-// Those can be part of a module that was downloaded, and only root can delete what is in them.
-func RemoveAll(path string) error {
-	root, err := os.OpenRoot(filepath.Dir(path))
+// longPath is how long a path may get before RemoveAll moves what is behind it. Systems refuse paths above 4,096 bytes, or
+// 1,024 on a Mac.
+const longPath = 700
+
+// RemoveAll deletes a file, or a directory and everything in it, even if directories in it are read-only. Those can be part
+// of a module that was downloaded, and only root can delete what is in them.
+//
+// It can take long. If ctx ends first, it returns an error, and the next call goes on where this one stopped. before is
+// called with each file that is about to be deleted, and can move it elsewhere. It can be nil.
+func RemoveAll(ctx context.Context, path string, before func(file string) error) error {
+	info, err := os.Lstat(path)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return nil
+	case err != nil:
+		return err
+	}
+	r := removal{ctx: ctx, root: path, before: before}
+	return r.remove(path, info.IsDir())
+}
+
+type removal struct {
+	ctx    context.Context
+	root   string
+	before func(string) error
+	moved  int
+}
+
+func (r *removal) remove(path string, isDir bool) error {
+	if err := r.ctx.Err(); err != nil {
+		return err
+	}
+	if !isDir {
+		if r.before != nil {
+			if err := r.before(path); err != nil {
+				return err
+			}
+		}
+		return missingIsFine(os.Remove(path))
+	}
+	if err := os.Chmod(path, 0o700); err != nil {
+		return err
+	}
+	if path != r.root && len(path)-len(r.root) > longPath {
+		// The loop over the root finds it again under its new name.
+		for {
+			r.moved++
+			to := filepath.Join(r.root, fmt.Sprintf(".deep-%d", r.moved))
+			if _, err := os.Lstat(to); errors.Is(err, fs.ErrNotExist) {
+				return os.Rename(path, to)
+			}
+		}
+	}
+	for {
+		// A directory can have more entries than fit in memory.
+		entries, err := readSome(path)
+		if err != nil {
+			return err
+		}
+		if len(entries) == 0 {
+			return missingIsFine(os.Remove(path))
+		}
+		for _, entry := range entries {
+			if err := r.remove(filepath.Join(path, entry.Name()), entry.IsDir()); err != nil {
+				return err
+			}
+		}
+	}
+}
+
+func readSome(path string) ([]fs.DirEntry, error) {
+	dir, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	entries, err := dir.ReadDir(100)
+	if errors.Is(err, io.EOF) {
+		err = nil
+	}
+	return entries, errors.Join(err, dir.Close())
+}
+
+func missingIsFine(err error) error {
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
-	if err != nil {
-		return err
-	}
-	defer func() { _ = root.Close() }()
-	return RemoveAllIn(root, filepath.Base(path))
+	return err
 }
 
-// RemoveAllIn is like RemoveAll for something in root. It never follows a link out of root.
+// RemoveAllIn is like RemoveAll for something in root, but it doesn't stop early. It never follows a link out of root.
 func RemoveAllIn(root *os.Root, name string) error {
 	if root.RemoveAll(name) == nil {
 		return nil

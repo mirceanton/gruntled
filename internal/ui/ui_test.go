@@ -213,6 +213,10 @@ func TestLogKeepsItsEnd(t *testing.T) {
 	if len(page) > 2<<20 {
 		t.Errorf("the page has %d bytes", len(page))
 	}
+
+	// A log that was cut when it was saved is nowhere in full.
+	id = r.save(t, savedRun{kind: "plan", status: "failed", start: at(26, 9, 2), log: "the end\n", logCut: 1234})
+	inOrder(t, r.get(t, "/runs/"+id, 200), "too long to be saved in full. 1234 bytes are missing", "the end")
 }
 
 // Rare kinds of change must not be missing from the totals, and a forgotten resource is a high risk.

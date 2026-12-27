@@ -35,6 +35,8 @@ func (i Item) replaces(other Item) bool { return i.Kind == other.Kind && i.PR ==
 // Queue holds the work that waits. It is safe for concurrent use.
 type Queue struct {
 	do func(context.Context, Item)
+	// last reports whether an item goes behind all others of its kind.
+	last func(Item) bool
 	// added wakes Run up.
 	added chan struct{}
 
@@ -58,9 +60,13 @@ func (r *running) cancel() {
 }
 
 // New returns an empty queue. Run calls do for each item. do must return soon after its context is cancelled, but not
-// before everything it started is gone.
-func New(do func(context.Context, Item)) *Queue {
-	return &Queue{do: do, added: make(chan struct{}, 1)}
+// before everything it started is gone. Items for which last returns true go behind all others of their kind. last must not
+// use the queue. It can be nil.
+func New(do func(context.Context, Item), last func(Item) bool) *Queue {
+	if last == nil {
+		last = func(Item) bool { return false }
+	}
+	return &Queue{do: do, last: last, added: make(chan struct{}, 1)}
 }
 
 // Add queues an item, unless the same work is already waiting or running. It takes the place of older work for the same
@@ -134,7 +140,8 @@ func (q *Queue) start(ctx context.Context) (Item, context.Context, bool) {
 	}
 	next := 0
 	for i, item := range q.waiting {
-		if item.Kind < q.waiting[next].Kind {
+		best := q.waiting[next]
+		if item.Kind < best.Kind || item.Kind == best.Kind && q.last(best) && !q.last(item) {
 			next = i
 		}
 	}
