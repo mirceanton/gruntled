@@ -18,6 +18,7 @@ import (
 	"github.com/mirceanton/gruntled/internal/forge"
 	"github.com/mirceanton/gruntled/internal/queue"
 	"github.com/mirceanton/gruntled/internal/result"
+	"github.com/mirceanton/gruntled/internal/run"
 	"github.com/mirceanton/gruntled/internal/store"
 )
 
@@ -160,6 +161,10 @@ func (s *simulation) ListPullRequests(context.Context) ([]forge.PullRequest, err
 		}
 	}
 	return slices.Clone(s.open), nil
+}
+
+func (s *simulation) FetchBranch(context.Context, string, string) error {
+	return errors.New("not in this simulation")
 }
 
 func (s *simulation) Fetch(context.Context, string, string, string) error {
@@ -368,6 +373,32 @@ func TestCommitIsNotPlannedAgain(t *testing.T) {
 		s.do(t.Context(), queue.Item{Kind: queue.Plan, PR: pr.Number, Commit: pr.Head})
 		if log.Len() > 0 {
 			t.Errorf("finished: %t: the server did something:\n%s", finished, &log)
+		}
+	}
+}
+
+// Each of these settings can turn a commit without infrastructure files into one that has some.
+func TestUnchangedDependsOnEverySetting(t *testing.T) {
+	pr := store.PullRequest{Number: 1, Head: "a"}
+	base := config{branch: "main", infraSetting: "root.hcl", run: run.Config{WorkingDir: "infrastructure"}}
+	known, err := loadAnswers(t.TempDir(), time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &server{config: base, answers: known}
+	s.remember(1, func(known *record) { known.Unchanged = unchanged{"a", base.comparison()} })
+	if !s.unchanged(pr) {
+		t.Error("the answer was forgotten")
+	}
+	for name, change := range map[string]func(*config){
+		"branch":            func(c *config) { c.branch = "other" },
+		"working directory": func(c *config) { c.run.WorkingDir = "live" },
+		"paths":             func(c *config) { c.infraSetting = "live/**" },
+	} {
+		s.config = base
+		change(&s.config)
+		if s.unchanged(pr) {
+			t.Errorf("the answer is still used with another %s", name)
 		}
 	}
 }

@@ -18,6 +18,9 @@ import (
 // its comment, and some pull requests have no run at all.
 const answersFile = "pull-requests.json"
 
+// damagedSuffix is added to the name of an answersFile that can't be used.
+const damagedSuffix = ".damaged"
+
 // answers remembers what open pull requests were told, even after a restart. It is safe for concurrent use.
 type answers struct {
 	dir string
@@ -26,14 +29,14 @@ type answers struct {
 
 	// mu protects saved and unsaved.
 	mu    sync.Mutex
-	saved map[int]answered
+	saved map[int]record
 	// unsaved means that the file lacks something that is in saved.
 	unsaved bool
 }
 
-// answered is what is known about one pull request. Each part names the commit that it is about, because they are written at
+// record is what is known about one pull request. Each part names the commit that it is about, because they are written at
 // different times: one that comes late must not undo another.
-type answered struct {
+type record struct {
 	// Check and Comment are what GitHub shows. A run records its check itself.
 	Check   shown `json:"check,omitzero"`
 	Comment shown `json:"comment,omitzero"`
@@ -53,22 +56,22 @@ type shown struct {
 	Answer string `json:"answer"`
 }
 
-// unchanged says that a commit changes nothing in Paths, which is a value of GRUNTLED_INFRA_PATHS. With another value, it has
-// to be compared again.
+// unchanged says that a commit changes no infrastructure files. That depends on Settings, see config.comparison. With other
+// settings, it has to be compared again.
 type unchanged struct {
-	Head  string `json:"head"`
-	Paths string `json:"paths"`
+	Head     string `json:"head"`
+	Settings string `json:"settings"`
 }
 
 type savedAnswers struct {
-	Schema       int              `json:"schema"`
-	PullRequests map[int]answered `json:"pull_requests"`
+	Schema       int            `json:"schema"`
+	PullRequests map[int]record `json:"pull_requests"`
 }
 
 // loadAnswers reads what an earlier server saved. After an error, the result can still be used. The answers are then posted
-// again, which updates the old ones.
+// again, which updates the old ones, and every commit has all its attempts again. The damaged file stays under another name.
 func loadAnswers(stateDir string, shortest time.Duration) (*answers, error) {
-	a := &answers{dir: stateDir, shortest: shortest, saved: map[int]answered{}}
+	a := &answers{dir: stateDir, shortest: shortest, saved: map[int]record{}}
 	data, err := os.ReadFile(filepath.Join(stateDir, answersFile))
 	if errors.Is(err, fs.ErrNotExist) {
 		return a, nil
@@ -77,11 +80,12 @@ func loadAnswers(stateDir string, shortest time.Duration) (*answers, error) {
 		return a, err
 	}
 	var saved savedAnswers
-	if err := json.Unmarshal(data, &saved); err != nil {
-		return a, fmt.Errorf("%s: %w", answersFile, err)
+	if err = json.Unmarshal(data, &saved); err == nil && saved.Schema != 1 {
+		err = fmt.Errorf("it has schema %d, want 1", saved.Schema)
 	}
-	if saved.Schema != 1 {
-		return a, fmt.Errorf("%s has schema %d, want 1", answersFile, saved.Schema)
+	if err != nil {
+		file := filepath.Join(stateDir, answersFile)
+		return a, errors.Join(fmt.Errorf("%s: %w", answersFile, err), os.Rename(file, file+damagedSuffix))
 	}
 	if saved.PullRequests != nil {
 		a.saved = saved.PullRequests
@@ -90,14 +94,14 @@ func loadAnswers(stateDir string, shortest time.Duration) (*answers, error) {
 }
 
 // about returns what is known about a pull request, which can be nothing.
-func (a *answers) about(number int) answered {
+func (a *answers) about(number int) record {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.saved[number]
 }
 
 // update changes what is known about a pull request. If it can't be saved, this server remembers it all the same.
-func (a *answers) update(number int, change func(*answered)) error {
+func (a *answers) update(number int, change func(*record)) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	known := a.saved[number]
@@ -114,7 +118,7 @@ func (a *answers) keep(open map[int]bool) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	before := len(a.saved)
-	maps.DeleteFunc(a.saved, func(number int, _ answered) bool { return !open[number] })
+	maps.DeleteFunc(a.saved, func(number int, _ record) bool { return !open[number] })
 	if len(a.saved) == before && !a.unsaved {
 		return nil
 	}

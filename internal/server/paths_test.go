@@ -130,21 +130,33 @@ func TestLongPaths(t *testing.T) {
 	long := strings.Repeat("a/", 500_000) + "b"
 	short := strings.Repeat("a/", 1000) + "b"
 	many := map[string]string{}
-	for n := range 2000 {
+	for n := range 500 {
 		many[fmt.Sprintf("infrastructure/%06d", n)] = fmt.Sprintf("../%d/%s", n, short)
+	}
+	// Each of these leads through 2,000 directories of its own, which would need gigabytes together.
+	apart := map[string]string{}
+	for n := range 40_000 {
+		apart[fmt.Sprintf("infrastructure/zz/%d/x", n)] = short
+	}
+	// These have no directories, but are long.
+	wide := map[string]string{}
+	for n := range 100_000 {
+		wide[fmt.Sprintf("infrastructure/zz/%d/x", n)] = strings.Repeat("a", 4000)
 	}
 	for name, test := range map[string]struct {
 		changes git.Changes
 		want    bool
 	}{
-		"target":          {git.Changes{Links: map[string]string{"infrastructure/x": long}}, true},
-		"link":            {git.Changes{Links: map[string]string{long: "x"}}, true},
-		"file":            {git.Changes{Files: []git.ChangedFile{{Path: long}}}, true},
-		"many targets":    {git.Changes{Links: many, Files: []git.ChangedFile{{Path: "README.md"}}}, false},
-		"incomplete":      {git.Changes{Incomplete: true}, true},
-		"not followed":    {git.Changes{Links: map[string]string{"infrastructure/x": ""}}, true},
-		"of no interest":  {git.Changes{Links: map[string]string{"docs/x": ""}}, false},
-		"working dir too": {git.Changes{Links: map[string]string{"infrastructure": long}}, true},
+		"too many directories": {git.Changes{Links: apart}, true},
+		"too long together":    {git.Changes{Links: wide}, true},
+		"target":               {git.Changes{Links: map[string]string{"infrastructure/x": long}}, true},
+		"link":                 {git.Changes{Links: map[string]string{long: "x"}}, true},
+		"file":                 {git.Changes{Files: []git.ChangedFile{{Path: long}}}, true},
+		"many targets":         {git.Changes{Links: many, Files: []git.ChangedFile{{Path: "README.md"}}}, false},
+		"incomplete":           {git.Changes{Incomplete: true}, true},
+		"not followed":         {git.Changes{Links: map[string]string{"infrastructure/x": ""}}, true},
+		"of no interest":       {git.Changes{Links: map[string]string{"docs/x": ""}}, false},
+		"working dir too":      {git.Changes{Links: map[string]string{"infrastructure": long}}, true},
 	} {
 		began := time.Now()
 		if got := changesInfrastructure(t.Context(), []string{"infrastructure/**"}, &test.changes); got != test.want {
@@ -162,6 +174,8 @@ func TestInfraPathsErrorNamesThePart(t *testing.T) {
 	for value, want := range map[string]string{
 		"root.hcl,modules/":        `contains "modules/", but this must be written as "modules"`,
 		"root.hcl,./modules/**":    `contains "./modules/**", but this must be written as "modules/**"`,
+		`a\`:                       `contains "a\\", but a backslash must stand before the character that it makes literal, which can't be a comma or a slash`,
+		`a\,b`:                     `contains "a\\", but a backslash must stand before`,
 		"root.hcl,":                `contains "", but every comma must be between two paths`,
 		"root.hcl,modules/[!a]/**": `contains "modules/[!a]/**", but square brackets that leave out characters start with [^`,
 	} {

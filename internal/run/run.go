@@ -164,7 +164,8 @@ func Execute(ctx context.Context, config Config, kind result.Kind) (*Outcome, er
 	}
 	if outcome.Status == store.Failed && config.Excuse != nil && !applied && !tooLong {
 		if problem := config.Excuse(err); problem != nil {
-			if !config.LastAttempt {
+			// A plan that was cancelled doesn't count as an attempt.
+			if !config.LastAttempt || errors.Is(problem, context.Canceled) {
 				return nil, errors.Join(problem, err, saved.Discard())
 			}
 			// Its private files stay, but what is known about the units isn't their fault.

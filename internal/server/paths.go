@@ -49,11 +49,15 @@ func patternProblem(pattern string) string {
 		if part != "**" && strings.Contains(part, "**") {
 			return "** can only stand between slashes, such as in modules/**/*.tf"
 		}
+		// What follows a backslash stands for itself.
+		plain := escaped.ReplaceAllString(part, "")
+		if strings.HasSuffix(plain, `\`) {
+			return `a backslash must stand before the character that it makes literal, which can't be a comma or a slash`
+		}
 		if _, err := path.Match(part, ""); err != nil {
 			return "its square brackets are invalid. They can't contain a comma or a slash"
 		}
-		// What follows a backslash stands for itself.
-		if strings.Contains(escaped.ReplaceAllString(part, ""), "[!") {
+		if strings.Contains(plain, "[!") {
 			return "square brackets that leave out characters start with [^ and not [!"
 		}
 	}
@@ -164,6 +168,9 @@ func changesInfrastructure(ctx context.Context, patterns []string, changes *git.
 			continue
 		}
 		linked.add(joined)
+		if linked.size > maxPathSet {
+			return true
+		}
 		// The target can be a link, be behind one or contain some.
 		for dir := joined; dir != "."; dir = parent(dir) {
 			if _, isLink := changes.Links[dir]; isLink {
@@ -192,14 +199,22 @@ type pathSet struct {
 	paths map[string]bool
 	// parents holds every directory that contains one of the paths.
 	parents map[string]bool
+	// size is about how many bytes all of this needs.
+	size int
 }
 
-func newPathSet() *pathSet { return &pathSet{map[string]bool{}, map[string]bool{}} }
+// maxPathSet is how large a pathSet may get. A few links can lead through very many directories.
+const maxPathSet = 64 << 20
+
+func newPathSet() *pathSet { return &pathSet{paths: map[string]bool{}, parents: map[string]bool{}} }
 
 func (s *pathSet) add(file string) {
+	const entry = 64
 	s.paths[file] = true
+	s.size += len(file) + entry
 	for dir := parent(file); dir != "." && !s.parents[dir]; dir = parent(dir) {
 		s.parents[dir] = true
+		s.size += entry
 	}
 }
 

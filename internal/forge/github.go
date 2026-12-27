@@ -85,12 +85,20 @@ func (g *GitHub) ListPullRequests(ctx context.Context) ([]PullRequest, error) {
 
 // Fetch implements Forge.
 func (g *GitHub) Fetch(ctx context.Context, dir, branch, commit string) error {
+	return g.fetch(ctx, func(header string) error { return git.Fetch(ctx, dir, g.config.GitURL, header, branch, commit) })
+}
+
+// FetchBranch implements Forge.
+func (g *GitHub) FetchBranch(ctx context.Context, dir, branch string) error {
+	return g.fetch(ctx, func(header string) error { return git.FetchBranch(ctx, dir, g.config.GitURL, header, branch) })
+}
+
+func (g *GitHub) fetch(ctx context.Context, fetch func(header string) error) error {
 	token, err := g.signIn(ctx)
 	if err != nil {
 		return err
 	}
-	header := "Authorization: Basic " + base64.StdEncoding.EncodeToString([]byte("x-access-token:"+token))
-	err = git.Fetch(ctx, dir, g.config.GitURL, header, branch, commit)
+	err = fetch("Authorization: Basic " + base64.StdEncoding.EncodeToString([]byte("x-access-token:"+token)))
 	switch {
 	case err == nil:
 		return nil

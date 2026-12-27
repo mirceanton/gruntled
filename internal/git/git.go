@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -53,24 +54,57 @@ var (
 	ErrDamaged = errors.New("the clone was damaged")
 )
 
+// Content returns the hash of what a file contains, and whether the repo in dir has a file with the same content.
+func Content(ctx context.Context, dir, file string) (hash string, known bool, err error) {
+	if hash, err = run(ctx, dir, "hash-object", "--no-filters", "--", file); err != nil {
+		return "", false, err
+	}
+	_, err = run(ctx, dir, "cat-file", "-e", hash)
+	return hash, err == nil, nil
+}
+
 // Fetch updates a branch of the bare repo in dir from url, and adds a commit to it. It creates the repo if needed. header
 // is sent with every HTTP request, and stays out of the repo and the process list.
 //
 // dir must be used for nothing else, because Fetch removes what a git that was killed left behind, and replaces the repo
 // if it is damaged.
 func Fetch(ctx context.Context, dir, url, header, branch, commit string) error {
+	return fetch(ctx, dir, url, header, branch, commit)
+}
+
+// FetchBranch is Fetch for the branch alone. It succeeds only if the remote could send something just now, even if the
+// branch hasn't changed. So after a Fetch that failed, it says whether that can be because of the commit.
+func FetchBranch(ctx context.Context, dir, url, header, branch string) error {
+	if err := fetch(ctx, dir, url, header, branch); err != nil {
+		return err
+	}
+	// Nothing is downloaded for a branch that is up to date. An empty repo has to download at least one commit.
+	empty := filepath.Join(dir, "gruntled-probe")
+	if err := os.RemoveAll(empty); err != nil {
+		return err
+	}
+	_, err := run(ctx, "", "init", "--quiet", "--bare", empty)
+	if err == nil {
+		err = remote(ctx, empty, header, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--depth=1", "--filter=tree:0",
+			url, "refs/heads/"+branch)
+	}
+	return errors.Join(err, os.RemoveAll(empty))
+}
+
+// fetch fetches a branch, and commits if there are any.
+func fetch(ctx context.Context, dir, url, header, branch string, commits ...string) error {
 	if err := prepare(ctx, dir); err != nil {
 		return err
 	}
 	// Housekeeping must not go on in the background, where the next command would remove its lock files.
-	err := remote(ctx, dir, header, "-c", "gc.autoDetach=false", "-c", "maintenance.autoDetach=false",
+	err := remote(ctx, dir, header, append([]string{"-c", "gc.autoDetach=false", "-c", "maintenance.autoDetach=false",
 		"fetch", "--quiet", "--no-tags", "--no-write-fetch-head", url,
-		"+refs/heads/"+branch+":refs/heads/"+branch, commit)
+		"+refs/heads/" + branch + ":refs/heads/" + branch}, commits...)...)
 	switch {
 	case err == nil || ctx.Err() != nil || errors.Is(err, ErrSlow):
 		return err
 	// Nobody else can write this message: the remote sends it, and it contains only the hash that was asked for.
-	case strings.Contains(err.Error(), "not our ref "+commit):
+	case slices.ContainsFunc(commits, func(commit string) bool { return strings.Contains(err.Error(), "not our ref "+commit) }):
 		return fmt.Errorf("%w: %w", ErrMissing, err)
 	case process.Killed(err):
 		return err
@@ -104,10 +138,12 @@ func remote(ctx context.Context, dir, header string, args ...string) error {
 	return err
 }
 
-// prepare makes dir a bare repo without leftovers.
-func prepare(ctx context.Context, dir string) error {
-	err := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
+// removeLeftovers deletes what a git that was killed left behind in the bare repo in dir, such as part of a download.
+func removeLeftovers(ctx context.Context, dir string) error {
+	return filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
 		switch {
+		case ctx.Err() != nil:
+			return ctx.Err()
 		case errors.Is(err, fs.ErrNotExist):
 			return nil
 		case err != nil || entry.IsDir():
@@ -117,7 +153,11 @@ func prepare(ctx context.Context, dir string) error {
 		}
 		return nil
 	})
-	if err != nil {
+}
+
+// prepare makes dir a bare repo without leftovers.
+func prepare(ctx context.Context, dir string) error {
+	if err := removeLeftovers(ctx, dir); err != nil {
 		return err
 	}
 	isRepo := func() error {
@@ -186,7 +226,7 @@ func (e *UnusableError) Error() string { return e.Reason + ": " + e.Details }
 var ErrBranch = errors.New("the branch can't be checked out")
 
 // CheckOutMerged merges commit into a branch of the bare repo in dir and checks the result out in checkout, replacing
-// what is there. The branch itself doesn't change. The error is an UnusableError if the commit is to blame. After any
+// what is there. If anything has run in there, call disk.RemoveAll first, so that no state is lost. The branch itself doesn't change. The error is an UnusableError if the commit is to blame. After any
 // other, trying again can help.
 //
 // git doesn't say whose fault a failure is, and what it prints contains names from the commit. So this finds out by
@@ -271,10 +311,7 @@ func checkOutMerged(ctx context.Context, dir, checkout, branch, commit string) e
 		return err
 	}
 	// git would refuse to replace a checkout that was killed halfway, so forget every earlier one.
-	if err := disk.Empty(ctx, checkout); err != nil {
-		return err
-	}
-	if err := errors.Join(disk.RemoveAll(checkout), os.RemoveAll(filepath.Join(dir, "worktrees"))); err != nil {
+	if err := errors.Join(disk.RemoveAll(ctx, checkout, nil), os.RemoveAll(filepath.Join(dir, "worktrees"))); err != nil {
 		return err
 	}
 	_, err = run(ctx, dir, "worktree", "add", "--quiet", "--detach", checkout, merged)

@@ -1461,7 +1461,7 @@ func TestProblemsDuringAPlan(t *testing.T) {
 					t.Errorf("the run has no log: %v", err)
 				}
 				for _, file := range logs {
-					if data, err := os.ReadFile(file); err != nil || strings.Contains(string(data), "The server stopped") {
+					if data, err := os.ReadFile(file); err != nil || strings.Contains(string(data), "The last one never ended") {
 						t.Errorf("%s: %v\n%s", file, err, data)
 					}
 				}
@@ -1485,32 +1485,70 @@ func TestMisleadingFileName(t *testing.T) {
 	}
 }
 
-// Everything works but the download of one commit. It is tried again on its own.
+// Nobody can tell why a download fails, so only an outage that also affects the branch excuses the commit.
 func TestCommitThatCannotBeDownloaded(t *testing.T) {
+	attempts := func(e *environment) int { return strings.Count(e.log.String(), "could not update") }
+	details := func(t *testing.T, e *environment, want string) {
+		t.Helper()
+		if details, err := os.ReadFile(filepath.Join(e.work, "last-problem.txt")); err != nil || !strings.Contains(string(details), want) {
+			t.Errorf("the details don't say why: %v\n%s", err, details)
+		}
+	}
+	gaveUp := func(t *testing.T, e *environment, commit string) {
+		t.Helper()
+		if check := e.check(t, commit); check.Conclusion != "failure" || check.Output.Title != "Gave up" {
+			t.Errorf("got check %+v", check)
+		}
+		if got := strings.Count(e.log.String(), "msg=planning pr=1 "); got != 5 {
+			t.Errorf("got %d attempts, want 5", got)
+		}
+	}
 	for _, status := range []int{http.StatusInternalServerError, http.StatusTooManyRequests} {
-		t.Run(fmt.Sprint(status), func(t *testing.T) {
+		t.Run(fmt.Sprintf("only the commit, %d", status), func(t *testing.T) {
 			e := setUp(t)
 			commit := e.open(t, 1)
 			e.github.RefusePacks(status, commit)
 			start := time.Now()
 			e.start(t)
-			// More than the attempts that a pull request has if it can be to blame.
-			attempts := func() int { return strings.Count(e.log.String(), "could not update") }
-			eventually(t, "many attempts", func() bool { return attempts() > 6 })
-			// The waits before the seventh attempt are 20 ms and double each time.
-			if took := time.Since(start); took < 1200*time.Millisecond {
-				t.Errorf("7 attempts took only %v", took)
+			eventually(t, "attempts", func() bool { return attempts(e) > 0 })
+			details(t, e, fmt.Sprint(status))
+			if check := e.check(t, e.open(t, 2)); check.Conclusion != "success" {
+				t.Errorf("got check %+v", check)
 			}
-			e.check(t, e.open(t, 2))
-			details, err := os.ReadFile(filepath.Join(e.work, "last-problem.txt"))
-			if err != nil || !strings.Contains(string(details), fmt.Sprint(status)) {
-				t.Errorf("the details don't say why: %v\n%s", err, details)
+			gaveUp(t, e, commit)
+			// The waits before the fifth attempt are 20 ms and double each time.
+			if took := time.Since(start); took < 300*time.Millisecond || strings.Contains(e.log.String(), backingOff) {
+				t.Errorf("5 attempts took only %v, or polling slowed down", took)
 			}
-			if strings.Contains(e.log.String(), backingOff) || len(e.github.Checks(commit)) > 0 {
-				t.Error("polling slowed down, or the pull request was blamed")
+		})
+		// The branch is up to date after the first pull request, so git needn't download anything for it.
+		t.Run(fmt.Sprintf("every download, %d", status), func(t *testing.T) {
+			e := setUp(t)
+			first := e.open(t, 1)
+			e.start(t)
+			e.check(t, first)
+			e.github.RefusePacks(status)
+			commit := e.open(t, 2)
+			eventually(t, "many attempts", func() bool { return attempts(e) > 6 })
+			details(t, e, fmt.Sprint(status))
+			if got := e.attempts(t, 2); got.Count > 1 || len(e.github.Checks(commit)) > 0 {
+				t.Errorf("the pull request was blamed: %+v", got)
 			}
 			e.github.RefusePacks(0)
 			if check := e.check(t, commit); check.Conclusion != "success" {
+				t.Errorf("got check %+v", check)
+			}
+		})
+	}
+	// git reports a child that was killed like a remote that hung up.
+	for name, commands := range map[string]string{"git was killed": "kill -KILL $$", "a part of git was killed": "echo 'fatal: invalid index-pack output' >&2; exit 128"} {
+		t.Run(name, func(t *testing.T) {
+			e := setUp(t)
+			commit := e.open(t, 1)
+			e.shim(t, "refs/heads/main "+commit, commands)
+			e.start(t)
+			gaveUp(t, e, commit)
+			if check := e.check(t, e.open(t, 2)); check.Conclusion != "success" {
 				t.Errorf("got check %+v", check)
 			}
 		})

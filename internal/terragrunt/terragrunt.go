@@ -277,7 +277,8 @@ func createDownloadDir(dir, prefix string) (string, error) {
 }
 
 func removeDownloadDir(path string) error {
-	err := disk.RemoveAll(path)
+	// It must go after a cancelled run too.
+	err := disk.RemoveAll(context.Background(), path, nil)
 	// This fails if the directory wasn't there only for gruntled.
 	_ = os.Remove(filepath.Dir(path))
 	return err

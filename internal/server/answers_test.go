@@ -19,10 +19,10 @@ func TestLatePostKeepsNewerAnswer(t *testing.T) {
 		t.Fatal(err)
 	}
 	newer, late := unchanged{"b", "root.hcl"}, shown{"a", "run"}
-	for _, change := range []func(*answered){
-		func(a *answered) { a.Unchanged = newer },
-		func(a *answered) { a.Comment = late },
-		func(a *answered) { a.Check = late },
+	for _, change := range []func(*record){
+		func(a *record) { a.Unchanged = newer },
+		func(a *record) { a.Comment = late },
+		func(a *record) { a.Check = late },
 	} {
 		if err := known.update(1, change); err != nil {
 			t.Fatal(err)
@@ -31,7 +31,7 @@ func TestLatePostKeepsNewerAnswer(t *testing.T) {
 	if known, err = loadAnswers(dir, time.Minute); err != nil {
 		t.Fatal(err)
 	}
-	if got := known.about(1); got != (answered{Check: late, Comment: late, Unchanged: newer}) {
+	if got := known.about(1); got != (record{Check: late, Comment: late, Unchanged: newer}) {
 		t.Errorf("got %+v", got)
 	}
 }
@@ -132,8 +132,8 @@ func TestAttemptThatCannotBeSaved(t *testing.T) {
 // The clock may be set back, for example once it is synchronised after a restart.
 func TestWaitAfterTheClockWasSetBack(t *testing.T) {
 	known, pr := restart(t, t.TempDir()), store.PullRequest{Number: 1, Head: "a"}
-	if err := known.update(1, func(a *answered) {
-		a.Attempts = attempts{Head: "a", Count: 1, Wait: time.Minute, After: time.Now().Add(time.Hour)}
+	if err := known.update(1, func(a *record) {
+		a.Attempts = attempts{Head: "a", Count: 1, waiting: waiting{Wait: time.Minute, After: time.Now().Add(time.Hour)}}
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -152,5 +152,28 @@ func TestAttemptsThatDoNotCount(t *testing.T) {
 	}
 	if got := known.attemptsOf(pr); got.Count != 0 || got.Running || got.Wait != maxWait {
 		t.Errorf("got %+v", got)
+	}
+}
+
+func TestDamagedAnswers(t *testing.T) {
+	for name, text := range map[string]string{"half": `{"schema": 1, "pull_`, "newer": `{"schema": 2}`} {
+		dir := t.TempDir()
+		file := filepath.Join(dir, answersFile)
+		if err := os.WriteFile(file, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		known, err := loadAnswers(dir, time.Minute)
+		if err == nil {
+			t.Errorf("%s: no error", name)
+		}
+		if err := known.begin(store.PullRequest{Number: 1, Head: "a"}); err != nil {
+			t.Fatal(err)
+		}
+		if kept, err := os.ReadFile(file + damagedSuffix); err != nil || string(kept) != text {
+			t.Errorf("%s: the damaged file is gone: %q, %v", name, kept, err)
+		}
+		if got := restart(t, dir).attemptsOf(store.PullRequest{Number: 1, Head: "a"}); got.Count != 1 {
+			t.Errorf("%s: got %+v", name, got)
+		}
 	}
 }

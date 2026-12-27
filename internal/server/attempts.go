@@ -3,7 +3,6 @@ package server
 import (
 	"errors"
 	"fmt"
-	"time"
 
 	"github.com/mirceanton/gruntled/internal/reason"
 	"github.com/mirceanton/gruntled/internal/result"
@@ -21,15 +20,7 @@ type attempts struct {
 	Running bool `json:"running,omitempty"`
 	// Crashed means that the last attempt never ended.
 	Crashed bool `json:"crashed,omitempty"`
-	// Wait is how long the next attempt has to wait, and After is when that is over.
-	Wait  time.Duration `json:"wait,omitempty"`
-	After time.Time     `json:"after,omitzero"`
-}
-
-// postpone makes the next attempt wait longer than the last.
-func (a *attempts) postpone(shortest time.Duration) {
-	a.Wait = longer(a.Wait, shortest)
-	a.After = time.Now().Add(a.Wait).UTC().Round(0)
+	waiting
 }
 
 // attemptsOf returns what is known about the attempts to plan a commit. Those of another commit don't matter.
@@ -41,7 +32,7 @@ func (a *answers) attemptsOf(pr store.PullRequest) attempts {
 }
 
 func (a *answers) updateAttempts(pr store.PullRequest, change func(*attempts)) error {
-	return a.update(pr.Number, func(known *answered) {
+	return a.update(pr.Number, func(known *record) {
 		if known.Attempts.Head != pr.Head {
 			known.Attempts = attempts{Head: pr.Head}
 		}
@@ -52,9 +43,7 @@ func (a *answers) updateAttempts(pr store.PullRequest, change func(*attempts)) e
 // due reports whether a commit doesn't have to wait. If it has no attempt left, only that has to be recorded.
 func (a *answers) due(pr store.PullRequest) bool {
 	known := a.attemptsOf(pr)
-	left := time.Until(known.After)
-	// The clock can have been set back.
-	return known.exhausted() || left <= 0 || left > known.Wait
+	return known.exhausted() || known.due()
 }
 
 // exhausted reports whether no other attempt may start.
@@ -101,7 +90,7 @@ func (a *answers) failAttempt(pr store.PullRequest, counts bool) error {
 
 // forgetAttempts is for a commit that has a result.
 func (a *answers) forgetAttempts(pr store.PullRequest) error {
-	return a.update(pr.Number, func(known *answered) { known.Attempts = attempts{} })
+	return a.update(pr.Number, func(known *record) { known.Attempts = attempts{} })
 }
 
 // endCrashed ends the attempts that were running when an earlier server stopped, and returns the pull requests. Their waits

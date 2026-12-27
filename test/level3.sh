@@ -8,7 +8,7 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 # shellcheck source=test/common.sh
 source "$root/test/common.sh"
-remove_on_exit runner second bound-first bound-second ui level3 crashing crashes rustfs network network2 secrets secrets2 data data2 image
+remove_on_exit runner second bound-first bound-second ui level3 crashing crashes rustfs network network2 secrets secrets2 data data2 downloads killed network3 secrets3 data3 filled small network4 secrets4 data4 image
 
 start_rustfs &
 docker build --quiet --tag "${prefix}image" "$root" >/dev/null
@@ -18,7 +18,7 @@ wait $!
 # The tests play GitHub, own the secrets and look into the server's volume.
 # start_tests <name> <number> <tests>: starts some of them. Each number has a volume, secrets and a network of its own.
 start_tests() {
-  docker run --detach --init --name "$prefix$1" --network "${prefix}network$2" --network-alias github \
+  docker run --detach --init --name "$prefix$1" --memory 4g --network "${prefix}network$2" --network-alias github \
     --tmpfs /small:size=20m --volume "${prefix}secrets$2:/secrets" --volume "${prefix}data$2:/data" "${s3_credentials[@]}" \
     "${prefix}level3" -test.v -test.run "^Test($3)\$" >/dev/null
   # The server can start once this file is there.
@@ -37,12 +37,12 @@ wait_for_file() {
 start_tests level3 "" 'Serve|FullVolume|TimeLimit'
 # start_runner <name> [<number> <option>...]: starts a server for the tests with that number, with more options for Docker.
 start_runner() {
-  docker run --detach --name "$prefix$1" --network "${prefix}network${2:-}" --tmpfs /scratch "${@:3}" \
+  docker run --detach --name "$prefix$1" --network "${prefix}network${2:-}" --tmpfs /scratch \
     --volume "${prefix}secrets${2:-}:/secrets:ro" --volume "${prefix}data${2:-}:/data" \
     --env GRUNTLED_REPO=example/infrastructure --env GRUNTLED_GITHUB_APP_ID=12345 \
     --env GRUNTLED_GITHUB_API_URL=http://github:8080 --env GRUNTLED_GIT_URL=http://github:8080/git/example/infrastructure.git \
     --env GRUNTLED_PUBLIC_URL=https://gruntled.example.invalid --env GRUNTLED_POLL_INTERVAL=1s \
-    --env 'GRUNTLED_INFRA_PATHS=root.hcl,modules/**' \
+    --env 'GRUNTLED_INFRA_PATHS=root.hcl,modules/**' "${@:3}" \
     "${prefix}image" serve >/dev/null
 }
 # wait_for_log <name> <text> [<times>]: waits until a server has printed something, once or more often.
@@ -147,6 +147,31 @@ if [[ $planned != 5 || $(docker logs "${prefix}crashing" 2>&1 | grep --count 'ms
   exit 1
 fi
 docker stop "${prefix}crashing" >/dev/null
+
+# expect_tests <name> <server>: waits for the tests in a container. The server must still run, without a restart.
+expect_tests() {
+  docker logs --follow "$prefix$1" 2>&1
+  if [[ $(docker wait "$prefix$1") != 0 || $(docker inspect --format '{{.State.Running}} {{.RestartCount}}' "$prefix$2") != "true 0" ]]; then
+    echo "FAIL: the server '$2' didn't pass the tests '$1':" >&2
+    docker logs "$prefix$2" >&2
+    return 1
+  fi
+  docker stop "$prefix$2" >/dev/null
+}
+# A commit that the server can't download, because the kernel kills git for its memory, and an outage.
+docker network create "${prefix}network3" >/dev/null
+docker network connect --alias rustfs "${prefix}network3" "${prefix}rustfs"
+start_tests downloads 3 Downloads
+start_runner killed 3 --memory 450m --memory-swap 450m --env GRUNTLED_POLL_INTERVAL=200ms
+expect_tests downloads killed
+
+# A pull request that fills the volume with everything on it.
+docker network create "${prefix}network4" >/dev/null
+docker network connect --alias rustfs "${prefix}network4" "${prefix}rustfs"
+docker volume create --opt type=tmpfs --opt device=tmpfs --opt o=size=300m "${prefix}data4" >/dev/null
+start_tests filled 4 FilledVolume
+start_runner small 4 --memory 2g --memory-swap 2g --env GRUNTLED_POLL_INTERVAL=200ms
+expect_tests filled small
 
 # A server that is killed must not keep the next one from starting.
 docker start "${prefix}runner" >/dev/null

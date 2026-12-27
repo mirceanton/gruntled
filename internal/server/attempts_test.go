@@ -175,6 +175,173 @@ func TestCommitThatCrashedTheServerIsLast(t *testing.T) {
 	}
 }
 
+// The commit of the last plan leaves its files on the volume of the others.
+func TestVolumeThatAPullRequestFills(t *testing.T) {
+	e := setUp(t)
+	junk := func() bool {
+		left, _ := filepath.Glob(filepath.Join(e.work, "plan", "infrastructure", "*", "junk"))
+		return len(left) > 0
+	}
+	// Whatever isn't junk needs no space here.
+	fill(t, func(string) bool { return junk() })
+	commit := e.open(t, 1)
+	write(t, filepath.Join(e.calls, "broken"), "touch network/junk; exit 1")
+	e.start(t)
+	if check := e.check(t, commit); check.Output.Title != "Gave up" {
+		t.Errorf("got check %+v", check)
+	}
+	if got := strings.Count(e.log.String(), "msg=planning pr=1 "); got != 5 {
+		t.Errorf("got %d attempts, want 5", got)
+	}
+	// Nothing else is planned now, but answers and the state need the space too.
+	eventually(t, "the space", func() bool { return !junk() })
+	if err := os.Remove(filepath.Join(e.calls, "broken")); err != nil {
+		t.Fatal(err)
+	}
+	if check := e.check(t, e.open(t, 2)); check.Conclusion != "success" {
+		t.Errorf("got check %+v", check)
+	}
+	if strings.Contains(e.log.String(), "is full") {
+		t.Error("the server refused to plan because of what a pull request left")
+	}
+}
+
+// A server that was killed can leave all of this, and too little space to start anything.
+func TestLeftoversOnAFullVolume(t *testing.T) {
+	e := setUp(t)
+	stop := e.start(t)
+	e.check(t, e.open(t, 1))
+	run := e.runs(t)[0]["run_id"].(string)
+	stop()
+	scratch := filepath.Join(filepath.Dir(e.work), "scratch")
+	leftovers := []string{
+		filepath.Join(e.work, "plan", "infrastructure", "junk"), filepath.Join(e.work, "repo.git", "objects", "pack", "tmp_pack_x"),
+		filepath.Join(scratch, run, "json", "x"),
+	}
+	foreign := filepath.Join(scratch, "20200101T000000Z-plan-pr1", "x")
+	for _, file := range append(leftovers, foreign) {
+		write(t, file, "")
+	}
+	fill(t, func(string) bool { return slices.ContainsFunc(leftovers, exists) })
+	e.start(t)
+	if check := e.check(t, e.open(t, 2)); check.Conclusion != "success" {
+		t.Errorf("got check %+v", check)
+	}
+	if !exists(foreign) {
+		t.Error("something was deleted that doesn't belong to a run of this server")
+	}
+}
+
+// The clone has the commits of every pull request.
+func TestCloneThatFillsTheVolume(t *testing.T) {
+	e := setUp(t)
+	stop := e.start(t)
+	e.check(t, e.open(t, 1))
+	stop()
+	junk := filepath.Join(e.work, "repo.git", "objects", "junk")
+	write(t, junk, "")
+	fill(t, func(string) bool { return exists(junk) })
+	e.start(t)
+	if check := e.check(t, e.open(t, 2)); check.Conclusion != "success" {
+		t.Errorf("got check %+v", check)
+	}
+}
+
+func TestUnsavedStateIsKept(t *testing.T) {
+	e := setUp(t)
+	e.github.Checkout(t, "committed")
+	write(t, filepath.Join(e.github.Work, "infrastructure", "errored.tfstate"), "committed")
+	commit := e.github.Push(t)
+	e.github.SetPullRequest(1, commit)
+	stop := e.start(t)
+	e.check(t, commit)
+	stop()
+	write(t, filepath.Join(e.work, "plan", "infrastructure", ".terragrunt-cache", "x", "errored.tfstate"), marker)
+	e.start(t)
+	e.check(t, e.open(t, 2))
+	kept, err := filepath.Glob(filepath.Join(e.work, "unsaved-state", "*"))
+	if err != nil || len(kept) != 1 {
+		t.Fatalf("got %v, %v, want one state", kept, err)
+	}
+	if data, err := os.ReadFile(kept[0]); err != nil || string(data) != marker {
+		t.Errorf("got %q, %v", data, err)
+	}
+	if !strings.Contains(e.log.String(), "a plan left a state that OpenTofu couldn't save") {
+		t.Error("the log doesn't mention it")
+	}
+}
+
+// Otherwise a pull request could fill the volume for good with files that nobody deletes.
+func TestKeptStateIsLimited(t *testing.T) {
+	e := setUp(t)
+	stop := e.start(t)
+	e.check(t, e.open(t, 1))
+	stop()
+	for n, size := range []int64{40 << 20, 30 << 20, 1 << 40} {
+		file := filepath.Join(e.work, "plan", fmt.Sprint("left-", n), "errored.tfstate")
+		write(t, file, fmt.Sprint(n))
+		// The files are sparse.
+		if err := os.Truncate(file, size); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e.start(t)
+	if check := e.check(t, e.open(t, 2)); check.Conclusion != "success" {
+		t.Errorf("got check %+v", check)
+	}
+	kept, err := filepath.Glob(filepath.Join(e.work, "unsaved-state", "*"))
+	if err != nil || len(kept) != 1 {
+		t.Errorf("got %v, %v, want one state", kept, err)
+	}
+	if got := strings.Count(e.log.String(), "a state that OpenTofu couldn't save was deleted"); got != 2 {
+		t.Errorf("the log mentions %d deleted states, want 2", got)
+	}
+}
+
+// Deleting what one pull request left can take longer than any limit. That isn't the next one's fault.
+func TestSlowCleanupIsNobodysFault(t *testing.T) {
+	e := setUp(t)
+	stop := e.start(t)
+	e.check(t, e.open(t, 1))
+	stop()
+	const count = 20_000
+	for n := range count {
+		if err := os.MkdirAll(filepath.Join(e.work, "plan", "many", fmt.Sprint(n)), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("GRUNTLED_RUN_TIMEOUT", "300ms")
+	e.start(t)
+	commit := e.open(t, 2)
+	eventually(t, "the limit", func() bool { return strings.Contains(e.log.String(), "deleting what earlier plans left takes longer") })
+	if got := e.attempts(t, 2); got.Count > 0 || len(e.github.Checks(commit)) > 0 {
+		t.Errorf("the pull request pays for it: %+v", got)
+	}
+	eventually(t, "the rest to be deleted", func() bool { return !exists(filepath.Join(e.work, "plan", "many")) })
+}
+
+// The fifth plan failed, but the server stopped before it knew whose fault that was.
+func TestLastAttemptThatIsCancelled(t *testing.T) {
+	e := setUp(t)
+	commit := e.open(t, 1)
+	e.crash(t, 1, commit, 4)
+	checking := filepath.Join(e.calls, "checking")
+	// Only the check after the plan hangs.
+	write(t, filepath.Join(e.calls, "version"), fmt.Sprintf("if [ -e %q ]; then touch %q; sleep 60; fi", filepath.Join(e.calls, "started"), checking))
+	write(t, filepath.Join(e.calls, "broken"), "exit 1")
+	stop := e.start(t)
+	eventually(t, "the check after the plan", func() bool { return exists(checking) })
+	stop()
+	for _, run := range e.runs(t) {
+		if run["not_planned"] == "gave_up" {
+			t.Errorf("got run %v", run)
+		}
+	}
+	if got := e.attempts(t, 1); got.Count != 4 {
+		t.Errorf("got %+v, want 4 attempts", got)
+	}
+}
+
 // The comment has changed, but the server doesn't know. The pull request then goes back to the commit that it was about.
 func TestCommentThatMayHaveChanged(t *testing.T) {
 	e := setUp(t)

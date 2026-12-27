@@ -5,6 +5,7 @@ package level1
 import (
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"io"
@@ -597,7 +598,148 @@ func TestAttempts(t *testing.T) {
 	if check := check("the long link", long); check.Conclusion != "failure" || check.Output.Title != "The run failed" {
 		t.Errorf("got check %+v", check)
 	}
+	t.Log("many links through many directories")
+	hub.Checkout(t, "deep-links")
+	target := strings.Repeat("a/", 2000) + "b"
+	for n := range 40_000 {
+		dir := filepath.Join(hub.Work, "infrastructure", "zz", fmt.Sprint(n))
+		if err := errors.Join(os.MkdirAll(dir, 0o700), os.Symlink(target, filepath.Join(dir, "x"))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	deep := hub.Push(t)
+	hub.SetPullRequest(13, deep)
+	if check := check("the deep links", deep); check.Conclusion != "success" {
+		t.Errorf("got check %+v", check)
+	}
 	if check := check("a pull request after them", push(12, "")); check.Conclusion != "success" {
 		t.Errorf("got check %+v", check)
 	}
+}
+
+// oneUnit leaves only one unit in the project, so that a plan needs little memory and space.
+func oneUnit(t *testing.T, hub *github.Server) {
+	t.Helper()
+	for _, dir := range []string{"app", "database", "dns", "secrets", "standalone"} {
+		if err := os.RemoveAll(filepath.Join(hub.Work, "infrastructure", dir)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hub.Push(t)
+}
+
+// attemptsOf returns how many attempts of a pull request count, and how long the next one has to wait.
+func attemptsOf(t *testing.T, pr string) (count int, wait time.Duration) {
+	t.Helper()
+	data, err := os.ReadFile("/data/state/pull-requests.json")
+	if os.IsNotExist(err) {
+		return 0, 0
+	}
+	var saved struct {
+		PullRequests map[string]struct {
+			Attempts struct {
+				Count int           `json:"count"`
+				Wait  time.Duration `json:"wait"`
+			} `json:"attempts"`
+		} `json:"pull_requests"`
+	}
+	if err == nil {
+		err = json.Unmarshal(data, &saved)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	attempts := saved.PullRequests[pr].Attempts
+	return attempts.Count, attempts.Wait
+}
+
+// expectCheck waits for the check of a commit and compares its title, unless the commit should be planned.
+func expectCheck(t *testing.T, hub *github.Server, commit, title string) {
+	t.Helper()
+	waitFor(t, "a check", func() bool { return len(hub.Checks(commit)) > 0 })
+	check := hub.Checks(commit)[0]
+	if title == "" && check.Conclusion != "success" || title != "" && check.Output.Title != title {
+		t.Errorf("got check %+v", check)
+	}
+}
+
+// TestDownloads needs a server with too little memory for the file. The kernel then kills a part of git, which git reports like
+// a broken connection.
+func TestDownloads(t *testing.T) {
+	// Without this, the fake GitHub would need the memory too.
+	if output, err := exec.Command("git", "config", "--system", "core.bigFileThreshold", "1m").CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, output)
+	}
+	hub := serveSecrets(t)
+	oneUnit(t, hub)
+
+	t.Log("a commit that needs too much memory")
+	hub.Checkout(t, "large")
+	large := filepath.Join(hub.Work, "large")
+	if err := os.WriteFile(large, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// git reads a file above 512 MiB piece by piece.
+	if err := os.Truncate(large, 500<<20); err != nil {
+		t.Fatal(err)
+	}
+	commit := hub.Push(t)
+	hub.SetPullRequest(1, commit)
+	waitFor(t, "an attempt that counts", func() bool { count, _ := attemptsOf(t, "1"); return count > 0 })
+	hub.Checkout(t, "other")
+	touch(t, hub)
+	other := hub.Push(t)
+	hub.SetPullRequest(2, other)
+	expectCheck(t, hub, other, "")
+	expectCheck(t, hub, commit, "Gave up")
+
+	t.Log("an outage")
+	hub.RefusePacks(http.StatusInternalServerError)
+	hub.Checkout(t, "outage")
+	touch(t, hub)
+	waiting := hub.Push(t)
+	hub.SetPullRequest(3, waiting)
+	// The waits start at the poll interval of 200 ms and double each time, so this is after 6 attempts.
+	waitFor(t, "6 attempts", func() bool { _, wait := attemptsOf(t, "3"); return wait >= 32*200*time.Millisecond })
+	if count, _ := attemptsOf(t, "3"); count > 1 || len(hub.Checks(waiting)) > 0 {
+		t.Errorf("the pull request was blamed for the outage: %d attempts count", count)
+	}
+	hub.RefusePacks(0)
+	expectCheck(t, hub, waiting, "")
+}
+
+// TestFilledVolume needs a small volume for all of the server's data.
+func TestFilledVolume(t *testing.T) {
+	hub := serveSecrets(t)
+	oneUnit(t, hub)
+	hub.Checkout(t, "filling")
+	file, err := os.OpenFile(filepath.Join(hub.Work, "infrastructure", "network", "terragrunt.hcl"), os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = file.WriteString(`
+terraform {
+  before_hook "fill" {
+    commands = ["plan"]
+    execute  = ["sh", "-c", "cat /dev/zero >'${get_terragrunt_dir()}/junk'"]
+  }
+}
+`)
+	if err := errors.Join(err, file.Close()); err != nil {
+		t.Fatal(err)
+	}
+	commit := hub.Push(t)
+	hub.SetPullRequest(1, commit)
+	waitFor(t, "an attempt that counts", func() bool { count, _ := attemptsOf(t, "1"); return count > 0 })
+	hub.Checkout(t, "other")
+	touch(t, hub)
+	other := hub.Push(t)
+	hub.SetPullRequest(2, other)
+	expectCheck(t, hub, other, "")
+	expectCheck(t, hub, commit, "Gave up")
+	hub.Checkout(t, "last")
+	touch(t, hub)
+	last := hub.Push(t)
+	hub.SetPullRequest(3, last)
+	expectCheck(t, hub, last, "")
 }

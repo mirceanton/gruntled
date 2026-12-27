@@ -18,6 +18,25 @@ func longer(wait, shortest time.Duration) time.Duration {
 	return min(max(2*wait, shortest), max(maxWait, shortest))
 }
 
+// waiting is the wait between two attempts. It can be saved.
+type waiting struct {
+	// Wait is how long the next attempt has to wait, and After is when that is over.
+	Wait  time.Duration `json:"wait,omitempty"`
+	After time.Time     `json:"after,omitzero"`
+}
+
+// postpone makes the next attempt wait longer than the last.
+func (w *waiting) postpone(shortest time.Duration) {
+	w.Wait = longer(w.Wait, shortest)
+	w.After = time.Now().Add(w.Wait).UTC().Round(0)
+}
+
+func (w waiting) due() bool {
+	left := time.Until(w.After)
+	// The clock can have been set back.
+	return left <= 0 || left > w.Wait
+}
+
 // retries holds the commits for which something failed and will be tried again. It is safe for concurrent use.
 type retries struct {
 	// shortest is the first wait.
@@ -30,8 +49,7 @@ type retries struct {
 
 // retry says when to try a commit again.
 type retry struct {
-	wait  time.Duration
-	after time.Time
+	waiting
 	// never means that nothing is left to try.
 	never bool
 }
@@ -44,14 +62,14 @@ func newRetries(shortest time.Duration) *retries {
 func (r *retries) due(pr store.PullRequest) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return !r.commits[pr].never && !time.Now().Before(r.commits[pr].after)
+	return !r.commits[pr].never && r.commits[pr].due()
 }
 
 // waited returns how long the last wait of a commit was, or 0 if nothing has failed yet.
 func (r *retries) waited(pr store.PullRequest) time.Duration {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.commits[pr].wait
+	return r.commits[pr].Wait
 }
 
 // settle makes sure that nothing is tried for a commit until it is forgotten.
@@ -66,8 +84,7 @@ func (r *retries) postpone(pr store.PullRequest) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	next := r.commits[pr]
-	next.wait = longer(next.wait, r.shortest)
-	next.after = time.Now().Add(next.wait)
+	next.postpone(r.shortest)
 	r.commits[pr] = next
 }
 

@@ -19,6 +19,8 @@ type Forge interface {
 	ListPullRequests(ctx context.Context) ([]PullRequest, error)
 	// Fetch updates a branch of the bare repo in dir and adds a commit to it. It creates the repo if needed.
 	Fetch(ctx context.Context, dir, branch, commit string) error
+	// FetchBranch is Fetch without a commit. After a Fetch that failed, an error means that the commit isn't the reason.
+	FetchBranch(ctx context.Context, dir, branch string) error
 	// SetCheck posts a result on a commit, or updates it if it was posted before. A check that only says that a fork isn't
 	// planned never joins another one, which it would hide. Then posted is false.
 	SetCheck(ctx context.Context, commit string, summary result.PublicSummary) (posted bool, err error)
