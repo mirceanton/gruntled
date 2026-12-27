@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -137,10 +138,13 @@ func (s *server) report(message string, err error, about ...any) {
 // poll queues a plan for every open pull request that needs one, drops the plans that are outdated and hands over the
 // results that must be posted. It reports whether GitHub was available.
 func (s *server) poll(ctx context.Context) (available bool) {
-	commits, err := s.list(ctx)
+	open, err := s.list(ctx)
 	if err != nil {
 		return !errors.Is(err, forge.ErrUnavailable)
 	}
+	// This comes before the plans are queued, because they take their titles from it.
+	s.saveStatus(open)
+	commits := s.commits(open)
 	isCurrent := func(pr store.PullRequest) bool { return slices.Contains(commits, pr) }
 	s.retries.keep(isCurrent)
 	s.posts.keep(isCurrent)
@@ -171,24 +175,65 @@ func (s *server) poll(ctx context.Context) (available bool) {
 	return true
 }
 
-// list returns the newest commit of each open pull request that this server plans. It reports an error itself.
-func (s *server) list(ctx context.Context) ([]store.PullRequest, error) {
+// list returns the open pull requests. It reports an error itself.
+func (s *server) list(ctx context.Context) ([]forge.PullRequest, error) {
 	open, err := s.forge.ListPullRequests(ctx)
-	if err != nil {
-		if ctx.Err() == nil {
-			s.report("could not list pull requests", err)
-		}
-		return nil, err
+	if err != nil && ctx.Err() == nil {
+		s.report("could not list pull requests", err)
 	}
-	var commits []store.PullRequest
+	return open, err
+}
+
+// commits returns the newest commit of each pull request that this server plans.
+func (s *server) commits(open []forge.PullRequest) (commits []store.PullRequest) {
 	for _, pr := range open {
-		// A fork's code must never run here, because it would run with the secrets. Merging a pull request into another
-		// branch changes nothing that is applied. If its target changes, a later poll plans it.
-		if !pr.Fork && pr.Base == s.config.branch {
+		if s.skipped(pr) == "" {
 			commits = append(commits, store.PullRequest{Number: pr.Number, Head: pr.Head})
 		}
 	}
-	return commits, nil
+	return commits
+}
+
+// skipped returns why a pull request is never planned, or nothing if it is.
+func (s *server) skipped(pr forge.PullRequest) store.Skipped {
+	switch {
+	case pr.Fork:
+		// A fork's code must never run here, because it would run with the secrets.
+		return store.SkippedFork
+	case pr.Base != s.config.branch:
+		// Merging it changes nothing that is applied. If its target changes, a later poll plans it.
+		return store.SkippedOtherBranch
+	}
+	return ""
+}
+
+// saveStatus saves what a poll found, because the private UI has no access to GitHub.
+func (s *server) saveStatus(open []forge.PullRequest) {
+	status := store.ServerStatus{Repo: s.config.github.Repo, Branch: s.config.branch, PolledAt: time.Now(),
+		// Rounded up, so that a short interval doesn't look like an unknown one.
+		PollInterval: int64(math.Ceil(s.config.pollInterval.Seconds()))}
+	for _, pr := range open {
+		status.PullRequests = append(status.PullRequests,
+			store.OpenPullRequest{Number: pr.Number, Title: pr.Title, Head: pr.Head, Skipped: s.skipped(pr)})
+	}
+	if err := store.SaveServerStatus(s.config.run.Results, status); err != nil {
+		s.report("could not save the status for the private UI", reason.Wrap("GRUNTLED_RESULTS_DIR can't be written to", err))
+	}
+}
+
+// title returns the title of a pull request that saveStatus saved last. If it couldn't save the last poll, that is an older
+// title or nothing, which is good enough for something that only readers see.
+func (s *server) title(number int) string {
+	status, err := store.ReadServerStatus(s.config.run.Results)
+	if err != nil || status == nil {
+		return ""
+	}
+	for _, pr := range status.PullRequests {
+		if pr.Number == number {
+			return pr.Title
+		}
+	}
+	return ""
 }
 
 // postResults posts what polls find unposted until ctx is cancelled.
@@ -221,11 +266,11 @@ func (s *server) tryPost(ctx context.Context, pr store.PullRequest) bool {
 		return true
 	}
 	// Posting the one before can have taken long, so the pull request may have changed since the last list.
-	commits, err := s.list(ctx)
+	open, err := s.list(ctx)
 	if err != nil {
 		return false
 	}
-	if !slices.Contains(commits, pr) {
+	if !slices.Contains(s.commits(open), pr) {
 		return true
 	}
 	err = s.post(ctx, pr)
@@ -326,7 +371,7 @@ func (s *server) plan(ctx context.Context, pr store.PullRequest) error {
 	limited, stop := context.WithTimeout(ctx, s.config.runTimeout)
 	defer stop()
 	config := s.config.run
-	config.PullRequest = &pr
+	config.PullRequest, config.Title = &pr, s.title(pr.Number)
 	var err error
 	if config.Env, err = s.config.terragruntEnv(); err != nil {
 		return err

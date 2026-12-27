@@ -82,6 +82,7 @@ type Server struct {
 
 type pull struct {
 	Number int    `json:"number"`
+	Title  string `json:"title"`
 	State  string `json:"state"`
 	Head   ref    `json:"head"`
 	Base   ref    `json:"base"`
@@ -259,6 +260,9 @@ func (s *Server) Push(t testing.TB) string {
 	return strings.TrimSpace(s.git(t, "rev-parse", "HEAD"))
 }
 
+// Title returns the title of every pull request with this number. Anyone who can open one chooses its title.
+func Title(number int) string { return fmt.Sprintf("Change %d <script>alert(1)</script>", number) }
+
 // SetPullRequest opens a pull request, or gives an open one a new commit.
 func (s *Server) SetPullRequest(number int, sha string) {
 	s.setPull(number, sha, "main", &repo{1, Repo})
@@ -281,7 +285,7 @@ func (s *Server) SetForkPullRequest(number int, sha string, deleted bool) {
 func (s *Server) setPull(number int, sha, into string, from *repo) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	opened := pull{Number: number, State: "open", Head: ref{SHA: sha, Repo: from}, Base: ref{Ref: into, Repo: &repo{1, Repo}}}
+	opened := pull{Number: number, Title: Title(number), State: "open", Head: ref{SHA: sha, Repo: from}, Base: ref{Ref: into, Repo: &repo{1, Repo}}}
 	for i, pull := range s.pulls {
 		if pull.Number == number {
 			s.pulls[i] = opened

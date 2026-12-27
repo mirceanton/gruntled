@@ -116,6 +116,38 @@ func (s *simulation) runFor(t *testing.T, during time.Duration) {
 	t.Cleanup(func() { <-ctx.Done(); synctest.Wait() })
 }
 
+// The private UI must know when polling stops, even while results are still being posted.
+func TestOnlyPollsSaveTheStatus(t *testing.T) {
+	simulate(t, func(t *testing.T, s *simulation) {
+		s.finished(t, 1)
+		s.finished(t, 2)
+		s.open = append(s.open, forge.PullRequest{Number: 3, Title: "Fork", Head: "abc", Base: "main", Fork: true})
+		s.post = func(string) error {
+			time.Sleep(20 * time.Second)
+			return nil
+		}
+		s.runFor(t, 90*time.Second)
+		for _, want := range []struct {
+			lists  int
+			polled time.Duration
+		}{{3, 0}, {4, time.Minute}} {
+			// The first time is after the list before the second post, and the second time after the next poll.
+			time.Sleep(time.Until(s.start.Add(want.polled + 25*time.Second)))
+			synctest.Wait()
+			status, err := store.ReadServerStatus(s.config.run.Results)
+			if err != nil || status == nil {
+				t.Fatalf("got %v, %v", status, err)
+			}
+			if polled := status.PolledAt.Sub(s.start); polled != want.polled || len(s.listed()) != want.lists {
+				t.Errorf("the status is from %v after %d lists, want %v after %d", polled, len(s.listed()), want.polled, want.lists)
+			}
+			if len(status.PullRequests) != 3 || status.PullRequests[2].Skipped != store.SkippedFork || status.PollInterval != 60 {
+				t.Errorf("got %+v", status)
+			}
+		}
+	})
+}
+
 func (s *simulation) ListPullRequests(context.Context) ([]forge.PullRequest, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -140,6 +172,20 @@ func (s *simulation) SetCheck(_ context.Context, commit string, _ result.PublicS
 		return nil
 	}
 	return s.post(commit)
+}
+
+// listed returns when the server has listed pull requests. Unlike the fields, it can be used while the server runs.
+func (s *simulation) listed() []time.Duration {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.lists)
+}
+
+// posted returns when the server has posted a commit's result. It can be used while the server runs too.
+func (s *simulation) posted(commit string) []time.Duration {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.posts[commit])
 }
 
 // sleep lets time pass and waits until everything that happens by then is done.
@@ -170,8 +216,8 @@ func TestPollingBacksOffWhenListsFail(t *testing.T) {
 		time.Sleep(2 * time.Minute)
 		s.pollNow()
 		sleep(45 * time.Minute)
-		if want := minutes(0, 1, 2, 3, 6, 14, 29, 44, 45, 46, 47); !slices.Equal(s.lists, want) {
-			t.Errorf("listed pull requests after %v, want %v", s.lists, want)
+		if want := minutes(0, 1, 2, 3, 6, 14, 29, 44, 45, 46, 47); !slices.Equal(s.listed(), want) {
+			t.Errorf("listed pull requests after %v, want %v", s.listed(), want)
 		}
 	})
 }
@@ -190,13 +236,13 @@ func TestEachResultIsRetriedOnItsOwn(t *testing.T) {
 		for commit, want := range map[string][]time.Duration{
 			refused: minutes(0, 1, 3, 7, 15, 30, 45), second: minutes(0), third: minutes(0),
 		} {
-			if got := s.posts[commit]; !slices.Equal(got, want) {
+			if got := s.posted(commit); !slices.Equal(got, want) {
 				t.Errorf("posted %s after %v, want %v", commit[:1], got, want)
 			}
 		}
 		// One for each poll and one for each post.
-		if len(s.lists) != 51+9 {
-			t.Errorf("listed pull requests %d times: %v", len(s.lists), s.lists)
+		if len(s.listed()) != 51+9 {
+			t.Errorf("listed pull requests %d times: %v", len(s.listed()), s.listed())
 		}
 	})
 }
@@ -220,7 +266,7 @@ func TestNewResultGoesBeforeRetries(t *testing.T) {
 		s.pollNow()
 		sleep(9 * time.Minute)
 		// At most one post was under way.
-		if posts := s.posts[added]; len(posts) != 1 || posts[0]-opened > 30*time.Second {
+		if posts := s.posted(added); len(posts) != 1 || posts[0]-opened > 30*time.Second {
 			t.Errorf("the result of %v was posted after %v", opened, posts)
 		}
 	})
@@ -240,7 +286,7 @@ func TestOutdatedResultIsNotPosted(t *testing.T) {
 		}
 		s.runFor(t, 5*time.Minute)
 		sleep(6 * time.Minute)
-		if posts := s.posts[outdated]; len(posts) > 0 {
+		if posts := s.posted(outdated); len(posts) > 0 {
 			t.Errorf("the outdated result was posted after %v", posts)
 		}
 	})
@@ -250,7 +296,7 @@ func TestOutdatedResultIsNotPosted(t *testing.T) {
 func TestListThatFailsDuringPosting(t *testing.T) {
 	simulate(t, func(t *testing.T, s *simulation) {
 		commit := s.finished(t, 1)
-		// These are the ones that posting asks for. Polls ask for the others.
+		// These are the ones that posting asks for. Polls ask for the others. The lock is held here.
 		s.list = func() error {
 			if n := len(s.lists); n == 2 || n == 4 {
 				return forge.ErrUnavailable
@@ -259,7 +305,7 @@ func TestListThatFailsDuringPosting(t *testing.T) {
 		}
 		s.runFor(t, 3*time.Minute)
 		sleep(4 * time.Minute)
-		if got := s.posts[commit]; !slices.Equal(got, minutes(2)) {
+		if got := s.posted(commit); !slices.Equal(got, minutes(2)) {
 			t.Errorf("posted after %v, want 2m", got)
 		}
 	})
