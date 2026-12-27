@@ -520,6 +520,164 @@ func TestForkCannotHideACheck(t *testing.T) {
 	}
 }
 
+// GitHub shows only the newest check of a commit. The pull request that failed isn't open while the fork's is answered.
+func TestForkCannotHideAnEarlierCheck(t *testing.T) {
+	for _, forget := range []bool{false, true} {
+		e := setUp(t)
+		e.github.Checkout(t, "own")
+		e.unit(t, "network", "")
+		commit := e.github.Push(t)
+		e.github.SetPullRequest(1, commit)
+		stop := e.start(t)
+		e.check(t, commit)
+		e.waitForAnswers(t)
+		e.github.ClosePullRequest(1)
+		e.waitForPoll(t)
+		stop()
+		if forget {
+			for _, dir := range []string{filepath.Join(filepath.Dir(e.work), "state", "pull-requests.json"), e.results} {
+				if err := os.RemoveAll(dir); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		e.github.SetForkPullRequest(2, commit, false)
+		e.start(t)
+		// Another fork shows that forks are answered.
+		e.github.Checkout(t, "fork")
+		other := e.github.Push(t)
+		e.github.SetForkPullRequest(3, other, false)
+		e.check(t, other)
+		e.waitForAnswers(t)
+		if checks := e.github.Checks(commit); len(checks) != 1 || checks[0].Conclusion != "failure" {
+			t.Errorf("everything forgotten: %t: got checks %+v", forget, checks)
+		}
+	}
+}
+
+// Anyone can open many of them, and GitHub limits the number of requests.
+func TestForksNeedFewRequests(t *testing.T) {
+	e := setUp(t)
+	const forks = 20
+	e.github.Checkout(t, "fork")
+	for number := range forks {
+		e.github.SetForkPullRequest(number+1, e.github.Push(t), false)
+	}
+	t.Setenv("GRUNTLED_POLL_INTERVAL", "1h")
+	e.start(t)
+	eventually(t, "the checks", func() bool { return strings.Count(e.log.String(), "posted the check") == forks })
+	time.Sleep(100 * time.Millisecond)
+	received := e.github.Received()
+	if lists, comments := strings.Count(received, "/pulls?"), strings.Count(received, "/comments"); lists != 1 || comments != 0 {
+		t.Errorf("listed pull requests %d times and used comments %d times, want 1 and 0", lists, comments)
+	}
+}
+
+// Without its records, the server can't know whether there is an old comment. It looks once and then remembers.
+func TestCommentIsLookedForOnce(t *testing.T) {
+	e := setUp(t)
+	e.github.Checkout(t, "docs")
+	docs := func() string {
+		t.Helper()
+		write(t, filepath.Join(e.github.Work, "README.md"), rand.Text())
+		commit := e.github.Push(t)
+		e.github.SetPullRequest(1, commit)
+		e.check(t, commit)
+		e.waitForAnswers(t)
+		return commit
+	}
+	stop := e.start(t)
+	docs()
+	docs()
+	if lists := strings.Count(e.github.Received(), "/comments?"); lists != 1 {
+		t.Errorf("looked for a comment %d times, want 1", lists)
+	}
+	if strings.Contains(e.log.String(), "posted the comment") {
+		t.Error("the log mentions a comment that nobody posted")
+	}
+
+	// GitHub creates the comment, but the server stops before it knows.
+	e.unit(t, "network", destroy)
+	e.github.OnComment(func(r *http.Request) int {
+		if r.Method == http.MethodPost {
+			e.github.LoseNextAnswer()
+			e.github.OnComment(func(*http.Request) int { return http.StatusServiceUnavailable })
+		}
+		return 0
+	})
+	commit := e.github.Push(t)
+	e.github.SetPullRequest(1, commit)
+	e.comment(t, 1, "HIGH risk")
+	stop()
+	e.github.OnComment(nil)
+	if err := os.RemoveAll(filepath.Join(e.github.Work, "infrastructure", "network")); err != nil {
+		t.Fatal(err)
+	}
+	e.unit(t, "network", noChanges)
+	stop = e.start(t)
+	last := docs()
+	e.comment(t, 1, last[:7])
+	stop()
+
+	// The same if the file is lost.
+	if err := os.Remove(filepath.Join(filepath.Dir(e.work), "state", "pull-requests.json")); err != nil {
+		t.Fatal(err)
+	}
+	e.start(t)
+	last = docs()
+	e.comment(t, 1, last[:7])
+}
+
+// Neither needs anything that Terragrunt does.
+func TestAnswerWithoutPlanNeedsNoSecrets(t *testing.T) {
+	e := setUp(t)
+	if err := os.RemoveAll(filepath.Join(e.secrets, "terragrunt")); err != nil {
+		t.Fatal(err)
+	}
+	e.github.Checkout(t, "docs")
+	write(t, filepath.Join(e.github.Work, "README.md"), "new")
+	docs := e.github.Push(t)
+	e.github.SetPullRequest(1, docs)
+	planned := e.open(t, 2)
+	e.start(t)
+	if check := e.check(t, docs); check.Output.Title != "No infrastructure changes" {
+		t.Errorf("got check %+v", check)
+	}
+	e.waitForAnswers(t)
+	if checks, runs := e.github.Checks(planned), e.runs(t); len(checks) > 0 || len(runs) > 0 {
+		t.Errorf("got checks %+v and runs %v", checks, runs)
+	}
+}
+
+func TestLinkOnTheWayToAPattern(t *testing.T) {
+	e := setUp(t)
+	t.Setenv("GRUNTLED_INFRA_PATHS", "root.hcl,modules/**/*.tf")
+	write(t, filepath.Join(e.github.Work, "shared", "net", "main.tf"), "old")
+	write(t, filepath.Join(e.github.Work, "shared", "other", "main.tf"), "old")
+	write(t, filepath.Join(e.github.Work, "modules", "README.md"), "")
+	link := filepath.Join(e.github.Work, "modules", "net")
+	if err := os.Symlink("../shared/net", link); err != nil {
+		t.Fatal(err)
+	}
+	e.github.Push(t)
+	e.start(t)
+	e.github.Checkout(t, "behind")
+	write(t, filepath.Join(e.github.Work, "shared", "net", "main.tf"), "new")
+	behind := e.github.Push(t)
+	e.github.SetPullRequest(1, behind)
+	e.github.Checkout(t, "link")
+	if err := errors.Join(os.Remove(link), os.Symlink("../shared/other", link)); err != nil {
+		t.Fatal(err)
+	}
+	changed := e.github.Push(t)
+	e.github.SetPullRequest(2, changed)
+	for _, commit := range []string{behind, changed} {
+		if check := e.check(t, commit); check.Output.Title != "No changes" {
+			t.Errorf("got check %+v", check)
+		}
+	}
+}
+
 func TestPullRequestWithoutInfrastructureChanges(t *testing.T) {
 	e := setUp(t)
 	e.github.Checkout(t, "docs")
@@ -576,7 +734,7 @@ func TestInfraPathsSetting(t *testing.T) {
 	// Neither is a file that can't be read, and that must not stop the server.
 	write(t, filepath.Join(filepath.Dir(e.work), "state", "pull-requests.json"), "{")
 	e.start(t)
-	eventually(t, "the comment to be posted again", func() bool { return strings.Count(e.log.String(), "posted the comment") > 2 })
+	eventually(t, "the comment to be posted again", func() bool { return strings.Count(e.log.String(), "posted the comment") > 1 })
 	e.comment(t, 1, "added-to-main")
 	if runs := e.runs(t); len(runs) != 1 {
 		t.Errorf("got runs %v", runs)

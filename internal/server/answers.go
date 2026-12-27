@@ -9,8 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
-
-	"github.com/mirceanton/gruntled/internal/store"
 )
 
 // answersFile is in the state directory. It holds what no run can: a run belongs to one commit, but a pull request keeps
@@ -26,16 +24,31 @@ type answers struct {
 	saved map[int]answered
 }
 
-// answered is what is known about one pull request.
+// answered is what is known about one pull request. Each part names the commit that it is about, because they are written at
+// different times: one that comes late must not undo another.
 type answered struct {
-	// Head is the commit that the rest is about.
+	// Check and Comment are what GitHub shows. A run records its check itself.
+	Check   shown `json:"check,omitzero"`
+	Comment shown `json:"comment,omitzero"`
+	// NoComment means that GitHub was searched and the pull request has no comment. If neither this nor Comment is set,
+	// there can be one.
+	NoComment bool `json:"no_comment,omitempty"`
+	// Unchanged is a commit that changes no infrastructure files.
+	Unchanged unchanged `json:"unchanged,omitzero"`
+}
+
+// shown is an answer that GitHub has.
+type shown struct {
 	Head string `json:"head"`
-	// UnchangedPaths is the value of GRUNTLED_INFRA_PATHS if the commit changes nothing in it. With another value, it has
-	// to be compared again.
-	UnchangedPaths string `json:"unchanged_paths,omitempty"`
-	// Check and Comment are the IDs of the answers that GitHub has. A run records its check itself.
-	Check   string `json:"check,omitempty"`
-	Comment string `json:"comment,omitempty"`
+	// Answer is the ID of a run, or the reason why there is none.
+	Answer string `json:"answer"`
+}
+
+// unchanged says that a commit changes nothing in Paths, which is a value of GRUNTLED_INFRA_PATHS. With another value, it has
+// to be compared again.
+type unchanged struct {
+	Head  string `json:"head"`
+	Paths string `json:"paths"`
 }
 
 type savedAnswers struct {
@@ -67,27 +80,23 @@ func loadAnswers(stateDir string) (*answers, error) {
 	return a, nil
 }
 
-// about returns what is known about a pull request's commit, which can be nothing.
-func (a *answers) about(pr store.PullRequest) answered {
+// about returns what is known about a pull request, which can be nothing.
+func (a *answers) about(number int) answered {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if known := a.saved[pr.Number]; known.Head == pr.Head {
-		return known
-	}
-	return answered{Head: pr.Head}
+	return a.saved[number]
 }
 
-// update changes what is known about a pull request's commit, and forgets its other commits. If it can't be saved, this
-// server remembers it all the same.
-func (a *answers) update(pr store.PullRequest, change func(*answered)) error {
+// update changes what is known about a pull request. If it can't be saved, this server remembers it all the same.
+func (a *answers) update(number int, change func(*answered)) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	known := a.saved[pr.Number]
-	if known.Head != pr.Head {
-		known = answered{Head: pr.Head}
-	}
+	known := a.saved[number]
 	change(&known)
-	a.saved[pr.Number] = known
+	if known == a.saved[number] {
+		return nil
+	}
+	a.saved[number] = known
 	return a.save()
 }
 

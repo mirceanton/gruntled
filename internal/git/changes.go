@@ -18,6 +18,8 @@ type Changes struct {
 type ChangedFile struct {
 	Path    string
 	Deleted bool
+	// Indirect means that it is or was a link or a submodule, so it can stand for a whole directory.
+	Indirect bool
 }
 
 // CompareMerged compares a branch of the bare repo in dir with the same branch after merging commit. The commit's own
@@ -28,8 +30,8 @@ func CompareMerged(ctx context.Context, dir, branch, commit string) (*Changes, e
 	if err != nil {
 		return nil, err
 	}
-	// Each file is a status and a path. The repo's .gitmodules must not hide a submodule that changed.
-	text, err := run(ctx, dir, "diff-tree", "-r", "-z", "--no-renames", "--name-status", "--ignore-submodules=none", branch, tree)
+	// Each file is ":<old mode> <new mode> <old hash> <new hash> <status>" and a path. The repo's .gitmodules must not hide a submodule that changed.
+	text, err := run(ctx, dir, "diff-tree", "-r", "-z", "--no-renames", "--raw", "--ignore-submodules=none", branch, tree)
 	if err != nil {
 		return nil, err
 	}
@@ -42,7 +44,14 @@ func CompareMerged(ctx context.Context, dir, branch, commit string) (*Changes, e
 	}
 	changes := &Changes{}
 	for i := 0; i < len(fields); i += 2 {
-		changes.Files = append(changes.Files, ChangedFile{Path: fields[i+1], Deleted: fields[i] == "D"})
+		about := strings.Fields(strings.TrimPrefix(fields[i], ":"))
+		if len(about) != 5 {
+			return nil, errors.New("git diff-tree: unrecognised output")
+		}
+		indirect := func(mode string) bool { return mode == "120000" || mode == "160000" }
+		changes.Files = append(changes.Files, ChangedFile{
+			Path: fields[i+1], Deleted: about[4] == "D", Indirect: indirect(about[0]) || indirect(about[1]),
+		})
 	}
 	changes.Links, err = links(ctx, dir, tree)
 	return changes, err

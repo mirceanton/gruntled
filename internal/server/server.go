@@ -279,15 +279,18 @@ func (s *server) tryPost(ctx context.Context, next posting) bool {
 	if !posts.due(pr.PullRequest) {
 		return true
 	}
-	// Posting the one before can have taken long, so the pull request may have changed since the last list.
-	commits, err := s.list(ctx)
-	if err != nil {
-		return false
+	// Posting the one before can have taken long, so the pull request may have changed since the last list. What is said
+	// about a fork stays true, and there can be many of them, so no list is spent on those.
+	if !pr.fork {
+		commits, err := s.list(ctx)
+		if err != nil {
+			return false
+		}
+		if !slices.Contains(commits, pr) {
+			return true
+		}
 	}
-	if !slices.Contains(commits, pr) {
-		return true
-	}
-	err = s.post(ctx, next)
+	err := s.post(ctx, next)
 	switch {
 	case ctx.Err() != nil:
 		return false
@@ -338,22 +341,27 @@ func (s *server) find(pr pullRequest) (found *answer, due bool, err error) {
 		return nil, false, reason.Wrap("the saved runs can't be read", err)
 	case run != nil:
 		return &answer{run: run}, false, nil
-	case s.config.infraSetting != "" && s.answers.about(pr.PullRequest).UnchangedPaths == s.config.infraSetting:
+	case s.config.infraSetting != "" && s.answers.about(pr.Number).Unchanged == unchanged{pr.Head, s.config.infraSetting}:
 		return &answer{why: result.NoInfrastructureChanges}, false, nil
 	}
 	return nil, s.retries.due(pr.PullRequest), nil
 }
 
-// posted reports whether GitHub has a part of an answer.
+// posted reports whether GitHub has a part of an answer, or doesn't need it.
 func (s *server) posted(pr pullRequest, found *answer, part part) bool {
-	known := s.answers.about(pr.PullRequest)
+	known, wanted := s.answers.about(pr.Number), shown{pr.Head, found.id()}
 	switch {
-	case part == commentPart:
-		return known.Comment == found.id()
-	case found.run != nil:
+	case part == checkPart && found.run != nil:
 		return found.run.Posted()
+	case part == checkPart:
+		return known.Check == wanted
+	// A fork is never planned, so there is no comment that could be outdated.
+	case pr.fork:
+		return true
+	case found.run == nil && known.NoComment:
+		return true
 	default:
-		return known.Check == found.id()
+		return known.Comment == wanted
 	}
 }
 
@@ -369,38 +377,46 @@ func (s *server) post(ctx context.Context, next posting) error {
 	if err != nil {
 		return reason.Wrap("the saved result can't be read", err)
 	}
+	var posted bool
 	if next.part == checkPart {
-		err = s.forge.SetCheck(ctx, pr.Head, summary)
+		posted, err = s.forge.SetCheck(ctx, pr.Head, summary)
 	} else {
-		err = s.forge.UpsertComment(ctx, summary)
-	}
-	if err != nil {
-		s.log.Warn("the "+string(next.part)+" will be posted later", "pr", pr.Number, "answer", found.id())
-		return err
+		// If the server stops before it knows whether GitHub created the comment, the next one has to look for it.
+		s.remember(pr, func(known *answered) { known.NoComment = false })
+		posted, err = s.forge.UpsertComment(ctx, summary)
 	}
 	about := []any{"pr", pr.Number, "answer", found.id()}
-	if found.run != nil {
-		about = append(about, "result", summary.Result, "risk", summary.Risk)
+	if err != nil {
+		s.log.Warn("the "+string(next.part)+" will be posted later", about...)
+		return err
 	}
-	s.log.Info("posted the "+string(next.part), about...)
-	if next.part == checkPart && found.run != nil {
+	if posted {
+		if found.run != nil {
+			about = append(about, "result", summary.Result, "risk", summary.Risk)
+		}
+		s.log.Info("posted the "+string(next.part), about...)
+	}
+	switch {
+	case next.part == checkPart && found.run != nil:
 		if err := found.run.MarkPosted(time.Now()); err != nil {
 			return reason.Wrap("the run can't be marked as posted", err)
 		}
-		return nil
-	}
-	err = s.answers.update(pr.PullRequest, func(known *answered) {
-		if next.part == checkPart {
-			known.Check = found.id()
-		} else {
-			known.Comment = found.id()
-		}
-	})
-	if err != nil {
-		// Until a restart, the server remembers it anyway.
-		s.report("the "+string(next.part)+" may be posted again", reason.Wrap(stateProblem, err), "pr", pr.Number)
+	case next.part == checkPart:
+		s.remember(pr, func(known *answered) { known.Check = shown{pr.Head, found.id()} })
+	case posted:
+		s.remember(pr, func(known *answered) { known.Comment = shown{pr.Head, found.id()} })
+	default:
+		s.remember(pr, func(known *answered) { known.Comment, known.NoComment = shown{}, true })
 	}
 	return nil
+}
+
+// remember updates what is known about a pull request. If it can't be saved, only a restart forgets it, so nothing has to be
+// done again now.
+func (s *server) remember(pr pullRequest, change func(*answered)) {
+	if err := s.answers.update(pr.Number, change); err != nil {
+		s.report("an answer may be worked out or posted again after a restart", reason.Wrap(stateProblem, err), "pr", pr.Number)
+	}
 }
 
 // do does what the queue says is next.
@@ -429,6 +445,10 @@ func (s *server) planCommit(ctx context.Context, item queue.Item) {
 		return
 	}
 	found, _, err := s.find(pullRequest{PullRequest: pr})
+	if planErr == nil && err == nil && found == nil {
+		s.log.Info("the pull request was closed", about...)
+		return
+	}
 	if err != nil || found == nil {
 		// There is nothing to post, and another attempt has to wait.
 		s.report("could not update the pull request", errors.Join(planErr, err), about...)
@@ -462,16 +482,23 @@ func (s *server) plan(ctx context.Context, pr store.PullRequest) error {
 	config := s.config.run
 	config.PullRequest = &pr
 	var err error
-	if config.Env, err = s.config.terragruntEnv(); err != nil {
-		return err
+	config.Env, err = s.config.terragruntEnv()
+	if err == nil {
+		err = s.check(limited, config.Env)
 	}
-	if err := s.check(limited, config.Env); err != nil {
+	if err != nil {
+		// A pull request that needs no plan needs little of what can be wrong. If this fails too, it proves nothing.
+		if s.config.claim() == nil && s.forge.Fetch(limited, s.clone(), s.config.branch, pr.Head) == nil {
+			if changes, compareErr := s.compare(limited, pr); compareErr == nil && changes == nil {
+				return nil
+			}
+		}
 		return err
 	}
 	space := s.config.watchSpace()
 	defer space.stop()
 
-	repo := filepath.Join(s.config.workDir, cloneDir)
+	repo := s.clone()
 	err = s.forge.Fetch(limited, repo, s.config.branch, pr.Head)
 	if err != nil {
 		full := space.problem()
@@ -491,14 +518,9 @@ func (s *server) plan(ctx context.Context, pr store.PullRequest) error {
 		}
 	}
 
-	changes, compareErr := git.CompareMerged(limited, repo, s.config.branch, pr.Head)
+	changes, compareErr := s.compare(limited, pr)
 	if compareErr == nil {
-		if !changesInfrastructure(s.config.infraPaths, changes) {
-			err := s.answers.update(pr, func(known *answered) { known.UnchangedPaths = s.config.infraSetting })
-			if err != nil {
-				// Until a restart, the server remembers it anyway.
-				s.report("the pull request may be compared again", reason.Wrap(stateProblem, err), "pr", pr.Number)
-			}
+		if changes == nil {
 			return nil
 		}
 		config.RemovedUnits = removedUnits(config.WorkingDir, changes)
@@ -545,6 +567,20 @@ func (s *server) plan(ctx context.Context, pr store.PullRequest) error {
 		s.retries.postpone(pr, excused != nil)
 	}
 	return err
+}
+
+// clone returns the path of the bare repo that commits are fetched into.
+func (s *server) clone() string { return filepath.Join(s.config.workDir, cloneDir) }
+
+// compare returns what merging a commit, which must have been fetched, would change. If that can't affect a plan, it saves
+// this as the pull request's answer and returns nil.
+func (s *server) compare(ctx context.Context, pr store.PullRequest) (*git.Changes, error) {
+	changes, err := git.CompareMerged(ctx, s.clone(), s.config.branch, pr.Head)
+	if err != nil || changesInfrastructure(ctx, s.config.infraPaths, changes) {
+		return changes, err
+	}
+	s.remember(pullRequest{PullRequest: pr}, func(known *answered) { known.Unchanged = unchanged{pr.Head, s.config.infraSetting} })
+	return nil, nil
 }
 
 // excuse returns why a plan may have failed for a reason that has nothing to do with the pull request, or nil.

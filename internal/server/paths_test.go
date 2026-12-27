@@ -1,8 +1,11 @@
 package server
 
 import (
+	"context"
+	"fmt"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/mirceanton/gruntled/internal/git"
 )
@@ -35,6 +38,10 @@ func TestInfrastructureChanges(t *testing.T) {
 		{"working directory that isn't listed", "modules/**", "infrastructure/network/main.tf", nil, true},
 		{"any depth", "**/*.hcl", "a/b/c.hcl", nil, true},
 		{"no directory", "**/*.hcl", "c.hcl", nil, true},
+		{"directories on both sides", "a/**/b/**/c.tf", "a/x/y/b/c.tf", nil, true},
+		{"part that is missing", "a/**/b/**/c.tf", "a/x/y/c.tf", nil, false},
+		{"file next to what follows **", "modules/**/*.tf", "modules/net/README.md", nil, false},
+		{"linked directory on the way to a pattern", "modules/**/*.tf", "shared/net/main.tf", map[string]string{"modules/net": "../shared/net"}, true},
 		{"other file", "**/*.hcl", "a/b/c.md", nil, false},
 		{"one directory", "live/*/main.tf", "live/a/b/main.tf", nil, false},
 		{"linked directory", "", "shared/common.hcl", links, true},
@@ -57,14 +64,72 @@ func TestInfrastructureChanges(t *testing.T) {
 			t.Fatal(err)
 		}
 		changes := &git.Changes{Files: []git.ChangedFile{{Path: test.file}}, Links: test.links}
-		if got := changesInfrastructure(patterns, changes); got != test.want {
+		if got := changesInfrastructure(t.Context(), patterns, changes); got != test.want {
 			t.Errorf("%s: got %t, want %t", test.name, got, test.want)
 		}
 	}
 }
 
+// Only a link or a submodule can stand for the directories that ** matches.
+func TestIndirectChange(t *testing.T) {
+	for _, indirect := range []bool{true, false} {
+		changes := &git.Changes{Files: []git.ChangedFile{{Path: "modules/net", Indirect: indirect}}}
+		if got := changesInfrastructure(t.Context(), []string{"modules/**/*.tf"}, changes); got != indirect {
+			t.Errorf("link: %t: got %t", indirect, got)
+		}
+	}
+}
+
+func TestPatternThatCannotBeMatched(t *testing.T) {
+	if !matches("modules/[a", "modules/a", false) {
+		t.Error("an error passed for a file that doesn't matter")
+	}
+}
+
+// The pull request controls the links, so they must not take long.
+func TestManyLinks(t *testing.T) {
+	const count = 50_000
+	name := func(n int) string { return fmt.Sprintf("d/%06d", n) }
+	chain := map[string]string{"infrastructure/start": "../" + name(0)}
+	nested := map[string]string{}
+	for n := range count {
+		// The last ones come first in every order.
+		chain[name(n)] = fmt.Sprintf("%06d", n+1)
+		nested[fmt.Sprintf("infrastructure/%06d", n)] = "../shared"
+		nested[fmt.Sprintf("shared/%06d", n)] = "../shared"
+	}
+	for _, test := range []struct {
+		links map[string]string
+		file  string
+		want  bool
+	}{{chain, name(count), true}, {chain, "README.md", false}, {nested, "shared/x", true}, {nested, "README.md", false}} {
+		changes := &git.Changes{Files: []git.ChangedFile{{Path: test.file}}, Links: test.links}
+		start := time.Now()
+		if got := changesInfrastructure(t.Context(), []string{"infrastructure/**"}, changes); got != test.want {
+			t.Errorf("%s: got %t, want %t", test.file, got, test.want)
+		}
+		if took := time.Since(start); took > 10*time.Second {
+			t.Errorf("%s: it took %v", test.file, took)
+		}
+	}
+
+	// Without the time to find out, the pull request must be planned.
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	for _, links := range []map[string]string{chain, nil} {
+		changes := &git.Changes{Files: []git.ChangedFile{{Path: "README.md"}}, Links: links}
+		if !changesInfrastructure(ctx, []string{"infrastructure/**"}, changes) {
+			t.Error("a comparison that was stopped found no changes")
+		}
+	}
+}
+
 func TestInvalidInfraPaths(t *testing.T) {
-	for _, value := range []string{"", "a,,b", "/a", "../a", ".", "./a", "a/", "a/../b", "a["} {
+	for _, value := range []string{
+		"", "a,,b", "/a", "../a", ".", "./a", "a/", "a/../b", "a[",
+		// These would match nothing, or not what they seem to.
+		"modules/[a/b]/**", "modules/{net,dns}/**", "modules/{net}/**", "modules/**.tf", "modules/a**", "!docs/**", "modules/[a,b]",
+	} {
 		if patterns, err := parseInfraPaths(value, "infrastructure"); err == nil {
 			t.Errorf("%q: got %v, want an error", value, patterns)
 		}
@@ -84,5 +149,20 @@ func TestRemovedUnits(t *testing.T) {
 	}}
 	if got, want := removedUnits("infrastructure", changes), []string{"app/web", "generated", "infrastructure"}; !slices.Equal(got, want) {
 		t.Errorf("got %v, want %v", got, want)
+	}
+}
+
+func TestRemovedUnitsBehindALink(t *testing.T) {
+	changes := &git.Changes{
+		Files: []git.ChangedFile{{Path: "envs/live/app/terragrunt.hcl", Deleted: true}, {Path: "infrastructure/decoy/terragrunt.hcl", Deleted: true}},
+		Links: map[string]string{"infrastructure": "current/live", "current": "envs"},
+	}
+	if got, want := removedUnits("infrastructure", changes), []string{"app"}; !slices.Equal(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+	// It must end even if the links don't.
+	changes.Links = map[string]string{"infrastructure": "infrastructure"}
+	if got := removedUnits("infrastructure", changes); len(got) != 1 {
+		t.Errorf("got %v", got)
 	}
 }

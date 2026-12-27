@@ -8,16 +8,46 @@ import (
 	"github.com/mirceanton/gruntled/internal/result"
 )
 
+// unplanned is what to say about a pull request without units.
+type unplanned struct {
+	conclusion, title, text string
+	// quiet means that it isn't worth a comment.
+	quiet bool
+	// hasRun means that a run has the details.
+	hasRun bool
+}
+
+// whyUnplanned holds everything that depends on why nothing was planned. A reason that isn't here is a failure.
+var whyUnplanned = map[result.NotPlanned]unplanned{
+	result.Fork: {
+		conclusion: "neutral", title: "Not planned", quiet: true,
+		text: "Pull requests from forks are never planned, because that would run their code with access to the infrastructure.",
+	},
+	result.NoInfrastructureChanges: {
+		conclusion: "success", title: "No infrastructure changes", quiet: true,
+		text: "This pull request changes none of the files in `GRUNTLED_INFRA_PATHS`, so there is nothing to plan.",
+	},
+	result.MergeConflict: {
+		conclusion: "failure", title: "Merge conflict", hasRun: true,
+		text: "This pull request conflicts with the branch it targets, so nothing was planned. Resolve the conflict and push the result.",
+	},
+}
+
+// explain returns what to say about a summary without units, or nil if it has some.
+func explain(summary result.PublicSummary) *unplanned {
+	if why, known := whyUnplanned[summary.NotPlanned]; known {
+		return &why
+	}
+	if summary.NotPlanned == "" && len(summary.Units) > 0 {
+		return nil
+	}
+	return &unplanned{conclusion: "failure", title: "The run failed", text: "No unit was planned.", hasRun: true}
+}
+
 // conclusion returns a check's conclusion, as defined in section 7 of docs/design.md. Anything unrecognised is a failure.
 func conclusion(summary result.PublicSummary) string {
-	switch summary.NotPlanned {
-	case "":
-	case result.Fork:
-		return "neutral"
-	case result.NoInfrastructureChanges:
-		return "success"
-	default:
-		return "failure"
+	if why := explain(summary); why != nil {
+		return why.conclusion
 	}
 	if summary.Result != result.Complete {
 		return "failure"
@@ -34,15 +64,10 @@ func conclusion(summary result.PublicSummary) string {
 }
 
 func title(summary result.PublicSummary) string {
+	if why := explain(summary); why != nil {
+		return why.title
+	}
 	switch {
-	case summary.NotPlanned == result.Fork:
-		return "Not planned"
-	case summary.NotPlanned == result.NoInfrastructureChanges:
-		return "No infrastructure changes"
-	case summary.NotPlanned == result.MergeConflict:
-		return "Merge conflict"
-	case len(summary.Units) == 0:
-		return "The run failed"
 	case summary.Result != result.Complete:
 		return "Not every unit was planned"
 	case summary.Risk == result.None:
@@ -56,17 +81,12 @@ func title(summary result.PublicSummary) string {
 // text returns a check's Markdown text. It takes only the public summary, because anyone can read it. link leads to the
 // run, if there is one.
 func text(summary result.PublicSummary, link string) string {
-	details := "Details: " + link + "\n"
-	switch {
-	case summary.NotPlanned == result.Fork:
-		return "Pull requests from forks are never planned, because that would run their code with access to the infrastructure.\n"
-	case summary.NotPlanned == result.NoInfrastructureChanges:
-		return "This pull request changes none of the files in `GRUNTLED_INFRA_PATHS`, so there is nothing to plan.\n"
-	case summary.NotPlanned == result.MergeConflict:
-		return "This pull request conflicts with the branch it targets, so nothing was planned. " +
-			"Resolve the conflict and push the result.\n\n" + removed(summary.RemovedUnits) + details
-	case len(summary.Units) == 0:
-		return "No unit was planned.\n\n" + removed(summary.RemovedUnits) + details
+	if why := explain(summary); why != nil {
+		text := why.text + "\n"
+		if why.hasRun {
+			text += "\n" + removed(summary.RemovedUnits) + "Details: " + link + "\n"
+		}
+		return text
 	}
 	// GitHub refuses a text of more than 65535 characters. The rest is for everything around the table.
 	const most = 50000
@@ -115,7 +135,7 @@ func commentMarker(summary result.PublicSummary) string {
 // comment returns a comment's Markdown text.
 func comment(summary result.PublicSummary, link string) string {
 	heading := title(summary)
-	if len(summary.Units) > 0 && summary.Risk != result.None {
+	if explain(summary) == nil && summary.Risk != result.None {
 		heading = strings.ToUpper(string(summary.Risk)) + " risk"
 		if summary.Result != result.Complete {
 			heading += ", not every unit was planned"

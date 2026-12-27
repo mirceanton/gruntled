@@ -134,21 +134,22 @@ func (s *simulation) Fetch(context.Context, string, string, string) error {
 	return errors.New("unexpected fetch")
 }
 
-func (s *simulation) SetCheck(_ context.Context, commit string, _ result.PublicSummary) error {
+func (s *simulation) SetCheck(_ context.Context, commit string, _ result.PublicSummary) (bool, error) {
 	s.mu.Lock()
 	s.posts[commit] = append(s.posts[commit], time.Since(s.start))
 	s.mu.Unlock()
 	if s.post == nil {
-		return nil
+		return true, nil
 	}
-	return s.post(commit)
+	err := s.post(commit)
+	return err == nil, err
 }
 
-func (s *simulation) UpsertComment(_ context.Context, summary result.PublicSummary) error {
+func (s *simulation) UpsertComment(_ context.Context, summary result.PublicSummary) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.comments[summary.PR] = append(s.comments[summary.PR], time.Since(s.start))
-	return nil
+	return true, nil
 }
 
 // sleep lets time pass and waits until everything that happens by then is done.

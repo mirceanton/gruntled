@@ -168,7 +168,9 @@ func TestCompareMerged(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []ChangedFile{{"added", false}, {"deleted", true}, {"live.tf", false}, {"odd \tname\n", false}}
+	want := []ChangedFile{
+		{Path: "added", Indirect: true}, {Path: "deleted", Deleted: true}, {Path: "live.tf"}, {Path: "odd \tname\n"},
+	}
 	if !slices.Equal(changes.Files, want) {
 		t.Errorf("got %+v, want %+v", changes.Files, want)
 	}

@@ -249,10 +249,16 @@ says so.
 A PR is compared locally: current `main` with `main` after merging the PR. The PR's own list of files isn't enough, because
 a merge applies its changes to files that `main` has renamed since. GitHub's API also leaves out files after the first 300.
 So the server only knows whether a PR needs a plan once it has fetched the commit. That happens when the PR has its turn in
-the queue. If the comparison fails, the PR isn't taken for one without infrastructure changes.
+the queue. If the comparison fails or takes longer than `RUN_TIMEOUT`, the PR isn't taken for one without infrastructure
+changes.
+
+Like a plan, "No infrastructure changes" is decided once per commit, against `main` as it is then. It isn't decided again when
+`main` moves, for example to use a directory that the PR changes. When open PRs are planned again after an apply, this answer
+has to be worked out again as well.
 
 A fork's commits are never fetched, so its check says "Not planned" whatever it changes. A check belongs to a commit, not to
-a PR. So a fork PR whose newest commit is also that of a same-repo PR gets no check of its own, which could hide a failure.
+a PR. So a fork PR gets no check of its own if its newest commit is also that of an open same-repo PR, or if the App already
+posted another `gruntled plan` check on it. It could hide a failure, even one of a PR that is closed by now.
 
 Comparing `main` with the *last successful apply*, not the previous commit, means a missed poll or failed apply is never skipped.
 
@@ -282,6 +288,7 @@ The check and the comment are posted separately. If one fails, only that one is 
 restart repeats nothing: the run says whether its check was posted, and `pull-requests.json` has the rest, which no run can
 hold. That is what each open PR's comment shows, the checks of PRs without a run, and which commits change no infrastructure
 files, with the `INFRA_PATHS` for which that is true. If that file is lost, checks and comments are posted again in place.
+It also says which PRs have no comment, so that the server looks for one only once.
 
 Results are posted one after another next to polling, so a slow GitHub doesn't delay cancelling. The PRs are listed again
 before each post, and a result whose commit is no longer the PR's newest isn't posted. A commit that is pushed during the
@@ -289,8 +296,8 @@ post itself can't be noticed any more.
 
 A download or post that fails is tried again on its own. The waits belong to the plan, the check or the comment of one commit
 of one PR. They start at the poll interval and double, up to 15 minutes. They don't hold up other PRs: a result that hasn't
-failed goes before those that have, so at most it waits for the request that is under way. Answers to forks go last, because
-anyone can open many such PRs. A download uses the queue, so one that hangs blocks it until its limit, see "Plan" below. If
+failed goes before those that have, so at most it waits for the request that is under way. Answers to forks go last and
+need no list of their own, because anyone can open many such PRs and what they say doesn't become outdated. A download uses the queue, so one that hangs blocks it until its limit, see "Plan" below. If
 listing the PRs fails while results are being posted, posting stops and the next poll that works finds them again. So once
 the queued plans have failed to download, an outage leaves only polls, less and less often. The waits are kept in memory, but
 the results are on disk, so a restart loses none and tries them right away.
@@ -309,7 +316,8 @@ the results are on disk, so a restart loses none and tries them right away.
 
 1. Compare current `main` with the PR merged into it. If no infrastructure file differs, stop here, see "Triggers".
    Otherwise, check out the PR **merged into current `main`**, because that is what will be applied. A merge conflict fails
-   the check, whichever files it concerns.
+   the check, whichever files it concerns. The server checks itself and reads the secrets before this, see below. If that
+   fails, it still tries the comparison, because a PR without infrastructure changes needs neither.
    The merge commit exists only locally, so runs and checks name the PR's own commit.
 2. Read the secret files and build the child environment.
 3. Run:
@@ -678,7 +686,7 @@ All variables use the `GRUNTLED_` prefix.
 | `GITHUB_APP_ID` | required | ID of the GitHub App. Its key is a secret, see section 8 |
 | `BRANCH` | `main` | Branch to apply, and that PRs must target to be planned. Elsewhere, this document calls it `main` |
 | `WORKING_DIR` | `infrastructure` | Where Terragrunt runs |
-| `INFRA_PATHS` | `root.hcl,infrastructure/**` | Paths that trigger runs, separated by commas and relative to the root of the repo. `*` stands for part of a name and `**` for any number of directories. `WORKING_DIR` always counts, see section 5 |
+| `INFRA_PATHS` | `root.hcl,infrastructure/**` | Paths that trigger runs, separated by commas and relative to the root of the repo. `*` stands for part of a name and `**`, between slashes, for any number of directories. Braces and exclusions with `!` aren't supported and stop the server at startup. `WORKING_DIR` always counts, see section 5 |
 | `POLL_INTERVAL` | `1m` | GitHub polling |
 | `PUBLIC_URL` | required | Base URL for links |
 | `APPLY_ON_PUSH` | `false` | Apply when `main` changes |

@@ -122,6 +122,13 @@ func TestConclusionWithoutPlan(t *testing.T) {
 	for why, want := range map[result.NotPlanned]string{
 		result.Fork: "neutral", result.NoInfrastructureChanges: "success", result.MergeConflict: "failure", "new": "failure",
 	} {
+		if why == "new" {
+			// Units and a good result must not hide a reason that this version doesn't know.
+			summary := result.PublicSummary{Result: result.Complete, Units: []result.PublicUnit{{Name: "app", Status: result.NoChanges}}, NotPlanned: why}
+			if title(summary) != "The run failed" || !strings.HasPrefix(text(summary, ""), "No unit was planned.") || explain(summary).quiet {
+				t.Errorf("got title %q and text %q", title(summary), text(summary, ""))
+			}
+		}
 		if got := conclusion(result.PublicSummary{Result: result.Complete, Risk: result.None, NotPlanned: why}); got != want {
 			t.Errorf("%q: got %s, want %s", why, got, want)
 		}
@@ -143,7 +150,7 @@ func TestConclusion(t *testing.T) {
 		{"", result.None, "failure"},
 		{result.Complete, "", "failure"},
 	} {
-		if got := conclusion(result.PublicSummary{Result: test.result, Risk: test.risk}); got != test.want {
+		if got := conclusion(result.PublicSummary{Result: test.result, Risk: test.risk, Units: []result.PublicUnit{{Name: "app"}}}); got != test.want {
 			t.Errorf("%q with risk %q: got %s, want %s", test.result, test.risk, got, test.want)
 		}
 	}
