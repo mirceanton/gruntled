@@ -318,7 +318,8 @@ func lockUnit(state, unit string) (*os.File, error) {
 	file, err := block.LockUnit(state, unit, locksState(dir))
 	if errors.Is(err, block.ErrInUse) {
 		return nil, errors.New("gruntled refused to apply this, because another run is applying the same unit and the backend of one of them " +
-			"isn't known to lock the state. So the plan could be outdated before it is applied. The next attempt makes a new one")
+			"isn't known to lock the state. So the plan could be outdated before it is applied. The next attempt makes a new one. If this " +
+			"goes on although nothing else is being applied, a process that a killed apply left behind is still running. Stop that first")
 	}
 	if err != nil {
 		return nil, fmt.Errorf("gruntled refused to apply this, because it can't tell whether another run is applying the same unit: %w", err)

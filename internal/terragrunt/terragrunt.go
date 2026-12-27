@@ -134,7 +134,9 @@ func PlanAll(ctx context.Context, dir string, env []string, scratch string, miss
 	}
 	tofu, err := createStandIn(scratch)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrStandIn, err)
+		// It names files in scratch.
+		fmt.Fprintln(log, err)
+		return nil, ErrStandIn
 	}
 	downloads, err := createDownloadDir(dir, "gruntled-")
 	if err != nil {

@@ -886,6 +886,12 @@ is exclusive, and nothing waits: if two runs apply the same unit at once, the la
 
 This leaves some gaps:
 
+- `use_lockfile` relies on the storage to refuse a second write with `If-None-Match`. S3-compatible storage that ignores that gives the
+  lock to everyone, so overlapping applies aren't safe there, and nothing notices it. The README has a check for it.
+- A copy of a checkout has the same `checkout-<random>` file, also one in an image. It can't be told from a checkout that was moved, so
+  `gruntled unblock` in a copy can clear the block of the original.
+- A process that a killed apply leaves behind can keep the lock on the unit's file. Applies on backends without a lock are refused until
+  it ends, and the error says so. After an apply that ends normally, the stand-in unlocks the file for all of them.
 - Applies only see each other's blocks and locked files if they share the state directory or the checkout. OpenTofu's lock says nothing about how the
   last apply ended. So a laptop and the server don't stop each other after a failure that still released the lock.
 - An apply that a hook runs may have a saved plan or its own arguments, so it is checked and recorded before it starts, not after it
@@ -906,6 +912,7 @@ record, and refuses if:
 
 - it finds an `errored.tfstate`, or a `.stdout` or `.stderr` with a printed state. The user deletes those after the recovery. OpenTofu
   prints the state before it says why, so any line in `.stderr` that starts with `{` counts, even if the rest is missing.
+  With `TF_LOG=json` that includes the log. The README says how to tell them apart.
 - it can't search a directory, or can't read a record.
 - the checkout of a record isn't there, or is another one at the same path. Each checkout gets a file `checkout-<random>` in `.gruntled/`
   of the working directory, and the record has its name. The checkout can be the one here, because a container sees it under another

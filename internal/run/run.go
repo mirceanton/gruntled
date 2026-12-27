@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"syscall"
 	"time"
 
 	"github.com/mirceanton/gruntled/internal/git"
@@ -60,6 +61,7 @@ func start(ctx context.Context, config Config, kind result.Kind) (*store.Run, er
 		commit = git.Commit(ctx, config.Repo)
 	}
 	saved, err := store.Start(config.Results, kind, commit, config.PullRequest, time.Now())
+	err = unusable(resultsSetting, err)
 	if err == nil && config.Started != nil {
 		config.Started(saved.ID)
 	}
@@ -72,13 +74,35 @@ func start(ctx context.Context, config Config, kind result.Kind) (*store.Run, er
 	return saved, err
 }
 
+const (
+	resultsSetting = "GRUNTLED_RESULTS_DIR"
+	scratchSetting = "GRUNTLED_SCRATCH_DIR"
+)
+
+// unusable returns an error that says which setting is to blame for err, and why. It leaves out the path, because the error can
+// be printed in public.
+func unusable(setting string, err error) error {
+	if err == nil {
+		return nil
+	}
+	if why := syscall.Errno(0); errors.As(err, &why) {
+		return fmt.Errorf("%s can't be used: %w", setting, why)
+	}
+	return fmt.Errorf("%s can't be used", setting)
+}
+
+// inLog says that the run's log has the details of an error.
+func inLog(err error, run *store.Run) error {
+	return fmt.Errorf("%w (details are in the private log of run %s)", err, run.ID)
+}
+
 // Fail records a run that failed before Terragrunt could start. reason is private.
 func Fail(ctx context.Context, config Config, kind result.Kind, reason string) error {
 	saved, err := start(ctx, config, kind)
 	if err != nil {
 		return err
 	}
-	return errors.Join(saved.SaveLog([]byte(reason+"\n")), saved.Finish(store.Failed, time.Now()))
+	return unusable(resultsSetting, errors.Join(saved.SaveLog([]byte(reason+"\n")), saved.Finish(store.Failed, time.Now())))
 }
 
 // Outcome is what came out of a run that could classify its units.
@@ -157,7 +181,7 @@ func Execute(ctx context.Context, config Config, kind result.Kind) (*Outcome, er
 		if errors.Is(err, context.Canceled) {
 			outcome.Status, err = store.Interrupted, errors.New("interrupted")
 		}
-		err = errors.Join(err, saved.SaveResults(units, outcome.Summary))
+		err = errors.Join(err, unusable(resultsSetting, saved.SaveResults(units, outcome.Summary)))
 		if err == nil && outcome.Summary.Result == result.Complete {
 			outcome.Status = store.Succeeded
 		}
@@ -167,17 +191,17 @@ func Execute(ctx context.Context, config Config, kind result.Kind) (*Outcome, er
 	case errors.Is(ctx.Err(), context.Canceled):
 		outcome.Status, err = store.Interrupted, errors.New("interrupted")
 	case err == nil:
-		err = saved.SaveResults(units, outcome.Summary)
+		err = unusable(resultsSetting, saved.SaveResults(units, outcome.Summary))
 		if err == nil && outcome.Summary.Result != result.Incomplete {
 			outcome.Status = store.Succeeded
 		}
 	}
 	if outcome.Status == store.Failed && config.Excuse != nil && !applied && !tooLong && !unsaved {
 		if problem := config.Excuse(err); problem != nil {
-			return nil, errors.Join(problem, err, saved.Discard())
+			return nil, errors.Join(problem, err, unusable(resultsSetting, saved.Discard()))
 		}
 	}
-	if err := errors.Join(err, saved.Finish(outcome.Status, time.Now())); err != nil {
+	if err := errors.Join(err, unusable(resultsSetting, saved.Finish(outcome.Status, time.Now()))); err != nil {
 		if applied {
 			return outcome, err
 		}
@@ -189,19 +213,27 @@ func Execute(ctx context.Context, config Config, kind result.Kind) (*Outcome, er
 // runUnits plans every unit, applies them all if kind is an apply, and saves the log. After a plan it only sets the units.
 // It deletes everything else Terragrunt wrote for the run, except the downloads of an apply that didn't fully succeed.
 func runUnits(ctx context.Context, config Config, kind result.Kind, saved *store.Run) (done terragrunt.Applied, tools terragrunt.Versions, err error) {
+	// Without scratch there is no log yet, so this says more in the run's own.
+	noScratch := func(err error) error {
+		public := unusable(scratchSetting, err)
+		if err := saved.SaveLog([]byte(err.Error() + "\n")); err != nil {
+			return errors.Join(public, unusable(resultsSetting, err))
+		}
+		return inLog(public, saved)
+	}
 	if err := os.MkdirAll(config.Scratch, 0o700); err != nil {
-		return done, tools, err
+		return done, tools, noScratch(err)
 	}
 	// Plan JSON holds sensitive values in plain text, so it must not outlive this function.
 	scratch := filepath.Join(config.Scratch, saved.ID)
 	if err := os.Mkdir(scratch, 0o700); err != nil {
-		return done, tools, err
+		return done, tools, noScratch(err)
 	}
-	defer func() { err = errors.Join(err, os.RemoveAll(scratch)) }()
+	defer func() { err = errors.Join(err, unusable(scratchSetting, os.RemoveAll(scratch))) }()
 
 	log, err := os.Create(filepath.Join(scratch, "log.txt"))
 	if err != nil {
-		return done, tools, err
+		return done, tools, noScratch(err)
 	}
 	defer func() {
 		if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
@@ -211,13 +243,14 @@ func runUnits(ctx context.Context, config Config, kind result.Kind, saved *store
 			fmt.Fprintln(log, err)
 		}
 		text, readErr := os.ReadFile(log.Name())
+		readErr = unusable(scratchSetting, readErr)
 		if readErr == nil {
-			readErr = saved.SaveLog(text)
+			readErr = unusable(resultsSetting, saved.SaveLog(text))
 		}
 		if err != nil && readErr == nil {
-			err = fmt.Errorf("%w (details are in the private log of run %s)", err, saved.ID)
+			err = inLog(err, saved)
 		}
-		err = errors.Join(err, readErr, log.Close())
+		err = errors.Join(err, readErr, unusable(scratchSetting, log.Close()))
 	}()
 	dir := filepath.Join(config.Repo, config.WorkingDir)
 	if kind == result.KindApply {
@@ -251,7 +284,7 @@ func runUnits(ctx context.Context, config Config, kind result.Kind, saved *store
 		return done, tools, err
 	}
 	if err := saved.SetLockIdentity(terragrunt.LockIdentity(config.Env)); err != nil {
-		return done, tools, err
+		return done, tools, unusable(resultsSetting, err)
 	}
 	if config.Applying != nil {
 		config.Applying()

@@ -258,8 +258,15 @@ func TestEveryNewDirectoryIsSynced(t *testing.T) {
 	}
 	parent := t.TempDir()
 	state := filepath.Join(parent, "a", "b", "state")
-	if err := Add(state, Block{Dir: repo}); err != nil {
+	checkout := t.TempDir()
+	if err := Add(state, Block{Dir: checkout}); err != nil {
 		t.Fatal(err)
+	}
+	// Without its mark, a checkout would look like another one.
+	for _, dir := range []string{checkout, filepath.Join(checkout, OwnDir)} {
+		if !synced[dir] {
+			t.Errorf("%s was not synced", dir)
+		}
 	}
 	for dir := filepath.Join(state, dirName); dir != filepath.Dir(parent); dir = filepath.Dir(dir) {
 		if !synced[dir] {

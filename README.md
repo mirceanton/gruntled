@@ -208,8 +208,12 @@ of the `cp` above, and go on from there:
 
 ```sh
 printed=<absolute path of the .stderr file>
-grep '^{' "$printed" >"$dir/terraform.tfstate"
+grep '^{' "$printed" | grep -v '^{"@' >"$dir/terraform.tfstate"
 ```
+
+With `TF_LOG=json`, OpenTofu's log is in the same file, and all of its lines start with `{"@`. The second `grep` leaves them out.
+`gruntled unblock` doesn't tell them from a state and refuses as long as the file exists. If the command finds nothing, no state was
+printed. Then delete the file, and go on like without a printed state below.
 
 If the line is cut off, `tofu` can't read it, and what follows below is all that is left. At the end, delete the `.stderr` file too.
 Don't delete anything before you have looked at both files and the log.
@@ -235,7 +239,11 @@ The records are in `infrastructure/.gruntled/`, which git ignores, or in `GRUNTL
 - **In CI,** set `GRUNTLED_STATE_DIR` to a private directory that outlives the job, because the checkout usually doesn't.
 - **If a record is damaged, or its checkout is gone or was replaced,** `gruntled unblock` refuses and names the record on a terminal. It
   recognises a checkout by a file in `infrastructure/.gruntled/`, which a new clone or `git clean -x` doesn't leave there. So with a
-  `GRUNTLED_STATE_DIR` that outlives CI jobs, a later job can't clear the block. Run it where the apply ran if you can. Otherwise make sure that every state is saved, and delete that `.json` file by hand.
+  `GRUNTLED_STATE_DIR` that outlives CI jobs, a later job can't clear the block. Run it where the apply ran if you can.
+  Otherwise make sure that every state is saved, and delete that `.json` file by hand.
+- **Copies of a checkout count as the same one,** because a copy can't be told from a checkout that was moved. So `gruntled unblock` in
+  a copy without the `errored.tfstate` can clear the block of the original. Run it where the apply ran, and don't build
+  `infrastructure/.gruntled/` into images: every container would count as the same checkout. Add it to `.dockerignore`.
 - **On a full disk,** 8 MiB for each apply are reserved for what OpenTofu prints, and no apply starts with less than 16 MiB left. The
   reservation needs Linux and a file system such as ext4, XFS, Btrfs or tmpfs. If the state is larger, or the disk itself fails, a
   state can still be lost. Its unit is blocked even then.
@@ -244,6 +252,21 @@ The records are in `infrastructure/.gruntled/`, which git ignores, or in `GRUNTL
   applies of a state that isn't locked aren't kept apart.
 - **If the backend doesn't lock the state,** such as S3 without `use_lockfile`, an apply fails for each unit that another one is applying
   at the same time, and is retried with a new plan. This only works for applies that use the same directory for their records.
+- **With S3-compatible storage, `use_lockfile` only works if the storage enforces conditional writes.** If it ignores them, every
+  apply gets the lock, and applies that overlap can create resources twice. `gruntled` can't notice that. Check it once, with a bucket
+  where a file called `gruntled-lock-check` may be created and deleted, and `endpoint`, `region` and `bucket` set to yours:
+
+  ```sh
+  check() {
+    curl --silent --output /dev/null --write-out '%{http_code}\n' --aws-sigv4 "aws:amz:${region}:s3" "$@" \
+      --config <(printf 'user = "%s:%s"\n' "$AWS_ACCESS_KEY_ID" "$AWS_SECRET_ACCESS_KEY") "$endpoint/$bucket/gruntled-lock-check"
+  }
+  check --request PUT --header 'If-None-Match: *' --data x   # must print 200
+  check --request PUT --header 'If-None-Match: *' --data x   # must print 412
+  check --request DELETE
+  ```
+
+  If the second line is 200 too, the storage doesn't lock. Never let two applies overlap then.
 
 ## Private UI
 

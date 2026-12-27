@@ -305,7 +305,7 @@ func TestTwoAppliesOfAUnit(t *testing.T) {
 			}
 			applyScenario(t, "slow-apply", project)
 			finish, created := filepath.Join(t.TempDir(), "finish"), filepath.Join(t.TempDir(), "created")
-			edit(t, filepath.Join(project, "infrastructure/database/main.tf"), "while :;", "echo x >>"+created+"; while ! [ -e "+finish+" ];")
+			edit(t, filepath.Join(project, "infrastructure/database/main.tf"), "while :;", "setsid sleep 86400 </dev/null >/dev/null 2>&1 & echo x >>"+created+"; while ! [ -e "+finish+" ];")
 			first := startSlowApply(t, project)
 			second := newRun(t, "apply", project)
 			second.start(t)
@@ -334,7 +334,7 @@ func TestTwoAppliesOfAUnit(t *testing.T) {
 					t.Errorf("the second apply exited with %d\n%s", exit, &second.stderr)
 				}
 			} else {
-				// This is what a retry does.
+				// This is what a retry does. The process that the first apply left behind must not keep the unit locked.
 				apply(t, project, 0)
 			}
 			if got := readFile(t, created); got != "x\n" {

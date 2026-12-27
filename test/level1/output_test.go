@@ -349,7 +349,7 @@ func TestSyntaxError(t *testing.T) {
 	}
 }
 
-// Without a log there is nothing to point to.
+// Only the private log says where scratch is.
 func TestUnusableScratch(t *testing.T) {
 	t.Parallel()
 	run := newPlan(t, t.TempDir())
@@ -361,11 +361,14 @@ func TestUnusableScratch(t *testing.T) {
 	if exit := run.run(t); exit != 1 {
 		t.Errorf("exit code %d, want 1", exit)
 	}
-	if got := run.stderr.String(); !strings.Contains(got, "not a directory") || strings.Contains(got, "log") {
+	if got := run.stderr.String(); got != "gruntled: GRUNTLED_SCRATCH_DIR can't be used: not a directory (details are in the private log of run "+filepath.Base(run.dir(t))+")\n" {
 		t.Errorf("got %q", got)
 	}
-	if got := run.files(t); !slices.Equal(got, []string{"run.json"}) || run.status(t) != "failed" {
+	if got := run.files(t); !slices.Equal(got, []string{"private/log.txt", "run.json"}) || run.status(t) != "failed" {
 		t.Errorf("got files %q and status %q", got, run.status(t))
+	}
+	if log := readFile(t, filepath.Join(run.dir(t), "private/log.txt")); !strings.Contains(log, file) {
+		t.Errorf("the log doesn't name the directory:\n%s", log)
 	}
 }
 

@@ -7,6 +7,7 @@ package level1
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -492,7 +493,11 @@ func newPlan(t *testing.T, project string, args ...string) *planRun {
 func newRun(t *testing.T, command, project string, args ...string) *planRun {
 	t.Helper()
 	run := &planRun{results: t.TempDir(), scratch: t.TempDir(), oldDownloads: listDownloads(t, project)}
-	run.cmd = exec.Command("gruntled", append([]string{command}, args...)...)
+	// Something that waits forever must fail the test instead of hanging it.
+	limited, stop := context.WithTimeout(context.Background(), patience)
+	t.Cleanup(stop)
+	run.cmd = exec.CommandContext(limited, "gruntled", append([]string{command}, args...)...)
+	run.cmd.WaitDelay = time.Minute
 	run.cmd.Dir = project
 	// CI is unset, because safe output must not depend on it. Tests of retries allow more attempts.
 	run.cmd.Env = append(os.Environ(), "CI=", "GRUNTLED_RETRY_MAX_ATTEMPTS=1", "GRUNTLED_RESULTS_DIR="+run.results, "GRUNTLED_SCRATCH_DIR="+run.scratch)

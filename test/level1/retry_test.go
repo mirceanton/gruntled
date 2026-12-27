@@ -299,7 +299,7 @@ resource "terraform_data" "a" {
 
 	// These are the steps in README.md.
 	shell(t, unit, `
-		grep '^{' "$printed" >"$dir/terraform.tfstate"
+		grep '^{' "$printed" | grep -v '^{"@' >"$dir/terraform.tfstate"
 		(cd "$dir" && TF_WORKSPACE= tofu state pull >recovered.tfstate)
 		[ "$(jq .serial "$dir/recovered.tfstate")" -gt 0 ]
 		TF_WORKSPACE= terragrunt state push "$dir/recovered.tfstate"
