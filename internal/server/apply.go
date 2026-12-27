@@ -88,7 +88,6 @@ func (s *server) loadApplies() (problems []problem) {
 	fail := func(message, why string, err error) {
 		problems = append(problems, problem{message + why, message, reason.Wrap(why, err), nil})
 	}
-	const forgotten = "what was applied may be forgotten after a restart"
 	crashed, err := s.applies.load(s.mayHaveLostState)
 	switch {
 	case errors.Is(err, errDamaged):
@@ -104,9 +103,20 @@ func (s *server) loadApplies() (problems []problem) {
 		}
 		s.log.Warn("the server stopped while it applied this", "commit", crashed, "next", next)
 	}
+	return append(problems, s.saveApplies()...)
+}
+
+// saveApplies tries again to save what couldn't be saved before.
+func (s *server) saveApplies() (problems []problem) {
+	if s.applies == nil {
+		return nil
+	}
+	fail := func(message, why string, err error) {
+		problems = append(problems, problem{message + why, message, reason.Wrap(why, err), nil})
+	}
 	stateErr, runErr := s.applies.saveRest()
 	if stateErr != nil {
-		fail(forgotten, stateProblem, stateErr)
+		fail("what was applied may be forgotten after a restart", stateProblem, stateErr)
 	}
 	if runErr != nil {
 		fail("the result of an apply can't be saved yet, so it isn't posted", "GRUNTLED_RESULTS_DIR can't be written to", runErr)

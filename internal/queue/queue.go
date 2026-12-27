@@ -74,7 +74,7 @@ func New(do func(context.Context, Item), last func(Item) bool) *Queue {
 // is cancelled. It had its turn, so the new plan goes behind the work that waits.
 //
 // New work never cancels anything else, because an apply that is cut short can leave infrastructure half changed. Only
-// stopping does, see Run.
+// stopping can, see Run.
 func (q *Queue) Add(item Item) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -111,15 +111,13 @@ func (q *Queue) KeepPlans(keep func(Item) bool) {
 	}
 }
 
-// Run does the queued work until ctx is cancelled. That also cancels what is running, and Run returns once it is gone.
-//
-// This is true for an apply too, although it should be allowed to finish, which is up to issue #16. It stops without losing a state
-// if it gets the time for that.
+// Run does the queued work until ctx is cancelled. That also cancels what is running, and Run returns once it is gone. An apply is
+// only cancelled with applies, so that it can finish after ctx was cancelled.
 //
 // Call Run only once, because each call does one item at a time.
-func (q *Queue) Run(ctx context.Context) {
+func (q *Queue) Run(ctx, applies context.Context) {
 	for ctx.Err() == nil {
-		item, itemCtx, found := q.start(ctx)
+		item, itemCtx, found := q.start(ctx, applies)
 		if found {
 			q.do(itemCtx, item)
 			q.finish()
@@ -133,7 +131,7 @@ func (q *Queue) Run(ctx context.Context) {
 }
 
 // start takes the next item out of the queue, if there is one.
-func (q *Queue) start(ctx context.Context) (Item, context.Context, bool) {
+func (q *Queue) start(ctx, applies context.Context) (Item, context.Context, bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if len(q.waiting) == 0 {
@@ -148,6 +146,9 @@ func (q *Queue) start(ctx context.Context) (Item, context.Context, bool) {
 	}
 	item := q.waiting[next]
 	q.waiting = slices.Delete(q.waiting, next, next+1)
+	if item.Kind == Apply {
+		ctx = applies
+	}
 	itemCtx, stop := context.WithCancel(ctx)
 	q.running = &running{item: item, stop: stop}
 	return item, itemCtx, true

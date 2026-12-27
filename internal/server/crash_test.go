@@ -176,8 +176,47 @@ func TestScratchOfAKilledApply(t *testing.T) {
 	}
 }
 
+// A stop lets an apply finish, and starts nothing else.
+func TestStopWaitsForAnApply(t *testing.T) {
+	e := applying(t)
+	stop := e.started(t)
+	hold := filepath.Join(e.calls, "hold-apply")
+	write(t, hold, "")
+	commit := e.push(t, "network", create)
+	eventually(t, "the apply", func() bool { return exists(filepath.Join(e.calls, "started-apply")) })
+	pr := e.open(t, 1)
+	e.waitForPoll(t)
+	stopped := make(chan struct{})
+	go func() { stop(); close(stopped) }()
+	eventually(t, "the stop", func() bool { return strings.Contains(e.log.String(), "the server finishes the apply that is running") })
+	select {
+	case <-stopped:
+		t.Error("the server didn't wait")
+	case <-time.After(300 * time.Millisecond):
+	}
+	remove(t, hold)
+	<-stopped
+	if applies := e.of(t, "apply"); len(applies) != 1 || applies[0]["status"] != "succeeded" || !strings.Contains(e.lastApplied(t), `"commit": "`+commit) {
+		t.Errorf("got applies %v and\n%s", applies, e.lastApplied(t))
+	}
+	if len(e.of(t, "plan")) != 0 {
+		t.Errorf("the stopping server planned something: %v", e.of(t, "plan"))
+	}
+	// The next server posts the result, and does what is left.
+	e.start(t)
+	if check := e.check(t, commit); check.Output.Title != "Applied to 1 unit" {
+		t.Errorf("got check %+v", check)
+	}
+	e.check(t, pr)
+	if applies := e.of(t, "apply"); len(applies) != 1 {
+		t.Errorf("got applies %v", applies)
+	}
+}
+
+// An apply that takes too long for that is interrupted while there is still time to save its state.
 func TestStoppedApplyDoesNotCount(t *testing.T) {
 	e := applying(t)
+	t.Setenv("GRUNTLED_SHUTDOWN_TIMEOUT", "2s")
 	stop := e.started(t)
 	hold := filepath.Join(e.calls, "hold-apply")
 	write(t, hold, "")

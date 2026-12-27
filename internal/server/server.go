@@ -161,11 +161,42 @@ func newServer(config config, github forge.Forge, log *slog.Logger) *server {
 // run returns once ctx is cancelled and everything it started is gone.
 func (s *server) run(ctx context.Context) {
 	var working sync.WaitGroup
-	working.Go(func() { s.queue.Run(ctx) })
+	applies, interrupt := context.WithCancel(context.WithoutCancel(ctx))
+	defer interrupt()
+	worked := make(chan struct{})
+	working.Go(func() {
+		defer close(worked)
+		s.queue.Run(ctx, applies)
+	})
+	working.Go(func() {
+		<-ctx.Done()
+		s.stopApply(worked, interrupt)
+	})
 	working.Go(func() { s.postResults(ctx) })
 	working.Go(func() { s.deleteOldRuns(ctx) })
 	s.watch(ctx)
 	working.Wait()
+	// No poll will do this any more.
+	s.pollProblems.update(s, s.saveApplies(), false)
+}
+
+// stopApply gives an apply that is running as much of the shutdown timeout as it can have, and then interrupts it. OpenTofu needs the
+// rest to save its state. worked is closed once nothing is running.
+func (s *server) stopApply(worked <-chan struct{}, interrupt func()) {
+	// From now on nothing is polled, and a health check that fails could cut the apply short.
+	s.monitor.stops()
+	left := s.config.shutdownTimeout - min(time.Minute, s.config.shutdownTimeout/2)
+	if s.applies != nil {
+		if known, _ := s.applies.about(); known.Attempts.Running {
+			s.log.Info("the server finishes the apply that is running before it stops", "commit", known.Attempts.Head, "longest", left)
+		}
+	}
+	select {
+	case <-worked:
+	case <-time.After(left):
+		s.log.Warn("GRUNTLED_SHUTDOWN_TIMEOUT is almost over, so the server interrupts what is still running")
+		interrupt()
+	}
 }
 
 // watch polls GitHub until ctx is cancelled. Only a list that fails makes it wait longer. While the list works, new

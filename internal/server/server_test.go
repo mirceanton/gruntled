@@ -1979,9 +1979,10 @@ func TestInvalidConfiguration(t *testing.T) {
 	setUp(t)
 	for name, value := range map[string]string{
 		"GRUNTLED_REPO": "", "GRUNTLED_GITHUB_APP_ID": "", "GRUNTLED_PUBLIC_URL": "gruntled.example.invalid", "GRUNTLED_POLL_INTERVAL": "0s",
-		"GRUNTLED_RUN_TIMEOUT":    "30",
-		"GRUNTLED_BRANCH":         "not a branch",
-		"GRUNTLED_RETAIN_APPLIES": "d", "GRUNTLED_RETAIN_RUNS": "0d",
+		"GRUNTLED_RUN_TIMEOUT":      "30",
+		"GRUNTLED_SHUTDOWN_TIMEOUT": "0s",
+		"GRUNTLED_BRANCH":           "not a branch",
+		"GRUNTLED_RETAIN_APPLIES":   "d", "GRUNTLED_RETAIN_RUNS": "0d",
 		// Anything else could mean either.
 		"GRUNTLED_APPLY_ON_PUSH":      "yes",
 		"GRUNTLED_RETRY_MAX_ATTEMPTS": "0",

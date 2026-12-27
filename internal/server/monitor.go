@@ -32,6 +32,8 @@ type monitor struct {
 	mu sync.Mutex
 	// started is when the last poll started, in the time that the server has been running.
 	started time.Duration
+	// stopping means that the server stops, so there are no more polls.
+	stopping bool
 	// worked is when a poll last listed the pull requests.
 	worked clock.Moment
 	// scrape is what is being collected for a request, or nil.
@@ -61,6 +63,12 @@ func (m *monitor) pollStarts() {
 	_, m.started = m.clock()
 }
 
+func (m *monitor) stops() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.stopping = true
+}
+
 func (m *monitor) pollWorked() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -80,7 +88,7 @@ func (m *monitor) healthy() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	_, running := m.clock()
-	return running-m.started <= m.longestWait+stuck
+	return m.stopping || running-m.started <= m.longestWait+stuck
 }
 
 func metricsAddress() string { return setting("METRICS_ADDRESS", "127.0.0.1:8081") }
