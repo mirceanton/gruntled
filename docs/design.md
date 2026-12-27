@@ -819,7 +819,7 @@ Applies post a check on the `main` commit. Failed units never include the error 
 
 ### Secrets
 
-- `/secrets/terragrunt/`: one file per environment variable. Only these are passed to Terragrunt, along with `HOME`, `PATH` and fixed `TG_*` settings, which a secret can't replace. Settings that section 5 removes are removed here too. OpenTofu gets the same, plus the marker `GRUNTLED_STAND_IN` when Terragrunt starts it. During an apply, Terragrunt gets a second copy of each, see section 5. One line end at the end of a file is ignored, and so are hidden files.
+- `/secrets/terragrunt/`: one file per environment variable. Only these are passed to Terragrunt, along with `HOME`, `PATH` and fixed `TG_*` settings, which a secret can't replace. When the stand-in applies a unit, it adds `TF_INPUT=0`, which nothing can replace either, see section 9. Settings that section 5 removes are removed here too. OpenTofu gets the same, plus the marker `GRUNTLED_STAND_IN` when Terragrunt starts it. During an apply, Terragrunt gets a second copy of each, see section 5. One line end at the end of a file is ignored, and so are hidden files.
 - `/secrets/app/private-key.pem`: the GitHub App key. It is never placed in a child environment.
 - Files are re-read before every run. `cloud-terraform` replaces the TrueNAS and MikroTik state keys every 7 days, so a value read once at startup would stop working.
 - Mount the whole directory, not single files. Kubernetes `subPath` mounts and Docker single-file mounts can keep showing the old file after a secret is replaced.
@@ -867,18 +867,26 @@ that lost a state from one that didn't, so both need `gruntled unblock`.
 
 OpenTofu inherits a lock on `.stdout`. As long as it holds that, the record means that an apply is running, and doesn't block a run
 from starting. If OpenTofu fails before its question, nothing has changed. Then there is no record, unless it says that it couldn't
-save its state. Outputs without a record hold a readable plan. The next apply deletes them after a minute.
+save its state. Outputs without a record hold a readable plan. An apply deletes them once they are a day old, like records that
+were never finished. That is long, because on Docker Desktop the host can't see that an apply in a container still needs them.
 
 **The last checks.** Apply B can wait for a lock while apply A holds it, fails to save its state and releases it. So the checks at the
 start of B, or before it waits, are too early. The stand-in starts OpenTofu without automatic approval. OpenTofu then locks the state,
 plans, prints its question and waits. At this point, the stand-in checks for blocks and for any `errored.tfstate` once more, writes
 its record and answers. If another run's apply of the same unit is just ending, it waits until that has saved its state or not. If a
-check fails, it closes the input, so OpenTofu gives up without a change. OpenTofu doesn't ask if there is nothing to change, and then
+check fails, or if it can't read what OpenTofu prints, it closes the input. OpenTofu then gives up without a change and releases the
+lock, and that leaves no block. OpenTofu doesn't ask if there is nothing to change, and then
 nothing can be created twice. It never asks for anything else, because `TF_INPUT=0` is set.
+
+**Backends without a lock.** All of this relies on OpenTofu holding the lock when it asks, because only then is its plan up to date. S3
+without `use_lockfile` has none. So before the stand-in starts OpenTofu, it locks a file for the unit in `blocked/`, and OpenTofu
+shares that lock until it ends. The lock is shared if the backend is known to lock the state: `s3` with `use_lockfile` or
+`dynamodb_table`, `local`, `azurerm`, `gcs`, `kubernetes` and `pg`. Those applies wait for each other as before. For any other backend it
+is exclusive, and nothing waits: if two runs apply the same unit at once, the later one is refused, and the normal retry makes a new plan.
 
 This leaves some gaps:
 
-- Applies only see each other's blocks if they share the state directory or the checkout. OpenTofu's lock says nothing about how the
+- Applies only see each other's blocks and locked files if they share the state directory or the checkout. OpenTofu's lock says nothing about how the
   last apply ended. So a laptop and the server don't stop each other after a failure that still released the lock.
 - An apply that a hook runs may have a saved plan or its own arguments, so it is checked and recorded before it starts, not after it
   has the lock. One that a hook runs during a plan, or without the stand-in, has no record. Only its `errored.tfstate` blocks.
@@ -890,15 +898,18 @@ the block. The outputs are kept in the state directory because scratch and the r
 
 Plans and drift checks aren't blocked. But a plan's hook can leave an `errored.tfstate` too. So before the server replaces the plan
 checkout, it searches it. If it finds one, or can't search, it adds a block, moves the checkout to `unsaved-<time>` and goes on
-planning. A commit that already contains such a file fails instead.
+planning. The block is about the whole work directory, so it also holds if the move fails, and there is only ever one.
+The plan before an apply can't be retried after this either, and `gruntled apply` adds a block at once. A commit that already contains such a file fails instead.
 
 `gruntled unblock` deletes the records that it has checked, and no other. It searches the working directory here and that of each
 record, and refuses if:
 
-- it finds an `errored.tfstate`, or a `.stdout` or `.stderr` with a printed state. The user deletes those after the recovery.
+- it finds an `errored.tfstate`, or a `.stdout` or `.stderr` with a printed state. The user deletes those after the recovery. OpenTofu
+  prints the state before it says why, so any line in `.stderr` that starts with `{` counts, even if the rest is missing.
 - it can't search a directory, or can't read a record.
-- the working directory of a record isn't there, unless the record is in the working directory here. A container sees that under
-  another path.
+- the checkout of a record isn't there, or is another one at the same path. Each checkout gets a file `checkout-<random>` in `.gruntled/`
+  of the working directory, and the record has its name. The checkout can be the one here, because a container sees it under another
+  path. If the file couldn't be created, no apply starts. A block that is added for another reason then has to be deleted by hand.
 - an apply is still running.
 
 Otherwise it takes the user's word that the states were checked. It says where it looked. Without `GRUNTLED_STATE_DIR`, that includes

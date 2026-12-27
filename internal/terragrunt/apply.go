@@ -261,13 +261,18 @@ func blameBlocked(found []foundUnit, units []Unit, blocks []block.Block, log io.
 			all = false
 			continue
 		}
-		units[i].Applied, units[i].Unsaved = Failed, true
-		units[i].ErrorText = fmt.Sprintf("The state of this unit may not have been saved, because OpenTofu said so or didn't end normally. "+
+		units[i].stateUnsaved("The state of this unit may not have been saved, because OpenTofu said so or didn't end normally. "+
 			"If it printed the state, that is in one of these files, and in the log:\n%s\n"+
-			"Compare the real resources with the state before the next apply, which could create resources a second time otherwise.\n%s",
-			strings.Join(b.Outputs(), "\n"), units[i].ErrorText)
+			"Compare the real resources with the state before the next apply, which could create resources a second time otherwise.\n",
+			strings.Join(b.Outputs(), "\n"))
 	}
 	return all
+}
+
+// stateUnsaved marks a unit as failed, and puts the reason before its other errors.
+func (u *Unit) stateUnsaved(format string, args ...any) {
+	u.Applied, u.Unsaved = Failed, true
+	u.ErrorText = fmt.Sprintf(format, args...) + u.ErrorText
 }
 
 // blameUnits marks every unit that has unsaved state as failed, whatever Terragrunt said. It returns false if it doesn't
@@ -293,9 +298,8 @@ func blameUnits(found []foundUnit, units []Unit, unsaved []string, dir, applies 
 			all = false
 			continue
 		}
-		units[i].Applied, units[i].Unsaved = Failed, true
-		units[i].ErrorText = fmt.Sprintf("OpenTofu couldn't save the state of this unit. %s\n"+
-			"Recover it before the next apply, which could create resources a second time otherwise.\n%s", whereStateIs(file), units[i].ErrorText)
+		units[i].stateUnsaved("OpenTofu couldn't save the state of this unit. %s\n"+
+			"Recover it before the next apply, which could create resources a second time otherwise.\n", whereStateIs(file))
 	}
 	return all
 }

@@ -211,12 +211,13 @@ printed=<absolute path of the .stderr file>
 grep '^{' "$printed" >"$dir/terraform.tfstate"
 ```
 
-At the end, delete the `.stderr` file too. Don't delete anything before you have looked at both files and the log.
+If the line is cut off, `tofu` can't read it, and what follows below is all that is left. At the end, delete the `.stderr` file too.
+Don't delete anything before you have looked at both files and the log.
 
 **If nothing printed a state either,** something killed OpenTofu or `gruntled`. Compare the real resources with the stored state,
 and import or delete what is missing there. Then run `gruntled unblock`.
 
-`gruntled unblock` refuses as long as there is an `errored.tfstate` or a `.stderr` file with a printed state. On a terminal, it
+`gruntled unblock` refuses as long as there is an `errored.tfstate` or a `.stderr` file with a printed state, or with a part of one. On a terminal, it
 lists those that are left. In a container of the server, run it with `docker exec <container> gruntled unblock`.
 
 #### Where blocks are kept
@@ -232,13 +233,17 @@ The records are in `infrastructure/.gruntled/`, which git ignores, or in `GRUNTL
   lock of the state. If the failed apply could release that, nothing stops the other one. Look for a private error about an
   unsaved state before you apply from somewhere else.
 - **In CI,** set `GRUNTLED_STATE_DIR` to a private directory that outlives the job, because the checkout usually doesn't.
-- **If a record is damaged, or its checkout is gone,** `gruntled unblock` always refuses and names the record on a terminal. Run it
-  where the apply ran if you can. Otherwise make sure that every state is saved, and delete that `.json` file by hand.
+- **If a record is damaged, or its checkout is gone or was replaced,** `gruntled unblock` refuses and names the record on a terminal. It
+  recognises a checkout by a file in `infrastructure/.gruntled/`, which a new clone or `git clean -x` doesn't leave there. So with a
+  `GRUNTLED_STATE_DIR` that outlives CI jobs, a later job can't clear the block. Run it where the apply ran if you can. Otherwise make sure that every state is saved, and delete that `.json` file by hand.
 - **On a full disk,** 8 MiB for each apply are reserved for what OpenTofu prints, and no apply starts with less than 16 MiB left. The
   reservation needs Linux and a file system such as ext4, XFS, Btrfs or tmpfs. If the state is larger, or the disk itself fails, a
   state can still be lost. Its unit is blocked even then.
-- **Don't run `gruntled unblock` on the host while a container is applying,** or the other way round. On Docker Desktop, neither sees
-  that the other is still running.
+- **Don't run `gruntled apply` or `gruntled unblock` on the host while a container is applying,** or the other way round. On Docker
+  Desktop, neither sees that the other is still running. So an apply can be refused as blocked although nothing is lost, and two
+  applies of a state that isn't locked aren't kept apart.
+- **If the backend doesn't lock the state,** such as S3 without `use_lockfile`, an apply fails for each unit that another one is applying
+  at the same time, and is retried with a new plan. This only works for applies that use the same directory for their records.
 
 ## Private UI
 

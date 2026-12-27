@@ -324,14 +324,16 @@ func commands(lines ...string) (split [][]string) {
 
 // recovery is what section 9 of docs/design.md says about a blocked state.
 var recovery = []recoveryStep{
-	{1, "Open a shell in the runner container, find the saved file, then go to the unit’s directory in the apply checkout. " +
-		"If the file is empty or missing, look for a printed state in the private log instead, and delete nothing before.",
-		commands("file=$(find /data/work/apply -name errored.tfstate)")},
+	{1, "Open a shell in the runner container and find the saved file. If there are several, do steps 2 and 3 for each. Go to the unit’s " +
+		"directory in the same checkout. If the file is empty or missing, OpenTofu may have printed the state into a .stderr file " +
+		"instead, which the second command finds. Then copy its line that starts with { to a new file in /scratch, and use that. " +
+		"Delete nothing before you have looked there.",
+		commands("find /data/work -name errored.tfstate", "grep -l '^{' /data/state/blocked/*.stderr", `file="<path of the file>"`)},
 	{2, "Decrypt a copy in memory, and compare it with the stored state. Continue only if the copy’s serial is higher and the lineage " +
 		"is the same. Only after a unit’s first apply is another lineage fine.",
-		commands("dir=$(mktemp -d -p /scratch)", "cp $file $dir/terraform.tfstate", "(cd $dir && TF_WORKSPACE= tofu state pull >recovered.tfstate)",
-			`grep -oE '"(serial|lineage)": *[^,]*' $dir/recovered.tfstate`, `terragrunt state pull | grep -oE '"(serial|lineage)": *[^,]*'`)},
+		commands("dir=$(mktemp -d -p /scratch)", `cp "$file" "$dir/terraform.tfstate"`, `(cd "$dir" && TF_WORKSPACE= tofu state pull >recovered.tfstate)`,
+			`grep -oE '"(serial|lineage)": *[^,]*' "$dir/recovered.tfstate"`, `terragrunt state pull | grep -oE '"(serial|lineage)": *[^,]*'`)},
 	{3, "Push the copy, then delete it and the saved file. If the failed apply left its lock behind, remove that first with terragrunt force-unlock.",
-		commands("terragrunt state push $dir/recovered.tfstate", "rm -r $dir $file")},
-	{4, "Allow applies again. This refuses if a file with an unsaved state is still there.", commands("gruntled unblock")},
+		commands(`terragrunt state push "$dir/recovered.tfstate"`, `rm -r "$dir" "$file"`)},
+	{4, "Allow applies again. This refuses if a file with an unsaved state is still there. If the state was in a .stderr file, delete that first.", commands("gruntled unblock")},
 }

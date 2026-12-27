@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -289,6 +290,58 @@ func TestUnsavedStateWhileAnotherApplyWaits(t *testing.T) {
 	}
 	second.checkError(t, "database", "gruntled refused to apply this")
 	checkBlocked(t, project)
+}
+
+// While one apply changes a unit, another one plans it. If the backend locks the state, that plan is made afterwards. If not, it
+// is outdated and must not be applied.
+func TestTwoAppliesOfAUnit(t *testing.T) {
+	t.Parallel()
+	for _, locks := range []bool{true, false} {
+		t.Run("locks: "+strconv.FormatBool(locks), func(t *testing.T) {
+			t.Parallel()
+			project := appliedProject(t)
+			if !locks {
+				edit(t, filepath.Join(project, "root.hcl"), "use_lockfile                = true", "use_lockfile                = false")
+			}
+			applyScenario(t, "slow-apply", project)
+			finish, created := filepath.Join(t.TempDir(), "finish"), filepath.Join(t.TempDir(), "created")
+			edit(t, filepath.Join(project, "infrastructure/database/main.tf"), "while :;", "echo x >>"+created+"; while ! [ -e "+finish+" ];")
+			first := startSlowApply(t, project)
+			second := newRun(t, "apply", project)
+			second.start(t)
+			if locks {
+				for deadline := time.Now().Add(patience); exec.Command("grep", "-rq", "Acquiring state lock",
+					filepath.Join(project, "infrastructure/.gruntled/blocked")).Run() != nil; time.Sleep(100 * time.Millisecond) {
+					if time.Now().After(deadline) {
+						t.Fatal("the second apply never waited for the lock")
+					}
+				}
+			} else {
+				_ = second.cmd.Wait()
+				second.checkStatuses(t, map[string]string{"database": "failed"})
+				second.checkError(t, "database", "another run is applying the same unit")
+			}
+			if err := os.WriteFile(finish, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_ = first.cmd.Wait()
+			if exit := first.cmd.ProcessState.ExitCode(); exit != 0 {
+				t.Errorf("the first apply exited with %d\n%s", exit, &first.stderr)
+			}
+			if locks {
+				_ = second.cmd.Wait()
+				if exit := second.cmd.ProcessState.ExitCode(); exit != 0 {
+					t.Errorf("the second apply exited with %d\n%s", exit, &second.stderr)
+				}
+			} else {
+				// This is what a retry does.
+				apply(t, project, 0)
+			}
+			if got := readFile(t, created); got != "x\n" {
+				t.Errorf("the resource was created %d times", strings.Count(got, "x"))
+			}
+		})
+	}
 }
 
 // encryption returns a TF_ENCRYPTION value that encrypts state and saved plans, and refuses unencrypted ones.

@@ -239,6 +239,14 @@ func runUnits(ctx context.Context, config Config, kind result.Kind, saved *store
 	if kind != result.KindApply {
 		return terragrunt.Applied{Units: units}, tools, err
 	}
+	if errors.Is(err, terragrunt.ErrUnsavedByHook) {
+		// Nothing was applied, but the next apply mustn't rely on finding the file, or on being able to search for it.
+		problem := addBlock(config, dir, saved.ID, log)
+		if problem == nil {
+			problem = errors.New("nothing can be applied until you recover it and run gruntled unblock")
+		}
+		return done, tools, errors.Join(err, problem)
+	}
 	if err != nil {
 		return done, tools, err
 	}

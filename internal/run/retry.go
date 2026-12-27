@@ -10,6 +10,7 @@ import (
 	"github.com/mirceanton/gruntled/internal/git"
 	"github.com/mirceanton/gruntled/internal/result"
 	"github.com/mirceanton/gruntled/internal/store"
+	"github.com/mirceanton/gruntled/internal/terragrunt"
 )
 
 // Retry says how often an apply that fails is tried, and how long to wait in between.
@@ -95,7 +96,7 @@ func Apply(ctx context.Context, config Config, retry Retry, done func(Attempt)) 
 // mayBeTemporary reports whether an apply is worth repeating, and safe to repeat.
 func mayBeTemporary(outcome *Outcome, err error) bool {
 	switch {
-	case errors.Is(err, ErrBlocked):
+	case errors.Is(err, ErrBlocked) || errors.Is(err, terragrunt.ErrUnsavedByHook):
 		return false
 	case outcome == nil:
 		// Nothing was applied.

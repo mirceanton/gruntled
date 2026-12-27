@@ -649,7 +649,7 @@ func TestUnsavedStateOfAPlanIsKept(t *testing.T) {
 		t.Errorf("got state %q and error %v", text, err)
 	}
 	blocks, err := block.List(filepath.Join(filepath.Dir(e.work), "state"))
-	if err != nil || len(blocks) != 1 || !strings.HasPrefix(kept[0], blocks[0].Dir+"/") {
+	if err != nil || len(blocks) != 1 || blocks[0].Dir != e.work || !blocks[0].IsHere(e.work) {
 		t.Errorf("got blocks %+v and error %v", blocks, err)
 	}
 	if !strings.Contains(e.log.String(), "applies are blocked") {

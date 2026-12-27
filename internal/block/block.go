@@ -7,6 +7,9 @@ package block
 
 import (
 	"bytes"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -43,6 +46,8 @@ type Block struct {
 	Unit string `json:"unit"`
 	// Dir is the absolute path of the working directory that the state belongs to.
 	Dir string `json:"dir"`
+	// Checkout tells Dir from another checkout at the same path, see IsHere. It is empty if Dir couldn't be marked.
+	Checkout string `json:"checkout"`
 
 	// Running is true as long as OpenTofu or the process that watches it is still there, so the state may yet be saved.
 	Running bool `json:"-"`
@@ -57,7 +62,7 @@ func (b *Block) Outputs() []string { return []string{b.path + stdoutSuffix, b.pa
 
 // Remove deletes a block that is resolved.
 func (b *Block) Remove() error {
-	for _, file := range append(b.Outputs(), b.File()) {
+	for _, file := range append(b.Outputs(), b.path+tempSuffix, b.File()) {
 		if err := os.Remove(file); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return err
 		}
@@ -90,7 +95,8 @@ func (b *Block) save() error {
 	return syncDir(filepath.Dir(b.path))
 }
 
-func syncDir(dir string) error {
+// syncDir makes new names in a directory survive a crash of the machine. Tests replace it.
+var syncDir = func(dir string) error {
 	file, err := os.Open(dir)
 	if err != nil {
 		return err
@@ -101,20 +107,26 @@ func syncDir(dir string) error {
 // create makes the directory of the records and gives the block a name in it.
 func (b *Block) create(state string) error {
 	dir := filepath.Join(state, dirName)
+	// Without the directories, the record would be lost too. The last two may be from a gruntled that crashed before this.
+	changed := []string{state, filepath.Dir(state)}
+	for parent := filepath.Dir(state); parent != filepath.Dir(parent); parent = filepath.Dir(parent) {
+		if _, err := os.Lstat(parent); !errors.Is(err, fs.ErrNotExist) {
+			break
+		}
+		changed = append(changed, filepath.Dir(parent))
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
 	if filepath.Base(state) == OwnDir {
-		ignore := filepath.Join(state, ".gitignore")
-		if _, err := os.Lstat(ignore); errors.Is(err, fs.ErrNotExist) {
-			if err := os.WriteFile(ignore, []byte("*\n"), 0o600); err != nil {
-				return err
-			}
+		if err := ignore(state); err != nil {
+			return err
 		}
 	}
-	// The directories may be new, and without them the record would be lost too.
-	if err := errors.Join(syncDir(state), syncDir(filepath.Dir(state))); err != nil {
-		return err
+	for _, dir := range changed {
+		if err := syncDir(dir); err != nil {
+			return err
+		}
 	}
 	if b.Since.IsZero() {
 		b.Since = time.Now()
@@ -123,11 +135,73 @@ func (b *Block) create(state string) error {
 	return nil
 }
 
+// ignore hides a directory from git.
+func ignore(dir string) error {
+	file := filepath.Join(dir, ".gitignore")
+	if _, err := os.Lstat(file); !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return os.WriteFile(file, []byte("*\n"), 0o600)
+}
+
+const (
+	// AnyCheckout is for a Dir that isn't a checkout and is never replaced, so its path is enough.
+	AnyCheckout = "any"
+
+	checkoutPrefix = "checkout-"
+)
+
+// mark sets Checkout to the name of a file in Dir, and creates that if there is none. A new checkout at the same path lacks it.
+func (b *Block) mark() error {
+	if b.Checkout != "" {
+		return nil
+	}
+	own := filepath.Join(b.Dir, OwnDir)
+	marks, err := filepath.Glob(filepath.Join(escape(own), checkoutPrefix+"*"))
+	if err != nil {
+		return err
+	}
+	if len(marks) > 0 {
+		b.Checkout = filepath.Base(marks[0])
+		return nil
+	}
+	// Two applies can do this at the same time. Then the checkout has two marks, and both are right.
+	name := checkoutPrefix + rand.Text()
+	if err := os.Mkdir(own, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
+		return err
+	}
+	if err := errors.Join(ignore(own), os.WriteFile(filepath.Join(own, name), nil, 0o600), syncDir(own), syncDir(b.Dir)); err != nil {
+		return err
+	}
+	b.Checkout = name
+	return nil
+}
+
+// escape makes Glob take every character of a path literally.
+func escape(path string) string {
+	return strings.NewReplacer(`\`, `\\`, `*`, `\*`, `?`, `\?`, `[`, `\[`).Replace(path)
+}
+
+// IsHere reports whether dir is the working directory that the block is about, even if it has another path now.
+func (b *Block) IsHere(dir string) bool {
+	switch b.Checkout {
+	case "":
+		return false
+	case AnyCheckout:
+		_, err := os.Stat(b.Dir)
+		return err == nil && dir == b.Dir
+	}
+	_, err := os.Lstat(filepath.Join(dir, OwnDir, filepath.Base(b.Checkout)))
+	return err == nil
+}
+
 // namePrefix ends in a character that no run ID has, because one run ID can be the start of another.
 func namePrefix(runID string) string { return runID + "_" }
 
 // Add blocks applies until someone resolves it.
 func Add(state string, b Block) error {
+	// Without a mark, the block can only be resolved by hand. That is better than no block.
+	_ = b.mark()
 	if err := b.create(state); err != nil {
 		return err
 	}
@@ -148,7 +222,7 @@ type Pending struct {
 // Prepare creates the files for an apply. They block nothing before Start.
 func Prepare(state string, b Block) (*Pending, error) {
 	p := &Pending{Block: b}
-	if err := p.create(state); err != nil {
+	if err := errors.Join(p.mark(), p.create(state)); err != nil {
 		return nil, err
 	}
 	for _, output := range []struct {
@@ -188,7 +262,11 @@ func (p *Pending) Finish(stateSaved, keepOutput bool) error {
 			err = os.Remove(p.File())
 		}
 		if !keepOutput {
-			err = errors.Join(err, os.Remove(p.Stdout.Name()), os.Remove(p.Stderr.Name()))
+			for _, file := range p.Outputs() {
+				if removeErr := os.Remove(file); !errors.Is(removeErr, fs.ErrNotExist) {
+					err = errors.Join(err, removeErr)
+				}
+			}
 		}
 	} else if _, missing := os.Lstat(p.File()); missing != nil {
 		// Without a record so far, or if someone has deleted it too early.
@@ -197,6 +275,32 @@ func (p *Pending) Finish(stateSaved, keepOutput bool) error {
 	// OpenTofu can leave a process behind that shares the lock. This unlocks it for all of them.
 	return errors.Join(err, syscall.Flock(int(p.Stdout.Fd()), syscall.LOCK_UN))
 }
+
+// LockUnit keeps applies of a unit apart whose backend doesn't lock the state. Any number can hold a shared lock, and only one
+// an exclusive one. It returns ErrInUse if another one is in the way. The lock lasts until every copy of the file is closed.
+func LockUnit(state, unit string, shared bool) (*os.File, error) {
+	name := sha256.Sum256([]byte(unit))
+	// It is never deleted, because then two applies could lock different files.
+	file, err := os.OpenFile(filepath.Join(state, dirName, hex.EncodeToString(name[:])+".lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	how := syscall.LOCK_EX
+	if shared {
+		how = syscall.LOCK_SH
+	}
+	if err := syscall.Flock(int(file.Fd()), how|syscall.LOCK_NB); err != nil {
+		_ = file.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, ErrInUse
+		}
+		return nil, err
+	}
+	return file, nil
+}
+
+// ErrInUse means that another run is applying the same unit.
+var ErrInUse = errors.New("another run is applying this unit")
 
 // List returns every block in a state directory. After an error, nobody knows whether applies are blocked.
 func List(state string) ([]Block, error) {
@@ -279,11 +383,12 @@ func Leftovers(state, runID string) ([]Block, error) {
 	return outputs, nil
 }
 
-// orphanAge is how old an output must be before it counts as left behind. A new one may not be locked yet.
-const orphanAge = time.Minute
+// orphanAge is how old a file must be before it counts as left behind. A new one may not be locked yet, and on Docker Desktop the
+// host can't see the locks of a container. So this is longer than an apply waits for the lock of a state and makes its plan.
+const orphanAge = 24 * time.Hour
 
-// Clean deletes outputs that belong to no block and to no process any more, because something killed gruntled before the
-// apply had started. They hold a readable plan.
+// Clean deletes files that belong to no block and to no process any more, because something killed gruntled before the apply
+// had started or while it saved a record. They can hold a readable plan.
 func Clean(state string) error {
 	dir := filepath.Join(state, dirName)
 	files, err := os.ReadDir(dir)
@@ -295,7 +400,7 @@ func Clean(state string) error {
 	}
 	var problems error
 	for _, file := range files {
-		name := strings.TrimSuffix(strings.TrimSuffix(file.Name(), stdoutSuffix), stderrSuffix)
+		name := strings.TrimSuffix(strings.TrimSuffix(strings.TrimSuffix(file.Name(), stdoutSuffix), stderrSuffix), tempSuffix)
 		if name == file.Name() {
 			continue
 		}
@@ -320,8 +425,8 @@ func Clean(state string) error {
 // printedState is what OpenTofu says when it can't write an errored.tfstate and prints the state instead.
 var printedState = []byte("Failed to create local state file")
 
-// PrintedState returns the outputs of a block that hold a printed state. Nobody but the user can tell whether it was
-// recovered, so the files must stay until the user deletes them.
+// PrintedState returns the outputs of a block that hold a printed state, or may hold a part of one. Nobody but the user can
+// tell whether it was recovered, so the files must stay until the user deletes them.
 func (b *Block) PrintedState() ([]string, error) {
 	var found []string
 	for _, file := range b.Outputs() {
@@ -332,7 +437,9 @@ func (b *Block) PrintedState() ([]string, error) {
 		if err != nil {
 			return found, fmt.Errorf("can't tell whether OpenTofu printed a state: %w", err)
 		}
-		if bytes.Contains(text, printedState) {
+		// OpenTofu prints the state in one line, and says why only after that. It may not have come so far.
+		started := strings.HasSuffix(file, stderrSuffix) && (bytes.HasPrefix(text, []byte("{")) || bytes.Contains(text, []byte("\n{")))
+		if started || bytes.Contains(text, printedState) {
 			found = append(found, file)
 		}
 	}

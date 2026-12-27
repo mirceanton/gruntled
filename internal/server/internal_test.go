@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -14,6 +16,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/mirceanton/gruntled/internal/block"
 	"github.com/mirceanton/gruntled/internal/forge"
 	"github.com/mirceanton/gruntled/internal/queue"
 	"github.com/mirceanton/gruntled/internal/result"
@@ -335,5 +338,38 @@ func TestCommitIsNotPlannedAgain(t *testing.T) {
 		if log.Len() > 0 {
 			t.Errorf("finished: %t: the server did something:\n%s", finished, &log)
 		}
+	}
+}
+
+// If the checkout can't be moved, it stays, and so does the only block about it. Each poll tries again.
+func TestUnsavedStateThatCannotBeMoved(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root can move everything")
+	}
+	c := config{workDir: t.TempDir(), stateDir: t.TempDir()}
+	c.run.Repo = filepath.Join(c.workDir, planDir)
+	file := filepath.Join(c.run.Repo, "errored.tfstate")
+	if err := errors.Join(os.Mkdir(c.run.Repo, 0o700), os.WriteFile(file, nil, 0o600), os.Chmod(c.workDir, 0o500)); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(c.workDir, 0o700) })
+	s := newServer(c, nil, slog.New(slog.DiscardHandler))
+	for range 3 {
+		if err := s.keepUnsavedState(); err == nil {
+			t.Error("it moved the checkout")
+		}
+	}
+	if err := os.Chmod(c.workDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.keepUnsavedState(); err != nil {
+		t.Error(err)
+	}
+	blocks, err := block.List(c.stateDir)
+	if err != nil || len(blocks) != 1 || !blocks[0].IsHere(c.workDir) {
+		t.Errorf("got blocks %+v and error %v, want one about the work directory", blocks, err)
+	}
+	if files, err := filepath.Glob(filepath.Join(c.workDir, "unsaved-*", "errored.tfstate")); err != nil || len(files) != 1 {
+		t.Errorf("got files %q and error %v", files, err)
 	}
 }

@@ -377,7 +377,7 @@ func TestMayStart(t *testing.T) {
 	for _, saved := range []bool{true, false} {
 		t.Run("the same unit in another run, saved: "+strconv.FormatBool(saved), func(t *testing.T) {
 			project := setUp(t)
-			other, err := block.Prepare(project.Blocks.State, block.Block{RunID: "a", Unit: "dns", Dir: "/repo"})
+			other, err := block.Prepare(project.Blocks.State, block.Block{RunID: "a", Unit: "dns", Dir: t.TempDir()})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -531,5 +531,41 @@ func TestSavedState(t *testing.T) {
 	}
 	if savedState(func() *os.ProcessState { cmd := exec.Command("false"); _ = cmd.Run(); return cmd.ProcessState }(), t.TempDir(), "missing") {
 		t.Error("it believes output that it can't read")
+	}
+}
+
+// Two applies of a unit wait for each other only if both backends lock the state. Otherwise the second plan could be outdated.
+func TestUnitOfAnotherRun(t *testing.T) {
+	for config, locks := range map[string]bool{
+		`{"type": "s3", "config": {"use_lockfile": true, "dynamodb_table": null}}`:  true,
+		`{"type": "s3", "config": {"use_lockfile": null, "dynamodb_table": "a"}}`:   true,
+		`{"type": "s3", "config": {"use_lockfile": null, "dynamodb_table": null}}`:  false,
+		`{"type": "s3", "config": {"use_lockfile": false, "dynamodb_table": null}}`: false,
+		`{"type": "local", "config": {}}`:                                           true,
+		`{"type": "http", "config": {}}`:                                            false,
+		`{}`:                                                                        false,
+	} {
+		dir, state := t.TempDir(), t.TempDir()
+		if err := errors.Join(os.Mkdir(filepath.Join(dir, ".terraform"), 0o700), os.Mkdir(filepath.Join(state, "blocked"), 0o700),
+			os.WriteFile(filepath.Join(dir, ".terraform", "terraform.tfstate"), []byte(`{"backend": `+config+`}`), 0o600)); err != nil {
+			t.Fatal(err)
+		}
+		t.Chdir(dir)
+		first, err := lockUnit(state, "dns")
+		if err != nil {
+			t.Fatal(err)
+		}
+		second, err := lockUnit(state, "dns")
+		if locks && err != nil || !locks && (err == nil || !strings.Contains(err.Error(), "another run is applying the same unit")) {
+			t.Errorf("%s: got error %v", config, err)
+		}
+		_ = second.Close()
+		_ = first.Close()
+	}
+}
+
+func TestOutputThatCannotBeRead(t *testing.T) {
+	if asks, err := asksForApproval(filepath.Join(t.TempDir(), "missing")); asks || err == nil {
+		t.Errorf("got %t and error %v", asks, err)
 	}
 }

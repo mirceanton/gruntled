@@ -109,7 +109,7 @@ if [[ $(wc -l <<<"$processes") -ne 1 ]]; then
   failed=1
 fi
 # Nothing tells gruntled unblock where the server keeps its blocks.
-docker exec "${prefix}runner" sh -c 'mkdir -p /data/state/blocked && echo "{\"schema\": 1, \"dir\": \"/data/work\"}" >/data/state/blocked/test.json'
+docker exec "${prefix}runner" sh -c 'mkdir -p /data/state/blocked && echo "{\"schema\": 1, \"dir\": \"/data/work\", \"checkout\": \"any\"}" >/data/state/blocked/test.json'
 if ! output=$(docker exec "${prefix}runner" gruntled unblock 2>&1) || [[ $output != *"Applies can start again."* ]]; then
   echo "FAIL: unblock didn't find the server's block: $output" >&2
   failed=1

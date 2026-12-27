@@ -197,6 +197,32 @@ func TestKilledOpenTofuBlocksApplies(t *testing.T) {
 	apply(t, project, 0)
 }
 
+// Something can delete the file that OpenTofu prints to while it waits for a lock. Nobody would see its question then, so it must
+// give up instead of holding the lock. Nothing was approved, so nothing is blocked.
+func TestLostOutputBlocksNothing(t *testing.T) {
+	t.Parallel()
+	project := appliedProject(t)
+	run := apply(t, project, 1, replaceCommand(t, "tofu", `[ "$1" = apply ] && grep -q hello main.tf`,
+		`rm "$(readlink /proc/$$/fd/1)"; `+askForApproval+"touch approved"))
+	run.checkStatuses(t, map[string]string{"standalone": "failed", "network": "applied"})
+	run.checkError(t, "standalone", "can't read what OpenTofu prints")
+	if got := unblock(t, project, 0); got != lookedInDefault+"Applies aren't blocked.\n" {
+		t.Errorf("gruntled unblock printed %q", got)
+	}
+	apply(t, project, 0)
+}
+
+// If nobody can tell whether applies are blocked, they are. Why is private, because it names the directory.
+func TestUnreadableRecordsBlockApplies(t *testing.T) {
+	t.Parallel()
+	project := newProject(t)
+	if err := os.WriteFile(filepath.Join(project, "infrastructure/.gruntled"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	checkBlocked(t, project)
+	unblock(t, project, 1)
+}
+
 // A plan deletes its downloads, but a hook may have applied something in them.
 func TestPlanKeepsUnsavedState(t *testing.T) {
 	t.Parallel()

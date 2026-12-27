@@ -15,6 +15,7 @@ import (
 	"github.com/mirceanton/gruntled/internal/block"
 	"github.com/mirceanton/gruntled/internal/result"
 	"github.com/mirceanton/gruntled/internal/store"
+	"github.com/mirceanton/gruntled/internal/terragrunt"
 )
 
 func TestRetryFromEnv(t *testing.T) {
@@ -123,7 +124,7 @@ const (
 		value() { sed -nE "s/.*\"$1\":\"([^\"]*)\".*/\1/p" "$context"; }
 		block="$(value State)/blocked/$(value RunID)_1"
 		mkdir -p "$(value State)/blocked"
-		echo "{\"schema\": 1, \"run_id\": \"$(value RunID)\", \"unit\": \"dns\", \"dir\": \"$(value Dir)\"}" >"$block.json"
+		echo "{\"schema\": 1, \"run_id\": \"$(value RunID)\", \"unit\": \"dns\", \"dir\": \"$(value Dir)\", \"checkout\": \"any\"}" >"$block.json"
 		echo THE-OUTPUT >"$block.stdout"
 	`
 )
@@ -415,12 +416,84 @@ func TestBlockThatCannotBeSaved(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "can't record that applies are blocked") || p.applies(t) != 1 {
 		t.Errorf("got error %v after %d applies", err, p.applies(t))
 	}
-	// What can't be read could say that applies are blocked.
-	if _, err := Execute(t.Context(), p.config, result.KindApply); !errors.Is(err, ErrBlocked) || p.applies(t) != 1 {
+	// What can't be read could say that applies are blocked. Where it is only belongs in the private log.
+	if _, err := Execute(t.Context(), p.config, result.KindApply); !errors.Is(err, ErrBlocked) || strings.Contains(err.Error(), filepath.Dir(p.config.State)) || p.applies(t) != 1 {
 		t.Errorf("got error %v after %d applies", err, p.applies(t))
 	}
 	if err := unblock(p.config); err == nil || errors.Is(err, ErrNotBlocked) {
 		t.Errorf("got error %v", err)
+	}
+	logs, err := filepath.Glob(filepath.Join(p.config.Results, "runs", "*", "private", "log.txt"))
+	if err != nil || len(logs) != 2 {
+		t.Fatalf("got logs %q and error %v", logs, err)
+	}
+	if text, err := os.ReadFile(logs[1]); err != nil || !strings.Contains(string(text), "not a directory") {
+		t.Errorf("the log doesn't say what is wrong: %v\n%s", err, text)
+	}
+}
+
+// The state can be gone with the old checkout, so nothing in a new one says that it was recovered.
+func TestUnblockInNewCheckout(t *testing.T) {
+	p := newProject(t, loseState)
+	_, _ = Execute(t.Context(), p.config, result.KindApply)
+	old := p.config.Repo + "-old"
+	if err := errors.Join(os.Rename(p.config.Repo, old), os.MkdirAll(filepath.Join(p.config.Repo, "dns"), 0o700)); err != nil {
+		t.Fatal(err)
+	}
+	if err := unblock(p.config); !errors.As(err, new(*UnresolvableError)) {
+		t.Errorf("got error %v, want one about the checkout", err)
+	}
+	// The old one can have another path, like in a container.
+	moved := p.config
+	moved.Repo = old
+	files, err := terragrunt.UnsavedState(old)
+	if err != nil || len(files) != 1 {
+		t.Fatalf("got files %q and error %v", files, err)
+	}
+	if err := unblock(moved); !errors.As(err, new(*StillUnsavedError)) {
+		t.Errorf("got error %v although the state is still there", err)
+	}
+	if err := errors.Join(os.Remove(files[0]), unblock(moved)); err != nil {
+		t.Error(err)
+	}
+}
+
+// A hook of the plan before an apply can leave a state too, and nothing about that is temporary.
+func TestUnsavedStateOfAHookBlocksApplies(t *testing.T) {
+	for name, hook := range map[string]string{
+		"found": `echo state >"$downloads/errored.tfstate"`, "search failed": `mkdir "$downloads/closed"; chmod 0 "$downloads/closed"`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if os.Getuid() == 0 && name != "found" {
+				t.Skip("root can search everything")
+			}
+			p := newProject(t, succeed)
+			replace(t, filepath.Join(filepath.Dir(p.config.Repo), "bin", "terragrunt"), "  *\" apply \"*)", `  *" plan "*)
+    while [ "$1" != --download-dir ]; do shift; done
+    downloads=$2
+    `+hook+` ;;
+  *" apply "*)`)
+			attempts := 0
+			_, err := Apply(t.Context(), p.config, quick, func(Attempt) { attempts++ })
+			if !errors.Is(err, terragrunt.ErrUnsavedByHook) || attempts != 1 || p.applies(t) != 0 {
+				t.Errorf("got error %v after %d attempts", err, attempts)
+			}
+			if blocks, err := block.List(p.config.State); err != nil || len(blocks) != 1 {
+				t.Errorf("got blocks %+v and error %v, want one", blocks, err)
+			}
+			_ = exec.Command("chmod", "-R", "700", p.config.Repo).Run()
+		})
+	}
+}
+
+func replace(t *testing.T, file, old, with string) {
+	t.Helper()
+	text, err := os.ReadFile(file)
+	if err != nil || !strings.Contains(string(text), old) {
+		t.Fatalf("%s lacks %q: %v", file, old, err)
+	}
+	if err := os.WriteFile(file, []byte(strings.Replace(string(text), old, with, 1)), 0o700); err != nil {
+		t.Fatal(err)
 	}
 }
 

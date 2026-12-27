@@ -33,7 +33,7 @@ type StillUnsavedError struct {
 }
 
 func (e *StillUnsavedError) Error() string {
-	return "applies stay blocked, because there is still a file with an unsaved state"
+	return "applies stay blocked, because there is still a file with an unsaved state, or a part of one"
 }
 
 // UnresolvableError means that applies stay blocked, and that only deleting a file by hand can change that.
@@ -50,10 +50,13 @@ func checkBlock(config Config, dir, runID string, log io.Writer) error {
 	blocks, err := block.List(config.State)
 	if err != nil {
 		fmt.Fprintf(log, "Nobody knows whether applies are blocked, because of the state directory %s\n", config.State)
+		fmt.Fprintln(log, err)
 		if damaged := new(block.DamagedError); errors.As(err, &damaged) {
 			fmt.Fprintf(log, "The damaged file is %s\n", damaged.File)
+			return fmt.Errorf("%w: %w", ErrBlocked, err)
 		}
-		return fmt.Errorf("%w: %w", ErrBlocked, err)
+		// Any other error can name files.
+		return fmt.Errorf("%w: the state directory can't be read", ErrBlocked)
 	}
 	// Another apply that is still running can yet save its state.
 	blocks = slices.DeleteFunc(blocks, func(b block.Block) bool { return b.Running })
@@ -114,8 +117,6 @@ func Unblock(config Config) (looked []string, err error) {
 		}
 	}
 	var blocks []block.Block
-	// A container can see the same checkout under another path. Then the block is in it, unless it is kept elsewhere.
-	inside := make(map[string]bool)
 	for _, state := range looked {
 		found, err := block.List(state)
 		if damaged := new(block.DamagedError); errors.As(err, &damaged) {
@@ -123,9 +124,6 @@ func Unblock(config Config) (looked []string, err error) {
 		}
 		if err != nil {
 			return looked, errors.New("applies stay blocked, because the state directory can't be read")
-		}
-		for _, b := range found {
-			inside[b.File()] = state == ownState(dir)
 		}
 		blocks = append(blocks, found...)
 	}
@@ -169,8 +167,9 @@ func Unblock(config Config) (looked []string, err error) {
 		return looked, ErrNotBlocked
 	}
 	for _, b := range blocks {
-		if !searched[b.Dir] && (!inside[b.File()] || !searched[dir]) {
-			return looked, &UnresolvableError{b.File(), "the checkout with the unsaved state isn't here. Run this where the apply ran"}
+		// A container can see the same checkout under another path.
+		if !slices.ContainsFunc([]string{b.Dir, dir}, func(dir string) bool { return searched[dir] && b.IsHere(dir) }) {
+			return looked, &UnresolvableError{b.File(), "the checkout with the unsaved state isn't here, or is a new one. Run this where the apply ran"}
 		}
 	}
 	for _, b := range blocks {

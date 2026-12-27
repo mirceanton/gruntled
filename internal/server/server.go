@@ -498,9 +498,13 @@ func (s *server) keepUnsavedState() error {
 		return nil
 	}
 	kept := filepath.Join(s.config.workDir, "unsaved-"+time.Now().UTC().Format("20060102T150405.000000000Z"))
-	// The block comes first. If the server is killed in between, the state is still found the next time.
-	if err := block.Add(s.config.stateDir, block.Block{Dir: kept}); err != nil {
-		return reason.Wrap("a plan's hook left a state that isn't saved, and applies can't be blocked because of it", err)
+	// The block comes first. It is about the whole work directory, so it is right wherever the checkout is after a crash or a
+	// failure, and one is enough for all of them.
+	blocks, listErr := block.List(s.config.stateDir)
+	if listErr != nil || !slices.ContainsFunc(blocks, func(b block.Block) bool { return b.Dir == s.config.workDir }) {
+		if err := block.Add(s.config.stateDir, block.Block{Dir: s.config.workDir, Checkout: block.AnyCheckout}); err != nil {
+			return reason.Wrap("a plan's hook left a state that isn't saved, and applies can't be blocked because of it", errors.Join(listErr, err))
+		}
 	}
 	if err := os.Rename(checkout, kept); err != nil {
 		return reason.Wrap("a plan's hook left a state that isn't saved, and its checkout can't be moved out of the way", err)
