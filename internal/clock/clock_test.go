@@ -50,3 +50,37 @@ func TestTinyStepsAndNever(t *testing.T) {
 		t.Errorf("never is %v", at)
 	}
 }
+
+func TestSettle(t *testing.T) {
+	for name, test := range map[string]struct {
+		written, corrected time.Duration
+		want               time.Duration
+	}{
+		"clock is corrected":              {24 * time.Hour, 72 * time.Hour, 49 * time.Hour},
+		"still in the future":             {24 * time.Hour, 2 * time.Hour, time.Hour},
+		"clock gets there by itself":      {30 * time.Minute, 0, time.Hour},
+		"not in the future, clock ahead":  {-time.Hour, 24 * time.Hour, 2 * time.Hour},
+		"not in the future, clock behind": {-time.Hour, -24 * time.Hour, 2 * time.Hour},
+	} {
+		now, running := noon, time.Minute
+		c := Clock(func() (time.Time, time.Duration) { return now, running })
+		moment := c.Notice(noon.Add(test.written))
+		now, running = now.Add(time.Hour+test.corrected), running+time.Hour
+		moment = c.Settle(moment)
+		if age := c.Age(moment); age != test.want {
+			t.Errorf("%s: the age is %v, want %v", name, age, test.want)
+		}
+	}
+}
+
+func TestSameTime(t *testing.T) {
+	running := time.Minute
+	c := Clock(func() (time.Time, time.Duration) { running += 100; return noon, running })
+	first, second, later := c.Notice(noon.Add(-time.Hour)), c.Notice(noon.Add(-time.Hour)), c.Notice(noon.Add(-time.Hour+time.Second))
+	if first.After(second) || second.After(first) {
+		t.Error("two moments in the same second differ")
+	}
+	if !later.After(second) || second.After(later) {
+		t.Error("a second makes no difference")
+	}
+}

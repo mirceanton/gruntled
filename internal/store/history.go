@@ -128,6 +128,8 @@ func (h *History) digest(runs *Runs, id runID) (Digest, error) {
 	_, now := h.clock()
 	before, found := h.known[id.name]
 	if found {
+		before.At = h.clock.Settle(before.At)
+		h.known[id.name] = before
 		switch before.Outcome {
 		case IsRunning:
 		case Unknown, NotFinished:

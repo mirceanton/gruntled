@@ -46,7 +46,7 @@ type server struct {
 	history *store.History
 	backlog backlog
 	// pollProblems and cleanupProblems are what was wrong the last time.
-	pollProblems, cleanupProblems known
+	pollProblems, cleanupProblems reported
 	// monitor is what the metrics and the health check know.
 	monitor *monitor
 	// reporting protects the file with the details of the last problem. claiming can be locked while it is held.
@@ -56,8 +56,9 @@ type server struct {
 // Run plans pull requests until ctx is cancelled. Its configuration comes from the environment. What it writes to log
 // can be public, so for an error that is only the reason, and the details go to a file in the work directory.
 //
-// Three things go on at once: polling, so that a plan that is outdated can be cancelled at any time, the work in the
-// queue, and posting results, which can take long when GitHub is slow.
+// These go on at once, so that none has to wait for another: polling, which can cancel a plan that is outdated at any time, the
+// work in the queue, posting results, which can take long when GitHub is slow, deleting old runs, and answering requests for the
+// metrics and the health check.
 func Run(ctx context.Context, log io.Writer) error {
 	config, err := configFromEnv(ctx)
 	if err != nil {
@@ -191,7 +192,7 @@ func (s *server) poll(ctx context.Context) (available bool) {
 			s.queue.Add(queue.Item{Kind: queue.Plan, PR: pr.Number, Commit: pr.Head})
 		}
 	}
-	s.pollProblems.report(s, problems)
+	s.pollProblems.update(s, problems, true)
 	s.backlog.set(waiting)
 	s.queue.KeepPlans(func(item queue.Item) bool {
 		return isCurrent(store.PullRequest{Number: item.PR, Head: item.Commit})

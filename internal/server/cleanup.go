@@ -44,7 +44,7 @@ func (s *server) deleteOldRuns(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case open := <-s.polled:
-			deleted, found := s.history.Prune(ctx, s.config.retention, open)
+			deleted, found, complete := s.history.Prune(ctx, s.config.retention, open)
 			if deleted > 0 {
 				s.log.Info("deleted old runs", "runs", deleted)
 			}
@@ -55,7 +55,7 @@ func (s *server) deleteOldRuns(ctx context.Context) {
 			for _, p := range found {
 				current = append(current, problem{key: p.Key, message: "could not delete all old runs", err: p.Err})
 			}
-			s.cleanupProblems.report(s, current)
+			s.cleanupProblems.update(s, current, complete)
 		}
 	}
 }

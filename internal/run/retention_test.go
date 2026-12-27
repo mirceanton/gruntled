@@ -113,7 +113,7 @@ esac
 	clean := func(want ...string) {
 		t.Helper()
 		before, _ := os.ReadDir(filepath.Join(config.Results, "runs"))
-		deleted, _ := history.Prune(t.Context(), store.Retention{Applies: 90 * day, Others: time.Hour}, store.OpenPullRequests{})
+		deleted, _, _ := history.Prune(t.Context(), store.Retention{Applies: 90 * day, Others: time.Hour}, store.OpenPullRequests{})
 		var gone []string
 		for _, run := range before {
 			if _, err := os.Stat(filepath.Join(config.Results, "runs", run.Name())); os.IsNotExist(err) {

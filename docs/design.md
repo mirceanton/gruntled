@@ -173,7 +173,8 @@ A PR counts as closed here only once the lists of the last 3 polls that worked l
 
 Links are never followed out of the results directory. If `runs` itself is such a link, nothing is deleted, and the log says so after
 the first poll. Files that can't be deleted are tried again after every poll. The log names each of these problems once, and again only
-after it has gone away, whatever happens to the others. All files that can't be deleted are one problem, and so are all runs of another
+after it has gone away, whatever happens to the others. While GitHub or the directory is unavailable, a problem that can't be checked
+doesn't count as gone. All files that can't be deleted are one problem, and so are all runs of another
 version. A damaged plan that keeps a PR from being planned is a problem for each PR.
 The CLI never deletes finished runs.
 
@@ -1031,10 +1032,15 @@ are left out until it does, because zeros would look as if all were well.
   checks have to be added to it once they exist.
 - The times and units come from the results directory, so they survive a restart. A time is 0 if there is none, which is long enough ago
   to raise an alert.
-- One rule keeps every age right if the system's clock is changed, for the times in the metrics and for the periods after which runs are
-  deleted. The server works out how long ago something was when it notices it, and from then on only time that really passes counts. A
+- One rule covers all ages, for the times in the metrics and for the periods after which runs are deleted. They stay right if the
+  system's clock is changed after the server has noticed something. The server works out how long ago something was when it notices it, and from then on only time that really passes counts. A
   time in the metrics is now minus that age. Time during which the machine was suspended doesn't count.
-- Something that is dated in the future when it is noticed counts as having just happened. That is only in memory, so after a restart it
+- Runs that ended in the same second are ordered by their ID, and the newer one counts as the last.
+- If the clock is ahead when the server starts, or when it notices a run, everything looks older than it is, and nothing can detect
+  that. Runs can then be deleted although their period isn't over, apart from those that always stay.
+- Something that is dated in the future when it is noticed counts as having just happened. For a run, the server works out the age
+  again once that time has come, because the clock may have been behind. It never counts as younger than the time since the server
+  noticed it. That is only in memory, so after a restart it
   counts from the restart. This concerns only runs, which are `unknown` if they are more than 5 minutes ahead. A last poll
   that is so far ahead counts as never.
 - If any of a run's files can't be used, its result is `unknown`, even if it says that it failed. The duration and units are missing then,

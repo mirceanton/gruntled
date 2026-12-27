@@ -129,11 +129,16 @@ func FindPlan(root string, pr PullRequest) (*Run, error) {
 	if err != nil {
 		return nil, err
 	}
-	for _, id := range runs.ids {
+	return runs.findPlan(pr)
+}
+
+// findPlan is FindPlan for runs that are already listed.
+func (r *Runs) findPlan(pr PullRequest) (*Run, error) {
+	for _, id := range r.ids {
 		if id.pr != pr.Number || id.kind != result.KindPlan {
 			continue
 		}
-		dir := runs.dir(id)
+		dir := r.dir(id)
 		data, err := os.ReadFile(filepath.Join(dir, "run.json"))
 		if errors.Is(err, fs.ErrNotExist) {
 			continue

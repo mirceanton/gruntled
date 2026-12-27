@@ -49,7 +49,7 @@ func history(root string) *History { return NewHistory(root, at(start)) }
 // clean prunes and joins the problems.
 func (h *History) clean(t *testing.T, keep Retention, open OpenPullRequests) (int, error) {
 	t.Helper()
-	deleted, problems := h.Prune(t.Context(), keep, open)
+	deleted, problems, _ := h.Prune(t.Context(), keep, open)
 	var errs []error
 	for _, p := range problems {
 		errs = append(errs, p.Err)
@@ -116,7 +116,7 @@ func TestLastRunOfEachKindIsKept(t *testing.T) {
 		old(t, root, kind, 200, nil, Failed)
 	}
 	// While this one runs, the last apply is still the one before it.
-	old(t, root, result.KindApply, 100, nil, Running)
+	old(t, root, result.KindApply, 80, nil, Running)
 	prune(t, root, nothingOpen)
 }
 
@@ -412,7 +412,7 @@ func TestEachProblemIsReturned(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(runs, 0o700) })
-	_, problems := history(root).Prune(t.Context(), retention, OpenPullRequests{Known: true, Commits: []PullRequest{*commit(1, "a"), *commit(2, "a")}})
+	_, problems, _ := history(root).Prune(t.Context(), retention, OpenPullRequests{Known: true, Commits: []PullRequest{*commit(1, "a"), *commit(2, "a")}})
 	keys, reasons := make(map[string]bool), make(map[string]int)
 	for _, p := range problems {
 		keys[p.Key] = true
@@ -436,8 +436,105 @@ func TestPruneStopsWhenCancelled(t *testing.T) {
 		cancel()
 		return start, 0
 	}
-	if deleted, _ := h.Prune(ctx, retention, nothingOpen); deleted != 0 || len(h.known) > 1 {
+	if deleted, _, _ := h.Prune(ctx, retention, nothingOpen); deleted != 0 || len(h.known) > 1 {
 		t.Errorf("deleted %d and read %d runs", deleted, len(h.known))
+	}
+}
+
+// Whatever else keeps these runs, nobody would ever hear of them otherwise.
+func TestKeptRunsAreReported(t *testing.T) {
+	const unended, undecided = "saved applies never said how they ended, so they aren't deleted",
+		"saved runs can't be read or are from another version of gruntled, so they aren't deleted"
+	otherVersion := func(t *testing.T, root, id string) {
+		edit(t, root, id, "run.json", func(text string) string { return strings.Replace(text, `"attempt": 1`, `"attempt": "1"`, 1) })
+	}
+	for name, test := range map[string]struct {
+		save func(t *testing.T, h *History, root string)
+		open OpenPullRequests
+		want string
+	}{
+		"the only killed apply": {func(t *testing.T, _ *History, root string) { old(t, root, result.KindApply, 100, nil, Running) }, nothingOpen, unended},
+		"a killed apply within its period": {func(t *testing.T, _ *History, root string) {
+			old(t, root, result.KindApply, 80, nil, Running)
+		}, nothingOpen, ""},
+		"the apply that this server is running": {func(t *testing.T, h *History, root string) {
+			h.SetRunning(old(t, root, result.KindApply, 100, nil, Running))
+		}, nothingOpen, ""},
+		"the run that this server is running, from another version": {func(t *testing.T, h *History, root string) {
+			id := old(t, root, result.KindPlan, 100, nil, Succeeded)
+			otherVersion(t, root, id)
+			h.SetRunning(id)
+		}, nothingOpen, ""},
+		"the only run from another version": {func(t *testing.T, _ *History, root string) {
+			otherVersion(t, root, old(t, root, result.KindDrift, 100, nil, Succeeded))
+		}, nothingOpen, undecided},
+		"while GitHub is away": {func(t *testing.T, _ *History, root string) {
+			otherVersion(t, root, old(t, root, result.KindPlan, 100, commit(1, "a"), Succeeded))
+		}, OpenPullRequests{}, undecided},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			h := history(root)
+			test.save(t, h, root)
+			// The second time, a run that isn't this server's counts as killed.
+			for range 2 {
+				deleted, problems, complete := h.Prune(t.Context(), retention, test.open)
+				var got string
+				for _, p := range problems {
+					got += reason.Of(p.Err)
+				}
+				if deleted != 0 || got != test.want || complete != test.open.Known {
+					t.Errorf("deleted %d, got %q, want %q, complete: %t", deleted, got, test.want, complete)
+				}
+			}
+		})
+	}
+}
+
+// Ages of runs that ended in the same second differ a little, and the older run is read last.
+func TestRunsThatEndTogether(t *testing.T) {
+	root := t.TempDir()
+	run := func(ended time.Duration) string {
+		id := old(t, root, result.KindPlan, 40, nil, Failed)
+		if err := (&Run{ID: id, Dir: filepath.Join(root, "runs", id), record: record{
+			RunID: id, Kind: result.KindPlan, Attempt: 1, StartedAt: start.Add(-40 * day),
+		}}).Finish(Failed, start.Add(-40*day+ended)); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	run(time.Minute)
+	newest := run(time.Minute)
+	var running time.Duration
+	h := NewHistory(root, func() (time.Time, time.Duration) { running += 100; return start, running })
+	if deleted, err := h.clean(t, retention, nothingOpen); deleted != 1 || err != nil || !slices.Equal(names(t, root), []string{newest}) {
+		t.Errorf("deleted %d, %v, left %v, want %s", deleted, err, names(t, root), newest)
+	}
+}
+
+// The clock is a year behind when the server starts. The run looks new until that is corrected.
+func TestPeriodsWhenTheClockIsCorrected(t *testing.T) {
+	root := t.TempDir()
+	for _, days := range []int{0, 40} {
+		at := start.Add(-time.Duration(days) * day)
+		run, err := Start(root, result.KindPlan, "c15c54e", nil, at)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// It ends in the second in which it started, so its time never differs.
+		if err := run.Finish(Failed, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c := &movable{now: start.Add(-365 * day)}
+	h := NewHistory(root, c.clock)
+	if deleted, err := h.clean(t, retention, nothingOpen); deleted != 0 || err != nil {
+		t.Fatalf("deleted %d, %v", deleted, err)
+	}
+	c.pass(10 * time.Minute)
+	c.now = start.Add(time.Minute)
+	if deleted, err := h.clean(t, retention, nothingOpen); deleted != 1 || err != nil {
+		t.Errorf("deleted %d, %v, left %v", deleted, err, names(t, root))
 	}
 }
 
@@ -485,7 +582,7 @@ func TestTheRunThatIsRunningIsKept(t *testing.T) {
 // The clock being set forward by mistake doesn't make runs older.
 func TestPeriodsWhenTheClockIsChanged(t *testing.T) {
 	root := t.TempDir()
-	old(t, root, result.KindPlan, 0, nil, Failed)
+	old(t, root, result.KindPlan, 1, nil, Failed)
 	expiring := old(t, root, result.KindPlan, 20, nil, Failed)
 	c := &movable{now: start}
 	h := NewHistory(root, c.clock)

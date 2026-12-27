@@ -330,6 +330,32 @@ func TestRunsWhenTheClockIsSetBackInTheMetrics(t *testing.T) {
 	})
 }
 
+// Saved times are whole seconds, and ages differ a little each time that they are worked out.
+func TestRunsThatEndTogetherInTheMetrics(t *testing.T) {
+	simulate(t, func(t *testing.T, s *simulation) {
+		calls := 0
+		jittery := func() (time.Time, time.Duration) {
+			calls++
+			return time.Now(), time.Since(s.start) + time.Duration(calls)
+		}
+		s.history = store.NewHistory(s.config.run.Results, jittery)
+		now := time.Now()
+		for i, status := range []result.Status{result.NoChanges, result.Failed} {
+			run, err := store.Start(s.config.run.Results, result.KindPlan, "c15c54e", nil, now.Add(time.Duration(i)*time.Second))
+			if err != nil {
+				t.Fatal(err)
+			}
+			saved := map[result.Status]store.Status{result.NoChanges: store.Succeeded, result.Failed: store.Failed}[status]
+			if err := errors.Join(run.SaveResults(nil, result.Summarise(run.ID, result.KindPlan, 0, "c15c54e", terragrunt.Versions{},
+				[]result.Unit{{Name: "a", Status: status}})), run.Finish(saved, now.Add(time.Minute))); err != nil {
+				t.Fatal(err)
+			}
+		}
+		time.Sleep(time.Hour)
+		s.expectSeries(t, map[string]string{units("failed"): "1", units("no_changes"): "0", duration: "59"})
+	})
+}
+
 // The lock proves that nothing runs it, so nobody has to wait until another run starts.
 func TestKilledRunInTheMetrics(t *testing.T) {
 	simulate(t, func(t *testing.T, s *simulation) {
@@ -469,6 +495,63 @@ func TestUnchangedProblemIsReportedOnce(t *testing.T) {
 		sleep(5 * time.Minute)
 		count(2)
 	})
+}
+
+// A poll or a cleanup that can't check everything doesn't mean that a problem went away.
+func TestProblemIsNotRepeatedAfterAnOutage(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can delete anything")
+	}
+	for _, outage := range []string{"GitHub", "results"} {
+		simulate(t, func(t *testing.T, s *simulation) {
+			var log bytes.Buffer
+			s.log = slog.New(slog.NewTextHandler(&log, nil))
+			commit := strings.Repeat("a", 40)
+			s.old(t, 40, 1, commit)
+			expired := s.old(t, 41, 1, commit)
+			runs := filepath.Join(s.config.run.Results, "runs")
+			problem, usual := "some files in GRUNTLED_RESULTS_DIR can't be deleted", os.FileMode(0o500)
+			if outage == "results" {
+				// A directory that can't be read also has files that can't be deleted, so this needs another problem.
+				problem, usual = "saved runs can't be read or are from another version of gruntled, so they aren't deleted", 0o700
+				if err := os.WriteFile(filepath.Join(runs, expired, "run.json"), []byte(`{"attempt": "1"}`), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			chmod := func(mode os.FileMode) {
+				if err := os.Chmod(runs, mode); err != nil {
+					t.Error(err)
+				}
+			}
+			chmod(usual)
+			t.Cleanup(func() { chmod(0o700) })
+			polls := 0
+			s.list = func() error {
+				polls++
+				away := polls > 10 && polls <= 15
+				if outage == "results" {
+					chmod(map[bool]os.FileMode{true: 0, false: usual}[away])
+				} else if away {
+					return forge.ErrUnavailable
+				}
+				return nil
+			}
+			s.runFor(t, 5*time.Hour)
+			sleep(5*time.Hour - time.Minute)
+			if polls < 25 {
+				t.Fatalf("only %d polls", polls)
+			}
+			want := map[string]int{problem: 1}
+			if outage == "results" {
+				want["GRUNTLED_RESULTS_DIR can't be read"] = 1
+			}
+			for text, times := range want {
+				if n := strings.Count(log.String(), text); n != times {
+					t.Errorf("%s: %q was reported %d times, want %d:\n%s", outage, text, n, times, &log)
+				}
+			}
+		})
+	}
 }
 
 // Closing it and opening it again is new to whoever reads the log.

@@ -447,7 +447,7 @@ func TestRunningApplyIsNotCleanedUp(t *testing.T) {
 	history := store.NewHistory(run.results, func() (time.Time, time.Duration) { return time.Now().Add(later), later })
 	clean := func() int {
 		t.Helper()
-		deleted, _ := history.Prune(t.Context(), store.Retention{Applies: 90 * day, Others: day}, store.OpenPullRequests{})
+		deleted, _, _ := history.Prune(t.Context(), store.Retention{Applies: 90 * day, Others: day}, store.OpenPullRequests{})
 		return deleted
 	}
 	// It is newer, so it is the last one that isn't finished.

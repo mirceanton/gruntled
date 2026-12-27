@@ -75,28 +75,29 @@ const (
 //   - every run of a pull request, if nobody knows which ones are open
 //
 // It needs no free space, and never deletes anything behind a link. After a problem, it still deletes what it can, and it
-// returns the problem each time. If ctx is cancelled, it stops soon, and the problems aren't complete.
-func (h *History) Prune(ctx context.Context, keep Retention, open OpenPullRequests) (deleted int, found []Problem) {
+// returns the problem each time. complete is false if it couldn't check everything, so that there may be more problems than it
+// found. If ctx is cancelled, it stops soon.
+func (h *History) Prune(ctx context.Context, keep Retention, open OpenPullRequests) (deleted int, found []Problem, complete bool) {
 	var problems problems
 	if keep.Applies <= 0 || keep.Others <= 0 {
 		problems.add("the periods for keeping runs aren't set", errors.New("a period is missing"))
-		return 0, problems.list
+		return 0, problems.list, false
 	}
 	root, err := os.OpenRoot(h.root)
 	if errors.Is(err, fs.ErrNotExist) {
-		return 0, nil
+		return 0, nil, true
 	}
 	if err != nil {
 		problems.add(cannotRead, err)
-		return 0, problems.list
+		return 0, problems.list, false
 	}
 	defer func() { _ = root.Close() }()
 	// This fails if it is a link out of the results directory.
 	if _, err := root.Stat("runs"); errors.Is(err, fs.ErrNotExist) {
-		return 0, nil
+		return 0, nil, true
 	} else if err != nil {
 		problems.add("runs in GRUNTLED_RESULTS_DIR can't be used, or links to another place", err)
-		return 0, problems.list
+		return 0, problems.list, false
 	}
 	if err := deleteLeftovers(root); err != nil {
 		problems.add(cannotDelete, err)
@@ -104,9 +105,10 @@ func (h *History) Prune(ctx context.Context, keep Retention, open OpenPullReques
 	runs, err := h.open()
 	if err != nil {
 		problems.add(cannotRead, err)
-		return 0, problems.list
+		return 0, problems.list, false
 	}
-	for _, id := range h.expired(ctx, runs, keep, open, &problems) {
+	expired, complete := h.expired(ctx, runs, keep, open, &problems)
+	for _, id := range expired {
 		if ctx.Err() != nil {
 			break
 		}
@@ -122,36 +124,42 @@ func (h *History) Prune(ctx context.Context, keep Retention, open OpenPullReques
 		}
 		deleted++
 	}
-	return deleted, problems.list
+	return deleted, problems.list, complete && ctx.Err() == nil
 }
 
-// expired returns the IDs of the runs that can be deleted, or none if ctx is cancelled.
-func (h *History) expired(ctx context.Context, runs *Runs, keep Retention, open OpenPullRequests, problems *problems) (expired []string) {
+// expired returns the IDs of the runs that can be deleted, or none if ctx is cancelled. complete is false if it couldn't check
+// every run.
+func (h *History) expired(ctx context.Context, runs *Runs, keep Retention, open OpenPullRequests, problems *problems) (expired []string, complete bool) {
 	type group struct {
 		kind    result.Kind
 		outcome Outcome
 	}
-	wanted := make(map[string]bool)
+	// Runs of pull requests can't be deleted while nobody knows which ones are open, so nothing says whether that would work.
+	complete = open.Known
+	wanted, own := make(map[string]bool), make(map[string]bool)
 	last := make(map[group]Digest)
 	digests := make(map[string]Digest)
 	ofPR := make(map[int][]string)
 	for _, id := range runs.ids {
 		if ctx.Err() != nil {
-			return nil
+			return nil, false
 		}
 		if id.pr != 0 {
 			ofPR[id.pr] = append(ofPR[id.pr], id.name)
 		}
+		// This comes before reading, because the run may end meanwhile.
+		own[id.name] = h.isRunning(id.name)
 		digest, err := h.digest(runs, id)
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
 		if err != nil {
 			problems.add("a saved run can't be read, so it isn't deleted", fmt.Errorf("%s: %w", id.name, err))
+			complete = false
 			continue
 		}
 		digests[id.name] = digest
-		if digest.Outcome == IsRunning || h.isRunning(id.name) {
+		if digest.Outcome == IsRunning || own[id.name] {
 			wanted[id.name] = true
 		}
 		// The UI goes by the ID, and the metrics by the age. Both are the same unless the clock was set back.
@@ -168,13 +176,13 @@ func (h *History) expired(ctx context.Context, runs *Runs, keep Retention, open 
 	for _, pr := range open.Commits {
 		names := ofPR[pr.Number]
 		if ctx.Err() != nil {
-			return nil
+			return nil, false
 		}
 		if len(names) == 0 {
 			continue
 		}
 		wanted[names[0]] = true
-		plan, err := FindPlan(h.root, pr)
+		plan, err := runs.findPlan(pr)
 		switch {
 		case err != nil:
 			problems.addKey(fmt.Sprintf("pull request %d: %v", pr.Number, err),
@@ -188,21 +196,21 @@ func (h *History) expired(ctx context.Context, runs *Runs, keep Retention, open 
 	}
 	for _, id := range runs.ids {
 		digest, known := digests[id.name]
-		if !known || wanted[id.name] || h.clock.Age(digest.At) <= keep.of(id.kind) || id.pr != 0 && !open.Known {
+		if !known || own[id.name] || h.clock.Age(digest.At) <= keep.of(id.kind) {
 			continue
 		}
-		if digest.undecided != "" {
+		// These are problems whether or not something else keeps the run as well.
+		switch {
+		case digest.undecided != "":
 			problems.add("saved runs can't be read or are from another version of gruntled, so they aren't deleted",
 				fmt.Errorf("%s: %s", id.name, digest.undecided))
-			continue
-		}
-		if digest.unended && id.kind == result.KindApply {
+		case digest.unended && id.kind == result.KindApply:
 			problems.add("saved applies never said how they ended, so they aren't deleted", errors.New(id.name))
-			continue
+		case !wanted[id.name] && (id.pr == 0 || open.Known):
+			expired = append(expired, id.name)
 		}
-		expired = append(expired, id.name)
 	}
-	return expired
+	return expired, complete
 }
 
 // deleteLeftovers deletes what a killed process left behind, and what couldn't be deleted before. Another process could still

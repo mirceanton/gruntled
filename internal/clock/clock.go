@@ -1,7 +1,8 @@
 // Package clock tells how long ago something was, even if the system's clock is changed in between.
 //
 // There is one rule for all times: when something is noticed, its age is worked out once, and from then on only time that
-// really passes adds to it. Something that is dated in the future when it is noticed has just happened.
+// really passes adds to it. Something that is dated in the future when it is noticed has just happened. Its age can be worked
+// out again once the clock has got there, see Settle.
 package clock
 
 import "time"
@@ -26,6 +27,8 @@ type Moment struct {
 	// at is when it was in the time that the process has been running. It is negative if it was before that.
 	at    time.Duration
 	known bool
+	// future is true if it was dated in the future when it was noticed.
+	future bool
 }
 
 // Written returns the time that was noted, which can be wrong.
@@ -34,8 +37,14 @@ func (m Moment) Written() time.Time { return m.written }
 // Known is false if it never happened.
 func (m Moment) Known() bool { return m.known }
 
-// After reports whether a moment came after another one, whatever was noted for them.
-func (m Moment) After(other Moment) bool { return m.known && (!other.known || m.at > other.at) }
+// sameTime is how close two moments must be to count as one. Times are noted in whole seconds, and working out the ages of
+// two equal ones gives slightly different results.
+const sameTime = time.Second / 2
+
+// After reports whether a moment came after another one, whatever was noted for them. If they are at the same time, neither did.
+func (m Moment) After(other Moment) bool {
+	return m.known && (!other.known || m.at-other.at > sameTime)
+}
 
 // Now returns what the system says.
 func (c Clock) Now() time.Time {
@@ -46,7 +55,17 @@ func (c Clock) Now() time.Time {
 // Notice returns the moment for a time that was noted somewhere.
 func (c Clock) Notice(written time.Time) Moment {
 	now, running := c()
-	return Moment{written, running - max(0, now.Sub(written)), true}
+	return Moment{written, running - max(0, now.Sub(written)), true, written.After(now)}
+}
+
+// Settle works out the age of a moment again if it was in the future and isn't any more, because the clock may have been
+// behind when it was noticed. It is never less than the time that has passed since then.
+func (c Clock) Settle(m Moment) Moment {
+	now, running := c()
+	if m.future && !m.written.After(now) {
+		m.at, m.future = min(m.at, running-now.Sub(m.written)), false
+	}
+	return m
 }
 
 // Age returns how long ago a moment was.
