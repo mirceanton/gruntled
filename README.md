@@ -308,6 +308,8 @@ Then open <http://localhost:8080>. With the binary, run `gruntled ui`, which lis
 - Behind a reverse proxy, set `GRUNTLED_PUBLIC_URL` to the URL that readers open, such as `https://gruntled.example.com`, and
   let the proxy pass on the `Host` header. Under any other name than that, `localhost` or an IP address, the UI refuses to
   answer, because a website could otherwise read it through your browser.
+- The URL can have a path, such as `https://gruntled.example.com/my-repo`, so that the UIs of several repos can share a host. Let
+  the proxy pass the path on unchanged. Set the same URL for `serve`, which uses it for links.
 - `GRUNTLED_UI_ADDRESS` changes where it listens, and `TZ`, such as `Europe/Bucharest`, the time zone it shows.
 - `/healthz` is for health checks. In Docker, add `--health-cmd "gruntled health ui"`.
 

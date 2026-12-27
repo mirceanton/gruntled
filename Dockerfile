@@ -32,7 +32,8 @@ RUN go test -c -tags level1,level2,level3 -o /out/level3.test ./test/level1
 
 FROM alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS gruntled
 # Alpine removes old packages from its repository, so git is pinned to a minor version.
-RUN apk add --no-cache 'git=~2.56'
+# Some providers, such as 1Password's, are built for glibc. gcompat lets them run here.
+RUN apk add --no-cache gcompat 'git=~2.56'
 COPY --from=tofu /usr/local/bin/tofu /usr/local/bin/tofu
 COPY --from=terragrunt /usr/local/bin/terragrunt /usr/local/bin/terragrunt
 COPY --from=build /out/gruntled /usr/local/bin/gruntled

@@ -730,3 +730,61 @@ func TestRunsDeletedWhileReading(t *testing.T) {
 		})
 	}
 }
+
+func TestRepoLink(t *testing.T) {
+	r := newResults(t)
+	r.serverStatus(t, now, nil)
+	if page := r.get(t, "/", 200); !strings.Contains(page, `<a href="https://github.com/mirceanton/mikrotik-terraform" `) {
+		t.Error("the header doesn't link to the repo")
+	}
+	r.serverStatus(t, now, nil, "repo", "owner/name/../../other")
+	if page := r.get(t, "/", 200); strings.Contains(page, "https://github.com/") {
+		t.Error("the header links to something that isn't a repo")
+	}
+}
+
+// Several UIs can share a host, so none of the links may leave the path.
+func TestUnderAPath(t *testing.T) {
+	for _, slash := range []string{"", "/"} {
+		r := newResults(t)
+		id := r.save(t, savedRun{kind: "apply", status: "failed", commit: "7be10d2", start: at(26, 10, 0), units: []unit{{name: "app", status: "failed", err: "Error: no"}}})
+		r.serverStatus(t, now, nil)
+		handler, err := ui.New(ui.Config{Results: r.dir, PublicURL: "https://gruntled.example.invalid/some/my-repo" + slash,
+			Now: func() time.Time { return now }}, slog.New(slog.DiscardHandler))
+		if err != nil {
+			t.Fatal(err)
+		}
+		links := 0
+		for target, code := range map[string]int{"/": 200, "/runs": 200, "/runs/" + id: 200, "/nothing": 404} {
+			w := request(handler, http.MethodGet, "/some/my-repo"+target)
+			if w.Code != code {
+				t.Errorf("%s: got %d", target, w.Code)
+			}
+			for _, match := range regexp.MustCompile(`(?:src|href|action)="(/[^"]*)"`).FindAllStringSubmatch(w.Body.String(), -1) {
+				links++
+				if !strings.HasPrefix(match[1], "/some/my-repo/") {
+					t.Errorf("%s: %s leaves the path", target, match[1])
+				} else if w := request(handler, http.MethodGet, match[1]); w.Code != 200 {
+					t.Errorf("%s: %s: got %d", target, match[1], w.Code)
+				}
+			}
+		}
+		if links < 20 {
+			t.Errorf("found only %d links", links)
+		}
+		for target, want := range map[string]string{
+			"/some/my-repo":            "/some/my-repo/",
+			"/some/my-repo//runs":      "/some/my-repo/runs",
+			"/some/my-repo/../../runs": "/runs",
+		} {
+			if w := request(handler, http.MethodGet, target); w.Code/100 != 3 || w.Header().Get("Location") != want {
+				t.Errorf("%s: got %d to %q", target, w.Code, w.Header().Get("Location"))
+			}
+		}
+		for target, code := range map[string]int{"/healthz": 200, "/": 404, "/runs": 404, "/runs/" + id: 404, "/some/my-repository/": 404} {
+			if w := request(handler, http.MethodGet, target); w.Code != code {
+				t.Errorf("%s: got %d", target, w.Code)
+			}
+		}
+	}
+}

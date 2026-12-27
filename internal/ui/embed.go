@@ -19,8 +19,10 @@ import (
 //go:embed templates assets icons
 var files embed.FS
 
+// pages are for a UI without a path. New replaces link for its own.
 var pages = template.Must(template.New("").Funcs(template.FuncMap{
 	"icon": icon,
+	"link": func(path string) string { return path },
 	"when": func(m *moment) string { return m.short() },
 }).ParseFS(files, "templates/*.html"))
 
