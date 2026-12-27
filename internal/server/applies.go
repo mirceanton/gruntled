@@ -7,6 +7,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"sync"
 	"time"
 
@@ -16,7 +18,7 @@ import (
 )
 
 // appliedFile is in the state directory. It says what was applied last and what is left to do.
-const appliedFile = "last-applied.json"
+const appliedFile = run.AppliedFile
 
 // applied is the content of appliedFile. All of its parts can be compared.
 type applied struct {
@@ -49,11 +51,21 @@ type applyAttempts struct {
 	// count, unless it had started to plan.
 	Count   int  `json:"count"`
 	Running bool `json:"running,omitempty"`
+	// Applying means that something may have been applied since the attempt began. gruntled unblock doesn't change it. So if the
+	// server is killed, the next one knows that a state may be lost, even if there is no block any more.
+	Applying bool `json:"applying,omitempty"`
 	// GaveUp means that this commit isn't applied again. Only another one is.
 	GaveUp bool `json:"gave_up,omitempty"`
 	// Blocked means that a run says that applies are blocked. The commit is applied once they aren't any more.
 	Blocked bool `json:"blocked,omitempty"`
 	waiting
+}
+
+// takeBack makes an attempt that is running one that never was.
+func (k *applyAttempts) takeBack() {
+	if k.Running {
+		k.Count, k.Running, k.Applying = k.Count-1, false, false
+	}
 }
 
 // firstDriftCheck is the one that a server does instead of an apply when it doesn't know what was applied last.
@@ -81,6 +93,8 @@ type applies struct {
 	unread error
 	// unsaved means that the file lacks something that is in saved.
 	unsaved bool
+	// runs are applies of which something couldn't be saved.
+	runs []*store.Run
 }
 
 func newApplies(stateDir string, retry run.Retry, shortest time.Duration) *applies {
@@ -91,9 +105,10 @@ func newApplies(stateDir string, retry run.Retry, shortest time.Duration) *appli
 var errDamaged = errors.New("the file is damaged or from another version of gruntled")
 
 // load reads what an earlier server saved, unless that was done before. If the file is damaged, it is renamed and forgotten,
-// and the error is errDamaged. After any other error, nothing is known and the next call tries again. crashed is the commit
-// that an earlier server was applying when it stopped. blocked reports whether applies are blocked now.
-func (a *applies) load(blocked func() bool) (crashed string, err error) {
+// and the error is errDamaged. After any other error, nothing is known and the next call tries again, unless there is a crashed
+// commit. That is the one that an earlier server was applying when it stopped, and then the error only says that this couldn't be
+// saved. mayBeLost reports whether anything says now that a state may be lost.
+func (a *applies) load(mayBeLost func() bool) (crashed string, err error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.unread == nil {
@@ -129,8 +144,9 @@ func (a *applies) load(blocked func() bool) (crashed string, err error) {
 		crashed = attempts.Head
 		// Nobody knows how far it came.
 		a.saved.Partial, a.saved.Drift = true, firstDriftCheck{}
-		// If a state may be lost, this commit must not be applied again, not even after gruntled unblock.
-		a.end(attempts, blocked())
+		// If a state may be lost, this commit must not be applied again, not even after gruntled unblock. The operator can have
+		// run that before this server started, so a missing block proves nothing.
+		a.end(attempts, attempts.Applying || mayBeLost())
 	}
 	if drift := &a.saved.Drift; drift.Running {
 		drift.Running, drift.Crashes = false, drift.Crashes+1
@@ -140,9 +156,16 @@ func (a *applies) load(blocked func() bool) (crashed string, err error) {
 	return crashed, a.save()
 }
 
+// loaded reports whether load has worked, so that anything can be applied.
+func (a *applies) loaded() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.unread == nil
+}
+
 // end ends an attempt that counts.
 func (a *applies) end(attempts *applyAttempts, final bool) {
-	attempts.Running = false
+	attempts.Running, attempts.Applying = false, false
 	attempts.GaveUp = final || attempts.Count >= a.retry.Attempts
 	attempts.waiting = waiting{}
 	if !attempts.GaveUp {
@@ -246,7 +269,7 @@ func (a *applies) updateAttempts(head string, change func(*applied, *applyAttemp
 // begin records that an attempt starts, and returns its number. After an error it must not start.
 func (a *applies) begin(head string) (number int, err error) {
 	err = a.updateAttempts(head, func(_ *applied, attempts *applyAttempts) {
-		attempts.Count, attempts.Running, attempts.Blocked = attempts.Count+1, true, false
+		attempts.Count, attempts.Running, attempts.Applying, attempts.Blocked = attempts.Count+1, true, false, false
 		number = attempts.Count
 	})
 	if err != nil {
@@ -255,27 +278,24 @@ func (a *applies) begin(head string) (number int, err error) {
 	return number, err
 }
 
-// started records that something may be applied from now on.
-func (a *applies) started() error {
-	// What a drift check would find now says nothing about the commit that was applied last.
-	return a.update(func(known *applied) { known.Partial, known.Drift = true, firstDriftCheck{} })
+// started records that something may be applied from now on. After an error, nothing may be.
+func (a *applies) started(head string) error {
+	return a.updateAttempts(head, func(known *applied, attempts *applyAttempts) {
+		attempts.Applying = true
+		// What a drift check would find now says nothing about the commit that was applied last.
+		known.Partial, known.Drift = true, firstDriftCheck{}
+	})
 }
 
 // cancel forgets the attempt that is running, for example because the server stops.
 func (a *applies) cancel(head string) error {
-	return a.updateAttempts(head, func(_ *applied, attempts *applyAttempts) {
-		if attempts.Running {
-			attempts.Count, attempts.Running = attempts.Count-1, false
-		}
-	})
+	return a.updateAttempts(head, func(_ *applied, attempts *applyAttempts) { attempts.takeBack() })
 }
 
 // postpone is cancel for an attempt that has to wait before it is repeated.
 func (a *applies) postpone(head string) error {
 	return a.updateAttempts(head, func(_ *applied, attempts *applyAttempts) {
-		if attempts.Running {
-			attempts.Count, attempts.Running = attempts.Count-1, false
-		}
+		attempts.takeBack()
 		attempts.postpone(a.shortest)
 	})
 }
@@ -288,9 +308,7 @@ func (a *applies) fail(head string, final bool) error {
 // block records that a run says that applies are blocked. That isn't an attempt.
 func (a *applies) block(head string) error {
 	return a.updateAttempts(head, func(_ *applied, attempts *applyAttempts) {
-		if attempts.Running {
-			attempts.Count, attempts.Running = attempts.Count-1, false
-		}
+		attempts.takeBack()
 		attempts.Blocked = true
 		// This only matters if nothing but an apply can see that applies are blocked.
 		attempts.postpone(a.shortest)
@@ -308,6 +326,39 @@ func (a *applies) skip(head, settings string) error {
 // succeed records what was applied.
 func (a *applies) succeed(head, id string) error {
 	return a.update(func(known *applied) { *known = applied{Commit: head, Run: id} })
+}
+
+// keep remembers an apply of which something couldn't be saved.
+func (a *applies) keep(run *store.Run) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.runs = append(a.runs, run)
+}
+
+// saveRest tries again to save whatever couldn't be saved. stateErr is about what a restart would forget, and runErr about the
+// results of applies.
+func (a *applies) saveRest() (stateErr, runErr error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.unsaved {
+		stateErr = a.save()
+	}
+	a.runs = slices.DeleteFunc(a.runs, func(run *store.Run) bool {
+		err := run.SaveRest()
+		runErr = errors.Join(runErr, err)
+		return err == nil
+	})
+	return stateErr, runErr
+}
+
+// markPosted marks a run as posted, unless what was posted is outdated because more of the run could be saved meanwhile.
+func (a *applies) markPosted(run *store.Run, posted result.PublicSummary) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if now, err := run.Summary(); err != nil || !reflect.DeepEqual(now, posted) {
+		return err
+	}
+	return run.MarkPosted(time.Now())
 }
 
 // save replaces the file. It needs a.mu to be held.

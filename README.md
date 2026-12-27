@@ -165,8 +165,14 @@ When OpenTofu can't save a state, for example because the storage fails during a
 `errored.tfstate`. The run's private log and the private error text of the unit say where that is. Another apply would create the
 same resources a second time, so `gruntled apply` refuses to start.
 
-First make sure that the storage works again and that nobody else is applying. Then, for each file, run this in the unit's directory,
-with the same environment as the apply:
+First make sure that the storage works again and that nobody else is applying. You need the same environment as the apply. A shell in the
+server's container doesn't have it, so open one with `docker exec -it <container> sh` and load the secrets there:
+
+```sh
+for secret in "${GRUNTLED_SECRETS_DIR:-/secrets}"/terragrunt/*; do export "${secret##*/}=$(cat "$secret")"; done
+```
+
+Then, for each file, run this in the unit's directory:
 
 ```sh
 file=<absolute path of the errored.tfstate>
@@ -225,6 +231,9 @@ the pull request. An empty file in a directory called `not-kept` stands for file
 **If nothing printed a state either,** something killed OpenTofu or `gruntled`, or OpenTofu couldn't create the file although it says that
 it did. Compare the real resources with the stored state,
 and import or delete what is missing there. Then run `gruntled unblock`.
+
+**A server doesn't apply the commit that lost the state again,** not even after `gruntled unblock`. Look at the result, then push a new commit.
+It can be empty, and everything that is left is applied with it. A commit that was only held back by the block is applied without that.
 
 `gruntled unblock` refuses as long as there is an `errored.tfstate` or a `.stderr` file with a printed state, or with a part of one. On a terminal, it
 lists those that are left. In a container of the server, run it with `docker exec <container> gruntled unblock`.
@@ -311,6 +320,14 @@ Nothing in the UI can change anything. The pages also work without JavaScript.
   - At its first start, or if its volume was lost, it applies nothing and checks for drift. From then on it applies each push that
     changes infrastructure files, and shows the result as the check `gruntled apply` on the commit. Then it plans the open pull requests again.
   - A failed apply is tried again, as described [above](#applying). A newer push replaces it.
+  - One that takes longer than `GRUNTLED_RUN_TIMEOUT` (`30m`) is stopped and not tried again, because it would only take as long again. So
+    set the limit higher than your longest apply. It covers the plan before the apply too.
+  - An apply during which the server was killed isn't tried again either, because a state may be lost. The log says so. Push a new commit.
+  - Going back to an older commit counts as a new push, even if that commit was applied or given up before.
+  - Changing `GRUNTLED_BRANCH` applies the new branch at once if its infrastructure files differ from what was applied last.
+  - As long as the server can't apply at all, for example because a secret is missing or a volume is full, the commit gets no check. Only the
+    log says why. The apply starts once that is solved.
+  - Results that can't be posted are posted later, but only for the newest 20 applies. So after a long outage a check can be missing.
   - After a state that may not have been saved, nothing is applied until you have
     [recovered it](#recovering-a-state) in the server's container and run `gruntled unblock` there. The commit that lost the state
     isn't applied again, only the next one. The UI shows the block, and the metric `gruntled_apply_blocked` is 1.

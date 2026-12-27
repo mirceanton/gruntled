@@ -7,11 +7,15 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
+	"github.com/mirceanton/gruntled/internal/block"
 	"github.com/mirceanton/gruntled/internal/disk"
 	"github.com/mirceanton/gruntled/internal/reason"
+	"github.com/mirceanton/gruntled/internal/run"
+	"github.com/mirceanton/gruntled/internal/store"
 	"github.com/mirceanton/gruntled/internal/terragrunt"
 )
 
@@ -75,13 +79,7 @@ func (s *server) cleanUp(ctx context.Context) error {
 	}
 	limited, stop := context.WithTimeout(ctx, s.config.runTimeout)
 	defer stop()
-	// This comes first, because moving a state can need a little space.
-	var err error
-	if free, freeErr := disk.Free(s.config.workDir); s.ranOut || freeErr == nil && free < disk.Low {
-		// It holds the commits of every pull request that was fetched, and only the branch has to be fetched again.
-		err = disk.RemoveAll(limited, s.clone(), nil)
-	}
-	err = errors.Join(err, s.cleanScratch(limited), s.deleteCheckouts(limited))
+	err := s.deletePlans(limited)
 	switch applyErr := s.deleteApply(limited); {
 	case errors.Is(applyErr, errUnsavedApply):
 		// Something killed the server before it could record this.
@@ -99,6 +97,20 @@ func (s *server) cleanUp(ctx context.Context) error {
 	return reason.Wrap("what earlier plans left can't be deleted", err)
 }
 
+// deletePlans is the part of cleanUp that touches no checkout of an apply, so an apply can call it before it has saved its end.
+func (s *server) deletePlans(ctx context.Context) error {
+	if s.config.claim() != nil {
+		return nil
+	}
+	// This comes first, because moving a state can need a little space.
+	var err error
+	if free, freeErr := disk.Free(s.config.workDir); s.ranOut || freeErr == nil && free < disk.Low {
+		// It holds the commits of every pull request that was fetched, and only the branch has to be fetched again.
+		err = disk.RemoveAll(ctx, s.clone(), nil)
+	}
+	return errors.Join(err, s.cleanScratch(ctx), s.deleteCheckouts(ctx))
+}
+
 // freeSpace cleans up at the end of an attempt if a volume ran out of space during it. Until then, not even the end of the
 // attempt can be saved.
 func (s *server) freeSpace(ctx context.Context, space *spaceWatch) {
@@ -113,7 +125,8 @@ func (s *server) freeSpace(ctx context.Context, space *spaceWatch) {
 }
 
 // cleanScratch deletes what a killed server left in scratch, unless that is in memory. Others can use the same directory, so
-// it deletes only what belongs to one of this server's runs, and nothing of an apply, whose log can have the only copy of a state.
+// it deletes only what belongs to one of this server's runs. The log of an apply stays, because it can have the only copy of a
+// state. The rest of it goes: plan JSON has secrets in plain text.
 func (s *server) cleanScratch(ctx context.Context) error {
 	left, err := filepath.Glob(filepath.Join(s.config.run.Scratch, "*-plan-pr*"))
 	checks, _ := filepath.Glob(filepath.Join(s.config.run.Scratch, "*-drift*"))
@@ -121,6 +134,31 @@ func (s *server) cleanScratch(ctx context.Context) error {
 	for _, dir := range left {
 		if _, statErr := os.Lstat(filepath.Join(s.config.run.Results, "runs", filepath.Base(dir), "run.json")); statErr == nil {
 			err = errors.Join(err, disk.RemoveAll(ctx, dir, nil))
+		}
+	}
+	applies, _ := filepath.Glob(filepath.Join(s.config.run.Scratch, "*-apply*"))
+	if len(applies) == 0 {
+		return err
+	}
+	if blocks, listErr := block.List(s.config.stateDir); listErr != nil || slices.ContainsFunc(blocks, func(b block.Block) bool { return b.Running }) {
+		// Something that outlived the server may still need them.
+		return err
+	}
+	runs, openErr := store.OpenRuns(s.config.run.Results, time.Now)
+	if openErr != nil {
+		return err
+	}
+	for _, dir := range applies {
+		// gruntled apply records no head, and can be running.
+		if saved, getErr := runs.Get(filepath.Base(dir)); getErr != nil || saved.Head == "" {
+			continue
+		}
+		entries, readErr := os.ReadDir(dir)
+		err = errors.Join(err, readErr)
+		for _, entry := range entries {
+			if entry.Name() != run.ApplyLog {
+				err = errors.Join(err, disk.RemoveAll(ctx, filepath.Join(dir, entry.Name()), nil))
+			}
 		}
 	}
 	return err

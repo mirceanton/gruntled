@@ -60,14 +60,22 @@ type Config struct {
 	// LastAttempt means that a plan isn't tried again, so what Excuse returns doesn't delete it. The run then says that
 	// gruntled gave up. It doesn't matter for other kinds of run.
 	LastAttempt bool
-	// LeftState is called when a plan has left an unsaved state, or may have. Nothing reads the checkout any more, so it can make
-	// space for the log and the rest of the run. It can be nil.
-	LeftState func()
+	// MakeSpace is called before something is saved that must not be lost: when a plan has left an unsaved state, or may have, and
+	// at the end of every apply. Terragrunt has ended then, so it can delete files, but not the checkout of an apply. It can be nil.
+	MakeSpace func()
+	// Unsaved is given an apply of which something couldn't be saved. It can call SaveRest later. It can be nil.
+	Unsaved func(*store.Run)
 	// Started is told the ID of the run as soon as it is on disk. It can be nil.
 	Started func(id string)
-	// Applying is called when the plan is done and an apply is about to start. It can be nil.
-	Applying func()
+	// Applying is called when the plan is done and an apply is about to start. After an error, nothing is applied. It can be nil.
+	Applying func() error
 }
+
+// ApplyLog is the log of an apply in its scratch directory, until that is saved with the run.
+const ApplyLog = "log.txt"
+
+// AppliedFile is where a server that applies keeps what it has applied, in the state directory.
+const AppliedFile = "last-applied.json"
 
 // start records a new run.
 func start(ctx context.Context, config *Config, kind result.Kind) (*store.Run, error) {
@@ -190,6 +198,13 @@ func Execute(ctx context.Context, config Config, kind result.Kind) (*Outcome, er
 	saved, err := start(ctx, &config, kind)
 	if err != nil {
 		return nil, err
+	}
+	if kind == result.KindApply && config.Unsaved != nil {
+		defer func() {
+			if saved.Unsaved() {
+				config.Unsaved(saved)
+			}
+		}()
 	}
 
 	done, tools, err := runUnits(ctx, config, kind, saved)
@@ -323,12 +338,17 @@ func runUnits(ctx context.Context, config Config, kind result.Kind, saved *store
 	}
 	defer func() { err = errors.Join(err, unusable(scratchSetting, os.RemoveAll(scratch))) }()
 
+	makeSpace := func() {
+		if config.MakeSpace != nil {
+			config.MakeSpace()
+		}
+	}
 	// An apply can print a state that isn't saved anywhere else, so its log is never cut.
 	var log io.Writer
 	var short shortLog
 	var file *os.File
 	if log = &short; kind == result.KindApply {
-		if file, err = os.Create(filepath.Join(scratch, "log.txt")); err != nil {
+		if file, err = os.Create(filepath.Join(scratch, ApplyLog)); err != nil {
 			return done, tools, noScratch(err)
 		}
 		defer func() { err = errors.Join(err, unusable(scratchSetting, file.Close())) }()
@@ -340,6 +360,10 @@ func runUnits(ctx context.Context, config Config, kind result.Kind, saved *store
 		}
 		if err != nil {
 			fmt.Fprintln(log, err)
+		}
+		if kind == result.KindApply {
+			// Whatever it was that filled the volume, the end of an apply must be saved.
+			makeSpace()
 		}
 		text, cut := short.text()
 		var readErr error
@@ -379,9 +403,7 @@ func runUnits(ctx context.Context, config Config, kind result.Kind, saved *store
 		err = errors.Join(err, terragrunt.ErrUnsavedByHook)
 	}
 	if errors.Is(err, terragrunt.ErrUnsavedByHook) {
-		if config.LeftState != nil {
-			config.LeftState()
-		}
+		makeSpace()
 		// The next apply mustn't rely on finding a file, or on being able to search for it.
 		problem := addBlock(config, dir, saved.ID, log)
 		if problem == nil {
@@ -399,10 +421,15 @@ func runUnits(ctx context.Context, config Config, kind result.Kind, saved *store
 		return done, tools, unusable(resultsSetting, err)
 	}
 	if config.Applying != nil {
-		config.Applying()
+		if err := config.Applying(); err != nil {
+			return done, tools, err
+		}
 	}
 	blocks := terragrunt.Blocks{State: config.State, RunID: saved.ID}
 	done, err = terragrunt.ApplyAll(ctx, dir, config.Env, scratch, blocks, missing, units, file)
+	if done.Started {
+		makeSpace()
+	}
 	if lost, lostErr := findLost(file); done.Started && !done.Unsaved.Possible && (lost.Found || lostErr != nil) {
 		// A hook of the apply said this, and there is no file.
 		fmt.Fprintln(log, "Something said that it couldn't save a state, or this log can't be searched for that. Look for the state in here.")

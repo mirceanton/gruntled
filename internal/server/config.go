@@ -25,8 +25,9 @@ type config struct {
 	// branch is what pull requests are merged into before they are planned.
 	branch       string
 	pollInterval time.Duration
-	// runTimeout limits one attempt to plan a pull request, from fetching it to saving the results. What the server does for
-	// itself before and after that has the same limit once more for each step: cleaning up, and checking itself.
+	// runTimeout limits one attempt to plan a pull request, to check for drift or to apply, from fetching the commit to the end of
+	// Terragrunt. What the server does for itself before and after that has the same limit once more for each step: cleaning up, and
+	// checking itself.
 	runTimeout time.Duration
 	// retention says how long runs are kept.
 	retention store.Retention

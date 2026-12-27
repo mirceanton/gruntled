@@ -216,6 +216,8 @@ expect_tests tight tiny
 # Applies: a first start, a push, a state that can't be saved, and everything after that until it is recovered.
 docker network create "${prefix}network6" >/dev/null
 docker network connect --alias rustfs "${prefix}network6" "${prefix}rustfs"
+# It is small, because the tests fill it.
+docker volume create --opt type=tmpfs --opt device=tmpfs --opt o=size=600m "${prefix}data6" >/dev/null
 start_tests applies 6 Applies
 start_runner applying 6 --memory 2g --memory-swap 2g --env GRUNTLED_APPLY_ON_PUSH=true
 docker run --detach --name "${prefix}applying-ui" --memory 512m --network "${prefix}network6" --network-alias ui --read-only --cap-drop ALL \
@@ -226,11 +228,41 @@ if output=$(docker exec "${prefix}applying" gruntled unblock 2>&1) || [[ $output
   echo "FAIL: unblock ignored the unsaved state of an apply: $output" >&2
   exit 1
 fi
-wait_for_file applies /data/recovered
-if ! output=$(docker exec "${prefix}applying" gruntled unblock 2>&1) || [[ $output != *"Applies can start again."* ]]; then
-  echo "FAIL: unblock didn't clear the block of an apply: $output" >&2
+# readme <n>: prints the nth block of commands about recovering a state in the README.
+readme() {
+  awk -v n="$1" '/^### Recovering a state/ { on = 1 } /^#### / { on = 0 } !on { next }
+    /^```sh$/ { block++; next } /^```$/ { next_block = 1 } block == n && !next_block { print } next_block { next_block = 0; if (block == n) exit }' "$root/README.md"
+}
+# The failed apply couldn't release its lock either, so the first push fails and says how to go on.
+# shellcheck disable=SC2016 # The container's shell expands these.
+if ! output=$(docker exec --interactive "${prefix}applying" sh -e 2>&1 <<EOF
+$(readme 1)
+unsaved=\$(find /data/work/apply -name errored.tfstate)
+cd /data/work/apply/infrastructure/database
+$(readme 2 | sed 's|^file=.*|file=\$unsaved|')
+if TG_NO_COLOR=true $(readme 3) 2>"\$dir/error"; then echo "FAIL: the state wasn't locked"; exit 1; fi
+terragrunt force-unlock -force "\$(sed -nE 's/^.* ID: +([0-9a-f-]+)\$/\1/p' "\$dir/error" | head -n 1)"
+$(readme 3)
+# The server deletes the checkout as soon as applies aren't blocked any more.
+touch /data/recovered
+until [ -e /data/compared ]; do sleep 0.1; done
+$(readme 4)
+EOF
+) || [[ $output != *"Applies can start again."*"doesn't apply that commit again"* ]]; then
+  echo "FAIL: the README's recovery doesn't work in the server's container: $output" >&2
   exit 1
 fi
+wait_for_file applies /data/killable
+docker kill "${prefix}applying" >/dev/null
+docker exec "${prefix}applies" touch /data/killed
+wait_for_file applies /data/down
+docker start "${prefix}applying" >/dev/null
+wait_for_log applying "GitHub is unavailable"
+if ! output=$(docker exec "${prefix}applying" gruntled unblock 2>&1); then
+  echo "FAIL: unblock didn't clear the block of an apply that was killed: $output" >&2
+  exit 1
+fi
+docker exec "${prefix}applies" touch /data/unblocked
 expect_tests applies applying
 log=$(docker logs "${prefix}applying" 2>&1)
 for private in FAKE-SENSITIVE-MARKER terraform_data random_ gruntled-test-fake-secret errored.tfstate; do

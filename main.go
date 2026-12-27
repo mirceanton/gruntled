@@ -159,7 +159,10 @@ func execute(ctx context.Context, w io.Writer, kind result.Kind, full bool, appl
 	if err != nil {
 		return nil, err
 	}
-	config.Applying = func() { applying.Store(true) }
+	config.Applying = func() error {
+		applying.Store(true)
+		return nil
+	}
 	var printErr error
 	outcome, err := run.Apply(ctx, config, retry, func(attempt run.Attempt) {
 		applying.Store(false)
@@ -255,6 +258,12 @@ func unblock(w io.Writer, full bool) error {
 		return err
 	}
 	fmt.Fprintln(w, "Applies can start again.")
+	for _, state := range looked {
+		if _, err := os.Stat(filepath.Join(state, run.AppliedFile)); err == nil {
+			fmt.Fprintln(w, "If an apply of the server caused the block, the server doesn't apply that commit again. Push a new one, which can be empty.")
+			break
+		}
+	}
 	return nil
 }
 

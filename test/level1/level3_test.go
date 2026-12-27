@@ -884,20 +884,11 @@ resource "terraform_data" "replica" {`)
 		t.Fatal("the unsaved state is gone")
 	}
 
-	t.Log("the recovery")
+	t.Log("the recovery, which test/level3.sh does in the server's container with the commands of the README")
 	signal("unrecovered")
-	recovered := t.TempDir()
-	shell(t, checkout+"/infrastructure/database", `
-		cp "$file" "$dir/terraform.tfstate"
-		(cd "$dir" && TF_WORKSPACE= tofu state pull >recovered.tfstate)
-		! TG_NO_COLOR=true terragrunt state push "$dir/recovered.tfstate" 2>"$dir/error"
-		id=$(sed -nE 's/^ *ID: +([0-9a-f-]+)$/\1/p' "$dir/error" | head -n 1)
-		terragrunt force-unlock -force "$id"
-		terragrunt state push "$dir/recovered.tfstate"
-		rm "$file"
-	`, "file="+files[0], "dir="+recovered)
+	waitFor(t, "the recovery", func() bool { return exists("/data/recovered") })
 	before := pullState(t, checkout, "database")
-	signal("recovered")
+	signal("compared")
 	expect(next, "success", "Applied to 7 units", "7 units had no changes.")
 	// The checkout of an apply that is resolved is deleted. Terragrunt has used this one with another address of the storage.
 	hub.Checkout(t, "main")
@@ -909,6 +900,40 @@ resource "terraform_data" "replica" {`)
 	// One for each of the two commits that were applied, one that lost its state and one that was blocked.
 	if found := runs(t, "apply"); len(found) != 4 {
 		t.Errorf("got applies %v, want 4", found)
+	}
+
+	t.Log("a volume that is full when an apply ends")
+	// The clone is one of the things that the server can delete.
+	edit(t, filepath.Join(hub.Work, "infrastructure/database/main.tf"), "touch "+checkout+"/infrastructure/database/slow-started && while ! [ -e /data/finish ]; do sleep 0.1; done",
+		"cat /dev/zero >/data/work/repo.git/junk; true")
+	edit(t, filepath.Join(hub.Work, "infrastructure/database/main.tf"), `resource "terraform_data" "slow" {`, `resource "terraform_data" "slow" {
+  triggers_replace = "full"`)
+	full := hub.Push(t)
+	// Nothing else can be applied without space for its records.
+	expect(full, "failure", "Not every unit was applied", "| `database` |")
+	if exists("/data/work/repo.git/junk") {
+		t.Error("the volume wasn't full, or is still")
+	}
+
+	t.Log("a server that is killed during an apply, and a block that is cleared before GitHub is back")
+	edit(t, filepath.Join(hub.Work, "infrastructure/database/main.tf"), "cat /dev/zero >/data/work/repo.git/junk; true",
+		"touch /data/killable && while ! [ -e /data/never ]; do sleep 0.1; done")
+	edit(t, filepath.Join(hub.Work, "infrastructure/database/main.tf"), `triggers_replace = "full"`, `triggers_replace = "killed"`)
+	killed := hub.Push(t)
+	waitFor(t, "the kill", func() bool { return exists("/data/killed") })
+	hub.SetDown(true)
+	signal("down")
+	waitFor(t, "the end of the block", func() bool { return exists("/data/unblocked") })
+	hub.SetDown(false)
+	applies := len(runs(t, "apply"))
+	touch(t, hub)
+	edit(t, filepath.Join(hub.Work, "infrastructure/database/main.tf"), "touch /data/killable && while ! [ -e /data/never ]; do sleep 0.1; done", "true")
+	hub.Checkout(t, "yet-another")
+	last := hub.Push(t)
+	hub.SetPullRequest(3, last)
+	waitFor(t, "a plan", func() bool { return len(hub.Checks(last)) == 1 })
+	if found := runs(t, "apply"); len(found) != applies || len(hub.Checks(killed)) != 0 {
+		t.Errorf("got applies %v, want %d, and checks %+v", found, applies, hub.Checks(killed))
 	}
 	if strings.Contains(hub.Received(), marker) || strings.Contains(hub.Received(), "terraform_data") {
 		t.Error("GitHub got something private")

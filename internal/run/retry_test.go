@@ -598,7 +598,7 @@ func TestSignals(t *testing.T) {
 		p := newProject(t, fail)
 		ctx, cancel := context.WithCancel(t.Context())
 		if when == "during the attempt" {
-			p.config.Applying = cancel
+			p.config.Applying = func() error { cancel(); return nil }
 		}
 		start := time.Now()
 		_, err := Apply(ctx, p.config, Retry{Attempts: 3, First: time.Hour, Longest: time.Hour}, func(a Attempt) {
@@ -677,5 +677,32 @@ func TestCleanupKeepsWhatABlockNeeds(t *testing.T) {
 	}
 	if blocks, err := block.List(p.config.State); err != nil || len(blocks) != 1 {
 		t.Errorf("got blocks %+v and error %v", blocks, err)
+	}
+}
+
+// On a full volume, the end of an apply can only be saved once something was deleted.
+func TestSpaceIsMadeBeforeTheEndIsSaved(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root can write everywhere")
+	}
+	p := newProject(t, succeed)
+	runs := filepath.Join(p.config.Results, "runs")
+	var dir string
+	p.config.Started = func(id string) { dir = filepath.Join(runs, id) }
+	p.config.Applying = func() error { return os.Chmod(dir, 0o500) }
+	p.config.MakeSpace = func() { _ = os.Chmod(dir, 0o700) }
+	p.config.Unsaved = func(*store.Run) { t.Error("something wasn't saved") }
+	outcome, err := Execute(t.Context(), p.config, result.KindApply)
+	if err != nil || outcome.Status != store.Succeeded {
+		t.Errorf("got outcome %+v and error %v", outcome, err)
+	}
+}
+
+// Otherwise a crash couldn't be told from one before the apply.
+func TestNothingIsAppliedIfThatCannotBeRecorded(t *testing.T) {
+	p := newProject(t, succeed)
+	p.config.Applying = func() error { return errors.New("full") }
+	if _, err := Execute(t.Context(), p.config, result.KindApply); err == nil || p.applies(t) != 0 {
+		t.Errorf("got error %v after %d applies", err, p.applies(t))
 	}
 }

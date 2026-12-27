@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"time"
@@ -33,6 +34,8 @@ type Run struct {
 	// Dir holds private files, so only its owner can read it.
 	Dir    string
 	record record
+	// unsaved holds the files that couldn't be written, see SaveRest.
+	unsaved map[string][]byte
 }
 
 // record is the content of run.json.
@@ -171,7 +174,8 @@ func (r *Runs) findPlan(pr PullRequest) (*Run, error) {
 const recentApplies = 20
 
 // LastApplies returns the newest finished apply of each commit, newest first. It leaves out those that the CLI made, because they
-// belong to no check, and old ones. After an error, the others are still returned.
+// belong to no check. It also leaves out those that aren't among the newest applies, so after a very long outage a check can be
+// missing. After an error, the others are still returned.
 func LastApplies(root string) ([]*Run, error) {
 	runs, err := OpenRuns(root, time.Now)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -311,21 +315,57 @@ func (r *Run) LogFile() string {
 
 // SaveResults saves the units' plans and errors in the private bundle, then the public summary.
 func (r *Run) SaveResults(units []terragrunt.Unit, summary result.PublicSummary) error {
+	var err error
 	for _, unit := range units {
 		if unit.PlanText != "" {
-			if err := r.save("private/plans/"+unit.Name+".txt", []byte(unit.PlanText)); err != nil {
-				return err
-			}
+			err = errors.Join(err, r.save("private/plans/"+unit.Name+".txt", []byte(unit.PlanText)))
 		}
 		if unit.ErrorText != "" {
-			if err := r.save("private/errors/"+unit.Name+".txt", []byte(unit.ErrorText)); err != nil {
+			err = errors.Join(err, r.save("private/errors/"+unit.Name+".txt", []byte(unit.ErrorText)))
+		}
+	}
+	return errors.Join(err, r.saveJSON("summary.json", summary))
+}
+
+// Unsaved reports whether anything of the run couldn't be saved.
+func (r *Run) Unsaved() bool { return len(r.unsaved) > 0 }
+
+// SaveRest tries again to save what couldn't be saved. The record comes last, and as if the run had never been posted, because
+// what was posted may lack something. A run that was deleted meanwhile is no error.
+func (r *Run) SaveRest() error {
+	if _, err := os.Lstat(r.Dir); errors.Is(err, fs.ErrNotExist) {
+		r.unsaved = nil
+	}
+	if !r.Unsaved() {
+		return nil
+	}
+	for name, data := range maps.Clone(r.unsaved) {
+		if name != "run.json" {
+			if err := r.save(name, data); err != nil {
 				return err
 			}
 		}
 	}
-	return r.saveJSON("summary.json", summary)
+	return r.saveJSON("run.json", r.record)
 }
 
-func (r *Run) saveJSON(name string, value any) error { return saveJSON(r.Dir, name, value) }
+func (r *Run) saveJSON(name string, value any) error {
+	data, err := encode(value)
+	if err != nil {
+		return err
+	}
+	return r.save(name, data)
+}
 
-func (r *Run) save(name string, data []byte) error { return save(r.Dir, name, data) }
+func (r *Run) save(name string, data []byte) error {
+	err := save(r.Dir, name, data)
+	if err == nil {
+		delete(r.unsaved, name)
+		return nil
+	}
+	if r.unsaved == nil {
+		r.unsaved = make(map[string][]byte)
+	}
+	r.unsaved[name] = data
+	return err
+}

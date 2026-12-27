@@ -11,6 +11,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -218,15 +219,19 @@ func (s *server) report(message string, err error, about ...any) {
 // poll queues a plan for every open pull request that needs one, drops the plans that are outdated and hands over the
 // results that must be posted. It reports whether GitHub was available.
 func (s *server) poll(ctx context.Context) (available bool) {
+	loading := s.loadApplies()
 	open, err := s.list(ctx)
 	replace(s.polled, s.lists.add(s.linked(open), err == nil))
+	blocked := s.blockedApplies()
 	if err != nil {
+		s.saveBlocked(blocked)
+		s.pollProblems.update(s, loading, false)
 		return !errors.Is(err, forge.ErrUnavailable)
 	}
 	s.monitor.pollWorked()
-	blocked := s.blockedApplies()
 	// Plans that are older than the last apply don't count, so this comes before anything about pull requests.
 	waiting, unposted, problems := s.pollBranch(ctx, blocked != nil)
+	problems = append(loading, problems...)
 	// This comes before the plans are queued, because they take their titles from it.
 	s.saveStatus(open, blocked)
 	toAnswer := s.toAnswer(open)
@@ -369,6 +374,19 @@ func (s *server) saveStatus(open []pullRequest, blocked *store.Blocked) {
 	}
 }
 
+// saveBlocked saves whether applies are blocked while GitHub is unavailable. The rest stays as the last poll that worked found it.
+func (s *server) saveBlocked(blocked *store.Blocked) {
+	status, err := store.ReadServerStatus(s.config.run.Results)
+	if err != nil || status == nil || reflect.DeepEqual(status.Blocked, blocked) {
+		// Without a list there is nothing to show either.
+		return
+	}
+	status.Blocked = blocked
+	if err := store.SaveServerStatus(s.config.run.Results, *status); err != nil {
+		s.report("could not save the status for the private UI", reason.Wrap("GRUNTLED_RESULTS_DIR can't be written to", err))
+	}
+}
+
 // title returns the title of a pull request that saveStatus saved last. If it couldn't save the last poll, that is an older
 // title or nothing, which is good enough for something that only readers see.
 func (s *server) title(number int) string {
@@ -394,7 +412,7 @@ func (s *server) postResults(ctx context.Context) {
 			// An answer that failed before may take long to fail again, so the others go first. Anyone can open many pull
 			// requests from forks, so those go last. An apply is about what has already happened, so it goes before anything new.
 			waited := func(p posting) time.Duration { return s.posts[p.part].waited(p.pr.PullRequest) }
-			isFork := func(p posting) int {
+			turn := func(p posting) int {
 				switch {
 				case p.pr.fork:
 					return 1
@@ -404,7 +422,7 @@ func (s *server) postResults(ctx context.Context) {
 				return 0
 			}
 			slices.SortStableFunc(unposted, func(a, b posting) int {
-				return cmp.Or(cmp.Compare(isFork(a), isFork(b)), cmp.Compare(waited(a), waited(b)))
+				return cmp.Or(cmp.Compare(turn(a), turn(b)), cmp.Compare(waited(a), waited(b)))
 			})
 			for _, next := range unposted {
 				// A newer list has everything that is left of this one, and may have results that are more urgent.
@@ -672,14 +690,8 @@ func (s *server) plan(ctx context.Context, pr store.PullRequest) error {
 	config.PullRequest, config.Title, config.Started = &pr, s.title(pr.Number), s.history.SetRunning
 	config.AppliedRun = s.applies.lastRun()
 	// This comes before the attempt, so that no pull request pays for what another one left.
-	err := s.cleanUp(ctx)
-	if err == nil {
-		config.Env, err = s.config.terragruntEnv()
-	}
-	if err == nil {
-		err = s.check(ctx, config.Env)
-	}
-	if err != nil {
+	var err error
+	if config.Env, err = s.prepare(ctx); err != nil {
 		if ctx.Err() != nil {
 			return err
 		}
@@ -696,10 +708,8 @@ func (s *server) plan(ctx context.Context, pr store.PullRequest) error {
 	if err := s.begin(pr); err != nil {
 		return err
 	}
-	limited, stop := context.WithTimeout(ctx, s.config.runTimeout)
+	limited, space, stop := s.limit(ctx)
 	defer stop()
-	space := s.config.watchSpace()
-	defer s.freeSpace(ctx, space)
 
 	repo := s.clone()
 	err = s.forge.Fetch(limited, repo, s.config.branch, pr.Head)
@@ -783,14 +793,10 @@ func (s *server) plan(ctx context.Context, pr store.PullRequest) error {
 	config.LastAttempt = s.answers.lastAttempt(pr)
 	config.Excuse = func(failure error) error {
 		problem := s.excuse(ctx, config.Env, space, failure)
-		if ctx.Err() != nil {
-			// Nobody knows then, and the attempt doesn't count.
-			problem = errors.Join(ctx.Err(), problem)
-		}
 		excused = problem != nil
 		return problem
 	}
-	config.LeftState = func() {
+	config.MakeSpace = func() {
 		// On a full volume, this can only be saved once there is space again. The run needs that too.
 		if err := s.answers.leaveState(pr); err != nil || space.problem() != nil {
 			s.ranOut = true
@@ -841,10 +847,8 @@ func (s *server) planNothing(ctx context.Context, pr store.PullRequest) (answere
 		return false, err
 	}
 	// The server's check of itself may have used up the attempt's time.
-	limited, stop := context.WithTimeout(ctx, s.config.runTimeout)
+	limited, _, stop := s.limit(ctx)
 	defer stop()
-	space := s.config.watchSpace()
-	defer s.freeSpace(ctx, space)
 	err = s.forge.Fetch(limited, s.clone(), s.config.branch, pr.Head)
 	var changes *git.Changes
 	if err == nil {
@@ -887,8 +891,37 @@ func (s *server) compare(ctx context.Context, pr store.PullRequest) (*git.Change
 	return nil, nil
 }
 
-// excuse returns why a plan may have failed for a reason that has nothing to do with the pull request, or nil.
-func (s *server) excuse(ctx context.Context, env []string, space *spaceWatch, failure error) error {
+// prepare does what comes before anything that runs Terragrunt: it cleans up, reads the secrets and checks this server. env is for
+// Terragrunt. After an error, only the server is to blame.
+func (s *server) prepare(ctx context.Context) (env []string, err error) {
+	if err := s.cleanUp(ctx); err != nil {
+		return nil, err
+	}
+	if env, err = s.config.terragruntEnv(); err != nil {
+		return nil, err
+	}
+	return env, s.check(ctx, env)
+}
+
+// limit starts the time of one attempt and watches the free space during it. stop has to be called at its end, and makes space
+// if a volume ran out of it.
+func (s *server) limit(ctx context.Context) (limited context.Context, space *spaceWatch, stop func()) {
+	limited, cancel := context.WithTimeout(ctx, s.config.runTimeout)
+	space = s.config.watchSpace()
+	return limited, space, func() {
+		s.freeSpace(ctx, space)
+		cancel()
+	}
+}
+
+// excuse returns why a plan or drift check may have failed for a reason that has nothing to do with the commit, or nil. If ctx was
+// cancelled, nobody knows, and the error says that.
+func (s *server) excuse(ctx context.Context, env []string, space *spaceWatch, failure error) (problem error) {
+	defer func() {
+		if ctx.Err() != nil {
+			problem = errors.Join(ctx.Err(), problem)
+		}
+	}()
 	switch {
 	case process.Killed(failure):
 		return reason.New("Terragrunt or git was killed")

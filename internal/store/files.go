@@ -18,11 +18,16 @@ func SaveJSON(dir, name string, value any) error { return saveJSON(dir, name, va
 
 // saveJSON saves value as a JSON file in dir. See save.
 func saveJSON(dir, name string, value any) error {
-	data, err := json.MarshalIndent(value, "", "  ")
+	data, err := encode(value)
 	if err != nil {
 		return err
 	}
-	return save(dir, name, append(data, '\n'))
+	return save(dir, name, data)
+}
+
+func encode(value any) ([]byte, error) {
+	data, err := json.MarshalIndent(value, "", "  ")
+	return append(data, '\n'), err
 }
 
 // save writes a file in dir. It writes to a temporary name first, so nobody can read half a file. It fails if name leads

@@ -397,46 +397,6 @@ func TestCommittedStateIsNotApplied(t *testing.T) {
 	}
 }
 
-// Something can kill the server at any time. What it had begun counts, and a state that may be lost isn't risked again.
-func TestApplyThatNeverEnded(t *testing.T) {
-	for _, lost := range []bool{false, true} {
-		e := applying(t)
-		stop := e.started(t)
-		stop()
-		commit := e.push(t, "", "")
-		var saved map[string]any
-		if err := json.Unmarshal([]byte(e.lastApplied(t)), &saved); err != nil {
-			t.Fatal(err)
-		}
-		saved["attempts"] = map[string]any{"head": commit, "count": 1, "running": true}
-		data, err := json.Marshal(saved)
-		if err != nil {
-			t.Fatal(err)
-		}
-		write(t, filepath.Join(e.state(), "last-applied.json"), string(data))
-		if lost {
-			if err := block.Add(e.state(), block.Block{Dir: e.work, Checkout: block.AnyCheckout}); err != nil {
-				t.Fatal(err)
-			}
-		}
-		stop = e.start(t)
-		if lost {
-			e.waitForPoll(t)
-			e.waitForPoll(t)
-			if applies := e.of(t, "apply"); len(applies) > 0 || !strings.Contains(e.lastApplied(t), `"gave_up": true`) {
-				t.Errorf("got applies %v and\n%s", applies, e.lastApplied(t))
-			}
-		} else {
-			// Although it changes no infrastructure, nobody knows how far the other one came.
-			e.waitForApplied(t, commit)
-			if applies := e.of(t, "apply"); len(applies) != 1 || applies[0]["attempt"] != 2.0 {
-				t.Errorf("got applies %v", applies)
-			}
-		}
-		stop()
-	}
-}
-
 // The result of an apply must reach its commit, even if GitHub is away at first and another server has to post it.
 func TestCheckOfAnApplyIsPostedLater(t *testing.T) {
 	e := applying(t)

@@ -98,6 +98,9 @@ func MayBeTemporary(outcome *Outcome, err error) bool {
 	switch {
 	case errors.Is(err, ErrBlocked) || errors.Is(err, terragrunt.ErrUnsavedByHook):
 		return false
+	case errors.Is(err, ErrTimeLimit):
+		// It would only take as long again, and create again whatever it was stopped at.
+		return false
 	case outcome == nil:
 		// Nothing was applied.
 		return err != nil
