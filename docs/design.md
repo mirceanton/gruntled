@@ -1194,7 +1194,7 @@ All variables use the `GRUNTLED_` prefix.
 | `WORKING_DIR` | `infrastructure` | Where Terragrunt runs |
 | `INFRA_PATHS` | `root.hcl,infrastructure/**` | Paths that trigger runs, separated by commas and relative to the root of the repo. `*` stands for part of a name and `**`, between slashes, for any number of directories. Braces, exclusions with `!` and `[!...]` aren't supported and stop the server at startup. `[^...]` is. `WORKING_DIR` always counts, see section 5 |
 | `POLL_INTERVAL` | `1m` | GitHub polling |
-| `PUBLIC_URL` | required by `serve` | Base URL for links. `ui` answers to this host too, see section 8, and doesn't work under a path |
+| `PUBLIC_URL` | required by `serve` | Base URL for links. `ui` answers to this host too, see section 8. If the URL has a path, all its pages are under that path, and a reverse proxy has to pass the path on. `/healthz` stays where it is |
 | `UI_ADDRESS` | `127.0.0.1:8080`, or `:8080` in the image | Where `gruntled ui` listens |
 | `METRICS_ADDRESS` | `127.0.0.1:8081`, or `:8081` in the image | Where `gruntled serve` answers for metrics and health |
 | `APPLY_ON_PUSH` | `false` | Apply when `main` changes |

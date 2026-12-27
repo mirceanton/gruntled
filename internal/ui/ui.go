@@ -6,6 +6,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"html/template"
 	"io"
 	"io/fs"
 	"log/slog"
@@ -13,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -38,7 +40,8 @@ const atOnce = 2
 type Config struct {
 	// Results is the results directory.
 	Results string
-	// PublicURL is where readers open the UI. It can be empty if they use localhost or an IP address.
+	// PublicURL is where readers open the UI. It can be empty if they use localhost or an IP address. If it has a path, every
+	// page is under that path.
 	PublicURL string
 	// Now returns the current time, in the time zone to show.
 	Now func() time.Time
@@ -141,6 +144,8 @@ type handler struct {
 	log *slog.Logger
 	// publicHost is the host in PublicURL.
 	publicHost string
+	// pages are the templates, whose links start with the path in PublicURL.
+	pages *template.Template
 	// problem is why results can't be read, so that each problem is logged once. It is nil if they can.
 	mu      sync.Mutex
 	problem *problem
@@ -159,23 +164,35 @@ type answer struct {
 // problem is about one run, or about the whole results directory if run is empty.
 type problem struct{ run string }
 
+// basePath is what the path in PublicURL can look like. The rest could mean something else to ServeMux or a proxy.
+var basePath = regexp.MustCompile(`^(/[A-Za-z0-9_~-][A-Za-z0-9._~-]*)*$`)
+
 // New returns the pages. What it writes to log can be public.
 func New(config Config, log *slog.Logger) (http.Handler, error) {
 	h := &handler{Config: config, log: log, building: make(chan struct{}, atOnce)}
+	base := ""
 	if config.PublicURL != "" {
 		public, err := url.Parse(config.PublicURL)
-		if err != nil || public.Hostname() == "" || public.Scheme != "http" && public.Scheme != "https" ||
-			strings.Trim(public.Path, "/") != "" {
-			return nil, errors.New("GRUNTLED_PUBLIC_URL must be the URL of the private UI, without a path")
+		if err != nil || public.Hostname() == "" || public.Scheme != "http" && public.Scheme != "https" {
+			return nil, errors.New("GRUNTLED_PUBLIC_URL must be the URL of the private UI")
+		}
+		base = strings.TrimRight(public.EscapedPath(), "/")
+		if !basePath.MatchString(base) {
+			return nil, errors.New("the path in GRUNTLED_PUBLIC_URL can only have letters, digits and . _ ~ - between its slashes, and no part can start with a dot")
 		}
 		h.publicHost = strings.ToLower(public.Hostname())
 	}
+	h.pages = template.Must(pages.Clone()).Funcs(template.FuncMap{"link": func(path string) string { return base + path }})
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /{$}", h.page(h.overview))
-	mux.HandleFunc("GET /runs", h.page(h.runs))
-	mux.HandleFunc("GET /runs/{id}", h.page(h.run))
-	mux.HandleFunc("GET /assets/{file...}", asset)
+	mux.HandleFunc("GET "+base+"/{$}", h.page(h.overview))
+	mux.HandleFunc("GET "+base+"/runs", h.page(h.runs))
+	mux.HandleFunc("GET "+base+"/runs/{id}", h.page(h.run))
+	mux.HandleFunc("GET "+base+"/assets/{file...}", asset)
 	mux.HandleFunc("GET /", h.page(h.notFound))
+	if base != "" {
+		// This also makes ServeMux redirect from the path without a slash.
+		mux.HandleFunc("GET "+base+"/", h.page(h.notFound))
+	}
 	return h.protect(mux), nil
 }
 
@@ -364,7 +381,7 @@ func (h *handler) build(content func(*http.Request) answer, r *http.Request) (co
 	defer func() { <-h.building }()
 	a := content(r)
 	var out bytes.Buffer
-	if err := pages.ExecuteTemplate(&out, a.name, a.page); err != nil {
+	if err := h.pages.ExecuteTemplate(&out, a.name, a.page); err != nil {
 		panic(err)
 	}
 	return a.code, out.Bytes()

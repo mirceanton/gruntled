@@ -115,7 +115,7 @@ func TestRefusesToStart(t *testing.T) {
 	}
 	for name, test := range map[string]struct{ variable, value, want string }{
 		"with the secrets":     {"GRUNTLED_SECRETS_DIR", secrets, "must not have access to the secrets"},
-		"with a path":          {"GRUNTLED_PUBLIC_URL", "https://example.invalid/gruntled", "without a path"},
+		"with a strange path":  {"GRUNTLED_PUBLIC_URL", "https://example.invalid/{id}", "the path in GRUNTLED_PUBLIC_URL"},
 		"without a URL":        {"GRUNTLED_PUBLIC_URL", "example.invalid", "must be the URL"},
 		"with a wrong address": {"GRUNTLED_UI_ADDRESS", "nowhere", "address"},
 	} {
