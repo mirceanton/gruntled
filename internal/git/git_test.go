@@ -31,7 +31,7 @@ func TestCommit(t *testing.T) {
 	}
 	git := func(args ...string) string {
 		t.Helper()
-		output, err := exec.Command("git", append([]string{"-C", dir, "-c", "user.name=test", "-c", "user.email=test@example.invalid"}, args...)...).CombinedOutput()
+		output, err := exec.Command("git", append([]string{"-C", dir, "-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "maintenance.auto=false"}, args...)...).CombinedOutput()
 		if err != nil {
 			t.Fatalf("git %v: %v\n%s", args, err, output)
 		}

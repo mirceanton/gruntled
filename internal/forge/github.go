@@ -32,16 +32,19 @@ type GitHubConfig struct {
 	PublicURL string
 }
 
-// GitHub is a repo on GitHub, used as a GitHub App. It isn't safe for concurrent use.
+// GitHub is a repo on GitHub, used as a GitHub App. It is safe for concurrent use, except that two calls of Fetch can't
+// use the same directory at the same time.
 type GitHub struct {
 	config GitHubConfig
 	client http.Client
-	token  installationToken
+	// signingIn holds a value while token is in use. Unlike a mutex, waiting for it can be cancelled.
+	signingIn chan struct{}
+	token     installationToken
 }
 
 // NewGitHub returns the configured repo. It doesn't connect to it yet.
 func NewGitHub(config GitHubConfig) *GitHub {
-	return &GitHub{config: config, client: http.Client{Timeout: 30 * time.Second}}
+	return &GitHub{config: config, client: http.Client{Timeout: 30 * time.Second}, signingIn: make(chan struct{}, 1)}
 }
 
 var commitHash = regexp.MustCompile(`^[0-9a-f]{40}([0-9a-f]{24})?$`)
@@ -179,8 +182,15 @@ func (g *GitHub) call(ctx context.Context, method, path string, body, out any) e
 	if err != nil {
 		return err
 	}
-	return g.send(ctx, method, path, token, body, out)
+	err = g.send(ctx, method, path, token, body, out)
+	if errors.Is(err, errUnauthorized) {
+		g.signOut(ctx, token)
+	}
+	return err
 }
+
+// errUnauthorized means that GitHub doesn't accept the token of a request.
+var errUnauthorized = errors.New("unauthorized")
 
 func (g *GitHub) send(ctx context.Context, method, path, token string, body, out any) error {
 	var content io.Reader
@@ -205,14 +215,14 @@ func (g *GitHub) send(ctx context.Context, method, path, token string, body, out
 	}
 	defer func() { _ = response.Body.Close() }()
 	if response.StatusCode >= 300 {
-		if response.StatusCode == http.StatusUnauthorized {
-			g.token = installationToken{}
-		}
 		var problem struct{ Message string }
 		_ = json.NewDecoder(io.LimitReader(response.Body, 1<<16)).Decode(&problem)
 		err := fmt.Errorf("%s %s: %s %s", method, request.URL.Path, response.Status, problem.Message)
 		if response.StatusCode >= 500 || rateLimited(response) {
 			return unavailable(err)
+		}
+		if response.StatusCode == http.StatusUnauthorized {
+			err = fmt.Errorf("%w: %w", errUnauthorized, err)
 		}
 		return reason.Wrap(fmt.Sprintf("GitHub refused a request with status %d", response.StatusCode), err)
 	}

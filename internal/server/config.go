@@ -23,9 +23,12 @@ type config struct {
 	// branch is what pull requests are merged into before they are planned.
 	branch       string
 	pollInterval time.Duration
+	// runTimeout limits one attempt to plan a pull request, from reading the secrets to saving the results. If the attempt
+	// fails, it also limits the check whether the server is to blame.
+	runTimeout time.Duration
 	// secretsDir holds one directory of secrets for Terragrunt and one for the server itself.
-	secretsDir, workDir, cacheDir string
-	run                           run.Config
+	secretsDir, workDir, cacheDir, stateDir string
+	run                                     run.Config
 }
 
 func configFromEnv(ctx context.Context) (config, error) {
@@ -34,6 +37,7 @@ func configFromEnv(ctx context.Context) (config, error) {
 		secretsDir: setting("SECRETS_DIR", "/secrets"),
 		workDir:    setting("WORK_DIR", "/data/work"),
 		cacheDir:   setting("CACHE_DIR", "/data/cache"),
+		stateDir:   setting("STATE_DIR", "/data/state"),
 	}
 	repo := setting("REPO", "")
 	c.github = forge.GitHubConfig{
@@ -61,7 +65,10 @@ func configFromEnv(ctx context.Context) (config, error) {
 	if c.pollInterval, err = time.ParseDuration(setting("POLL_INTERVAL", "1m")); err != nil || c.pollInterval <= 0 {
 		return c, errors.New("GRUNTLED_POLL_INTERVAL must be a duration such as 1m")
 	}
-	for _, dir := range []*string{&c.workDir, &c.cacheDir} {
+	if c.runTimeout, err = time.ParseDuration(setting("RUN_TIMEOUT", "30m")); err != nil || c.runTimeout <= 0 {
+		return c, errors.New("GRUNTLED_RUN_TIMEOUT must be a duration such as 30m")
+	}
+	for _, dir := range []*string{&c.workDir, &c.cacheDir, &c.stateDir} {
 		if *dir, err = filepath.Abs(*dir); err != nil {
 			return c, err
 		}

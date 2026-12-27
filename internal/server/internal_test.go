@@ -1,0 +1,324 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"slices"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/mirceanton/gruntled/internal/forge"
+	"github.com/mirceanton/gruntled/internal/queue"
+	"github.com/mirceanton/gruntled/internal/result"
+	"github.com/mirceanton/gruntled/internal/store"
+)
+
+// Nothing queues these yet. If something did by mistake, they must not run as a plan.
+func TestUnknownKindsAreRefused(t *testing.T) {
+	for _, kind := range []queue.Kind{queue.Apply, queue.Drift, 99} {
+		var log bytes.Buffer
+		s := &server{log: slog.New(slog.NewTextHandler(&log, nil)), retries: newRetries(time.Minute)}
+		s.config.workDir, s.config.run.Results = t.TempDir(), t.TempDir()
+		s.config.secretsDir = t.TempDir()
+		s.do(t.Context(), queue.Item{Kind: kind})
+		if got := log.String(); strings.Contains(got, "msg=planning") || !strings.Contains(got, "can't do this kind of work") {
+			t.Errorf("kind %d: got log %q", kind, got)
+		}
+	}
+}
+
+// The server must not start if the lock wouldn't stop another one.
+func TestLockThatDoesNothing(t *testing.T) {
+	realFlock, realFileSystem := flock, fileSystem
+	t.Cleanup(func() { flock, fileSystem = realFlock, realFileSystem })
+	for _, test := range []struct {
+		name       string
+		flock      func(int, int) error
+		fileSystem func(string) (uint64, error)
+		want       error
+	}{
+		{"real lock", realFlock, realFileSystem, nil},
+		{"Docker Desktop", realFlock, func(string) (uint64, error) { return 0x6a656a63, nil }, errLockIsUnsafe},
+		{"lock that is granted twice", func(int, int) error { return nil }, realFileSystem, errLockIsUnsafe},
+		{"no locks", func(int, int) error { return syscall.ENOTSUP }, realFileSystem, errLockFailed},
+		{"unknown file system", realFlock, func(string) (uint64, error) { return 0, syscall.EIO }, errLockFailed},
+	} {
+		flock, fileSystem = test.flock, test.fileSystem
+		unlock, err := config{stateDir: t.TempDir()}.lock()
+		if !errors.Is(err, test.want) || (unlock == nil) != (err != nil) {
+			t.Errorf("%s: got error %v, want %v", test.name, err, test.want)
+		}
+		if unlock != nil {
+			unlock()
+		}
+	}
+}
+
+// simulation is a server in simulated time, with a GitHub that does what a test wants. It polls every minute and has
+// nothing to plan, only results to post.
+type simulation struct {
+	*server
+	start time.Time
+
+	mu   sync.Mutex
+	open []forge.PullRequest
+	// list and post answer requests. nil means that they work.
+	list func() error
+	post func(commit string) error
+	// lists and posts say when each request arrived.
+	lists []time.Duration
+	posts map[string][]time.Duration
+}
+
+func simulate(t *testing.T, test func(t *testing.T, s *simulation)) {
+	t.Helper()
+	config := config{branch: "main", pollInterval: time.Minute, workDir: t.TempDir()}
+	config.run.Results = t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		s := &simulation{start: time.Now(), posts: map[string][]time.Duration{}}
+		s.server = newServer(config, s, slog.New(slog.DiscardHandler))
+		test(t, s)
+	})
+}
+
+// finished opens a pull request whose plan is done but not posted.
+func (s *simulation) finished(t *testing.T, number int) (commit string) {
+	t.Helper()
+	pr := store.PullRequest{Number: number, Head: strings.Repeat(fmt.Sprint(number), 40)}
+	run, err := store.Start(s.config.run.Results, result.KindPlan, pr.Head[:7], &pr, time.Now())
+	if err == nil {
+		err = run.Finish(store.Succeeded, time.Now())
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.open = append(s.open, forge.PullRequest{Number: number, Head: pr.Head, Base: "main"})
+	return pr.Head
+}
+
+// runFor lets the server run for a while in the background.
+func (s *simulation) runFor(t *testing.T, during time.Duration) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), during)
+	go func() {
+		defer cancel()
+		s.run(ctx)
+	}()
+	t.Cleanup(func() { <-ctx.Done(); synctest.Wait() })
+}
+
+// The private UI must know when polling stops, even while results are still being posted.
+func TestOnlyPollsSaveTheStatus(t *testing.T) {
+	simulate(t, func(t *testing.T, s *simulation) {
+		s.finished(t, 1)
+		s.finished(t, 2)
+		s.open = append(s.open, forge.PullRequest{Number: 3, Title: "Fork", Head: "abc", Base: "main", Fork: true})
+		s.post = func(string) error {
+			time.Sleep(20 * time.Second)
+			return nil
+		}
+		s.runFor(t, 90*time.Second)
+		for _, want := range []struct {
+			lists  int
+			polled time.Duration
+		}{{3, 0}, {4, time.Minute}} {
+			// The first time is after the list before the second post, and the second time after the next poll.
+			time.Sleep(time.Until(s.start.Add(want.polled + 25*time.Second)))
+			synctest.Wait()
+			status, err := store.ReadServerStatus(s.config.run.Results)
+			if err != nil || status == nil {
+				t.Fatalf("got %v, %v", status, err)
+			}
+			if polled := status.PolledAt.Sub(s.start); polled != want.polled || len(s.lists) != want.lists {
+				t.Errorf("the status is from %v after %d lists, want %v after %d", polled, len(s.lists), want.polled, want.lists)
+			}
+			if len(status.PullRequests) != 3 || status.PullRequests[2].Skipped != store.SkippedFork || status.PollInterval != 60 {
+				t.Errorf("got %+v", status)
+			}
+		}
+	})
+}
+
+func (s *simulation) ListPullRequests(context.Context) ([]forge.PullRequest, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.lists = append(s.lists, time.Since(s.start))
+	if s.list != nil {
+		if err := s.list(); err != nil {
+			return nil, err
+		}
+	}
+	return slices.Clone(s.open), nil
+}
+
+func (s *simulation) Fetch(context.Context, string, string, string) error {
+	return errors.New("unexpected fetch")
+}
+
+func (s *simulation) SetCheck(_ context.Context, commit string, _ result.PublicSummary) error {
+	s.mu.Lock()
+	s.posts[commit] = append(s.posts[commit], time.Since(s.start))
+	s.mu.Unlock()
+	if s.post == nil {
+		return nil
+	}
+	return s.post(commit)
+}
+
+// sleep lets time pass and waits until everything that happens by then is done.
+func sleep(during time.Duration) {
+	time.Sleep(during)
+	synctest.Wait()
+}
+
+func minutes(numbers ...int) (times []time.Duration) {
+	for _, n := range numbers {
+		times = append(times, time.Duration(n)*time.Minute)
+	}
+	return times
+}
+
+func TestPollingBacksOffWhenListsFail(t *testing.T) {
+	simulate(t, func(t *testing.T, s *simulation) {
+		s.list = func() error {
+			if time.Since(s.start) < 40*time.Minute {
+				return forge.ErrUnavailable
+			}
+			return nil
+		}
+		s.runFor(t, 47*time.Minute+time.Second)
+		// A plan that ends makes the server poll, but changes nothing about the waits.
+		time.Sleep(time.Minute)
+		s.pollNow()
+		time.Sleep(2 * time.Minute)
+		s.pollNow()
+		sleep(45 * time.Minute)
+		if want := minutes(0, 1, 2, 3, 6, 14, 29, 44, 45, 46, 47); !slices.Equal(s.lists, want) {
+			t.Errorf("listed pull requests after %v, want %v", s.lists, want)
+		}
+	})
+}
+
+func TestEachResultIsRetriedOnItsOwn(t *testing.T) {
+	simulate(t, func(t *testing.T, s *simulation) {
+		refused, second, third := s.finished(t, 1), s.finished(t, 2), s.finished(t, 3)
+		s.post = func(commit string) error {
+			if commit == refused {
+				return forge.ErrUnavailable
+			}
+			return nil
+		}
+		s.runFor(t, 50*time.Minute+time.Second)
+		sleep(51 * time.Minute)
+		for commit, want := range map[string][]time.Duration{
+			refused: minutes(0, 1, 3, 7, 15, 30, 45), second: minutes(0), third: minutes(0),
+		} {
+			if got := s.posts[commit]; !slices.Equal(got, want) {
+				t.Errorf("posted %s after %v, want %v", commit[:1], got, want)
+			}
+		}
+		// One for each poll and one for each post.
+		if len(s.lists) != 51+9 {
+			t.Errorf("listed pull requests %d times: %v", len(s.lists), s.lists)
+		}
+	})
+}
+
+func TestNewResultGoesBeforeRetries(t *testing.T) {
+	simulate(t, func(t *testing.T, s *simulation) {
+		for number := range 6 {
+			s.finished(t, number+1)
+		}
+		s.post = func(commit string) error {
+			if commit[0] == '9' {
+				return nil
+			}
+			time.Sleep(30 * time.Second)
+			return forge.ErrUnavailable
+		}
+		s.runFor(t, 30*time.Minute)
+		time.Sleep(20*time.Minute + time.Second)
+		opened := time.Since(s.start)
+		added := s.finished(t, 9)
+		s.pollNow()
+		sleep(9 * time.Minute)
+		// At most one post was under way.
+		if posts := s.posts[added]; len(posts) != 1 || posts[0]-opened > 30*time.Second {
+			t.Errorf("the result of %v was posted after %v", opened, posts)
+		}
+	})
+}
+
+func TestOutdatedResultIsNotPosted(t *testing.T) {
+	simulate(t, func(t *testing.T, s *simulation) {
+		s.finished(t, 1)
+		outdated := s.finished(t, 2)
+		// The second pull request is changed to target another branch while the first result is being posted.
+		s.post = func(string) error {
+			time.Sleep(10 * time.Second)
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			s.open[1].Base = "other"
+			return nil
+		}
+		s.runFor(t, 5*time.Minute)
+		sleep(6 * time.Minute)
+		if posts := s.posts[outdated]; len(posts) > 0 {
+			t.Errorf("the outdated result was posted after %v", posts)
+		}
+	})
+}
+
+// The next poll hands the result over again. The list says nothing about it, so it doesn't have to wait longer.
+func TestListThatFailsDuringPosting(t *testing.T) {
+	simulate(t, func(t *testing.T, s *simulation) {
+		commit := s.finished(t, 1)
+		// These are the ones that posting asks for. Polls ask for the others.
+		s.list = func() error {
+			if n := len(s.lists); n == 2 || n == 4 {
+				return forge.ErrUnavailable
+			}
+			return nil
+		}
+		s.runFor(t, 3*time.Minute)
+		sleep(4 * time.Minute)
+		if got := s.posts[commit]; !slices.Equal(got, minutes(2)) {
+			t.Errorf("posted after %v, want 2m", got)
+		}
+	})
+}
+
+// A poll can look for a commit's plan just before it is saved, and queue it just after.
+func TestCommitIsNotPlannedAgain(t *testing.T) {
+	for _, finished := range []bool{true, false} {
+		var log bytes.Buffer
+		c := config{pollInterval: time.Minute, runTimeout: time.Minute, workDir: t.TempDir(), secretsDir: t.TempDir()}
+		c.run.Results = t.TempDir()
+		s := newServer(c, nil, slog.New(slog.NewTextHandler(&log, nil)))
+		pr := store.PullRequest{Number: 1, Head: strings.Repeat("a", 40)}
+		if finished {
+			run, err := store.Start(c.run.Results, result.KindPlan, pr.Head[:7], &pr, time.Now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := run.Finish(store.Succeeded, time.Now()); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			s.retries.postpone(pr, true)
+		}
+		s.do(t.Context(), queue.Item{Kind: queue.Plan, PR: pr.Number, Commit: pr.Head})
+		if log.Len() > 0 {
+			t.Errorf("finished: %t: the server did something:\n%s", finished, &log)
+		}
+	}
+}

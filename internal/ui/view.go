@@ -12,10 +12,9 @@ import (
 )
 
 const (
-	// contactLost is how much longer than its poll interval the server may be silent. It waits up to 15 minutes while GitHub
-	// is unavailable. During a run it may not poll at all, and contactLostInRun is longer than runs usually take.
-	contactLost      = 20 * time.Minute
-	contactLostInRun = time.Hour
+	// contactLost is how much longer than its poll interval the server may be silent, whether or not something runs. While
+	// GitHub is unavailable it polls less often, but at least every 15 minutes or as often as its interval says.
+	contactLost = 20 * time.Minute
 	// Texts can be of any size, and a page must fit in memory. mostText is how much of one file is read, and pageText is
 	// how much HTML all texts of a page may become.
 	mostText = 1 << 20
@@ -126,12 +125,12 @@ func (v *view) page(title, current string, body any) page {
 
 // activity says what the server is doing. It never says that nothing is happening unless the server said so recently.
 func (v *view) activity() (text, tone string) {
-	tone, limit := "quiet", contactLost
+	tone = "quiet"
 	for _, run := range v.runs.Newest(1) {
 		if run.Outcome() != store.IsRunning {
 			break
 		}
-		limit, tone = contactLostInRun, "info"
+		tone = "info"
 		text = map[result.Kind]string{result.KindPlan: "Planning", result.KindDrift: "Checking for drift", result.KindApply: "Applying"}[run.Kind]
 		if run.PR != 0 {
 			text += fmt.Sprintf(" #%d", run.PR)
@@ -146,7 +145,7 @@ func (v *view) activity() (text, tone string) {
 	}
 	polled := v.moment(v.server.PolledAt)
 	switch {
-	case v.now.Sub(polled.Time)-time.Duration(v.server.PollInterval)*time.Second > limit:
+	case v.now.Sub(polled.Time)-time.Duration(v.server.PollInterval)*time.Second > contactLost:
 		return "No news from the server. It last checked GitHub " + polled.ago(), "warn"
 	case v.server.Blocked != nil:
 		text, tone = "Applies blocked. ", "quiet"

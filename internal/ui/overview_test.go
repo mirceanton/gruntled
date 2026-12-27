@@ -71,14 +71,14 @@ func TestActivity(t *testing.T) {
 		want   string
 	}{
 		"planning":                 {20 * time.Second, nil, "Planning #7. Checked GitHub 20 seconds ago"},
-		"a long plan":              {40 * time.Minute, nil, "Planning #7. Checked GitHub 40 minutes ago"},
+		"silent during a plan":     {40 * time.Minute, nil, "No news from the server. It last checked GitHub 40 minutes ago"},
 		"killed during a plan":     {6 * 24 * time.Hour, nil, "No news from the server. It last checked GitHub 6 days ago"},
 		"blocked during a plan":    {35 * time.Second, blocked, "Applies blocked. Checked GitHub 35 seconds ago"},
 		"blocked and then silence": {3 * time.Hour, blocked, "No news from the server. It last checked GitHub 3 hours ago"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := newResults(t)
-			r.save(t, savedRun{kind: "plan", status: "running", pr: 7, head: "abc", start: now.Add(-test.polled)})
+			r.save(t, savedRun{kind: "plan", status: "running", pr: 7, head: "abc", start: now.Add(-3 * time.Hour)})
 			r.serverStatus(t, now.Add(-test.polled), nil, test.more...)
 			page := r.get(t, "/", 200)
 			inOrder(t, page, test.want)
@@ -268,8 +268,4 @@ func TestSilenceDependsOnThePollInterval(t *testing.T) {
 			t.Errorf("%v after a poll with %v: got %s", test.polled, test.more, text(page))
 		}
 	}
-	r := newResults(t)
-	r.save(t, savedRun{kind: "plan", status: "running", pr: 7, head: "abc", start: now.Add(-90 * time.Minute)})
-	r.serverStatus(t, now.Add(-90*time.Minute), nil, "poll_interval", 3600)
-	inOrder(t, r.get(t, "/", 200), "Planning #7. Checked GitHub")
 }

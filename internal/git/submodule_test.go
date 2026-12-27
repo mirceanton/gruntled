@@ -21,7 +21,7 @@ func TestMissingSubmodules(t *testing.T) {
 	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
 	git := func(dir string, args ...string) {
 		t.Helper()
-		args = append([]string{"-C", filepath.Join(root, dir), "-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "protocol.file.allow=always"}, args...)
+		args = append([]string{"-C", filepath.Join(root, dir), "-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "maintenance.auto=false", "-c", "protocol.file.allow=always"}, args...)
 		if output, err := exec.Command("git", args...).CombinedOutput(); err != nil {
 			t.Fatalf("git %v: %v\n%s", args, err, output)
 		}
