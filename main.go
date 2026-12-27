@@ -47,10 +47,20 @@ func main() {
 		}
 		return
 	}
+	if len(os.Args) == 3 && os.Args[1] == "health" {
+		check, known := map[string]func(context.Context) error{"serve": server.CheckHealth, "ui": ui.CheckHealth}[os.Args[2]]
+		if known {
+			if err := check(context.Background()); err != nil {
+				fmt.Fprintln(os.Stderr, "gruntled:", err)
+				os.Exit(1)
+			}
+			return
+		}
+	}
 	command, full, err := parseArgs(os.Args[1:])
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "gruntled:", err)
-		fmt.Fprintln(os.Stderr, "usage: gruntled plan|drift [--output full] | gruntled serve | gruntled ui | gruntled version")
+		fmt.Fprintln(os.Stderr, "usage: gruntled plan|drift [--output full] | gruntled serve | gruntled ui | gruntled health serve|ui | gruntled version")
 		os.Exit(1)
 	}
 	if command == "version" {
@@ -85,7 +95,7 @@ func exitCode(outcome *run.Outcome) int {
 // parseArgs returns the command, and reports whether private output was requested.
 func parseArgs(args []string) (command string, full bool, err error) {
 	if len(args) == 0 || args[0] != "plan" && args[0] != "drift" && args[0] != "version" {
-		return "", false, errors.New("the command must be plan, drift, serve, ui or version")
+		return "", false, errors.New("the command must be plan, drift, serve, ui, health or version")
 	}
 	command = args[0]
 	flags := flag.NewFlagSet(command, flag.ContinueOnError)

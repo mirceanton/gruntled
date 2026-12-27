@@ -214,6 +214,16 @@ func (r *Runs) Of(pr int, kinds ...result.Kind) iter.Seq[*SavedRun] {
 	}
 }
 
+// IDs returns the IDs of the runs of a kind, newest first.
+func (r *Runs) IDs(kind result.Kind) (names []string) {
+	for _, id := range r.ids {
+		if id.kind == kind {
+			names = append(names, id.name)
+		}
+	}
+	return names
+}
+
 // Get returns one run. The error is fs.ErrNotExist if there is none with that ID, whatever the ID contains.
 func (r *Runs) Get(id string) (*SavedRun, error) {
 	parsed, valid := parseID(id)

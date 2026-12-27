@@ -34,10 +34,44 @@ type historyBody struct {
 	NoRuns      empty
 }
 
+// retention says how long the server keeps runs, or nothing if that isn't known. Without a server, nothing deletes them.
+func (v *view) retention() string {
+	if v.server == nil || v.server.RetainApplies == 0 || v.server.RetainRuns == 0 {
+		return ""
+	}
+	applies, unit := longestUnit(v.server.RetainApplies)
+	others, otherUnit := longestUnit(v.server.RetainRuns)
+	text := fmt.Sprintf("Applies are kept for %s, and other runs for ", amount(applies, unit))
+	if unit == otherUnit {
+		return text + fmt.Sprint(others) + "."
+	}
+	return text + amount(others, otherUnit) + "."
+}
+
+// longestUnit returns a number of seconds in the longest unit in which it is a whole number.
+func longestUnit(seconds int64) (int, string) {
+	for _, unit := range []struct {
+		name    string
+		seconds int64
+	}{{"day", 24 * 60 * 60}, {"hour", 60 * 60}, {"minute", 60}} {
+		if seconds%unit.seconds == 0 {
+			return int(seconds / unit.seconds), unit.name
+		}
+	}
+	return int(seconds), "second"
+}
+
 func (v *view) history(kind, outcome string) historyBody {
 	body := historyBody{Text: "Newest first.", NoRuns: noRuns}
 	if inAll := v.runs.Len(); inAll > maxRuns {
 		body.Text = fmt.Sprintf("Newest first. Only the newest %d of %d are listed.", maxRuns, inAll)
+	}
+	if kept := v.retention(); kept != "" {
+		if body.Text == "Newest first." {
+			body.Text = kept
+		} else {
+			body.Text += " " + kept
+		}
 	}
 	kinds, outcomes := make(map[string]bool), make(map[string]bool)
 	for _, run := range v.runs.Newest(maxRuns) {

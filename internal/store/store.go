@@ -72,7 +72,10 @@ func Start(root string, kind result.Kind, commit string, pr *PullRequest, now ti
 	} else {
 		base += fmt.Sprintf("-pr%d", pr.Number)
 	}
-	deleteLeftovers(runs)
+	if dir, err := os.OpenRoot(root); err == nil {
+		deleteLeftovers(dir)
+		_ = dir.Close()
+	}
 	temporary, err := os.MkdirTemp(runs, temporaryPrefix)
 	if err != nil {
 		return nil, err
@@ -100,17 +103,6 @@ func Start(root string, kind result.Kind, commit string, pr *PullRequest, now ti
 // temporaryPrefix starts the names of runs that are being created or deleted. No reader takes them for a run, so a run
 // appears with its record and disappears as a whole, even if gruntled is killed in between.
 const temporaryPrefix = ".tmp-"
-
-// deleteLeftovers deletes what a killed process left behind. Another process could still use anything newer.
-func deleteLeftovers(runs string) {
-	leftovers, _ := filepath.Glob(filepath.Join(runs, temporaryPrefix+"*"))
-	for _, dir := range leftovers {
-		if info, err := os.Stat(dir); err == nil && time.Since(info.ModTime()) > time.Hour {
-			// The next run tries again.
-			_ = os.RemoveAll(dir)
-		}
-	}
-}
 
 // Finish records how the run ended. Call it after saving everything else.
 func (r *Run) Finish(status Status, now time.Time) error {

@@ -3,6 +3,7 @@ package ui
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"io"
@@ -21,6 +22,7 @@ import (
 	// The image has no time zones of its own, and TZ says which one to show.
 	_ "time/tzdata"
 
+	"github.com/mirceanton/gruntled/internal/health"
 	"github.com/mirceanton/gruntled/internal/run"
 	"github.com/mirceanton/gruntled/internal/store"
 )
@@ -57,11 +59,7 @@ func Run(ctx context.Context, log io.Writer) error {
 	if err != nil {
 		return err
 	}
-	address := os.Getenv("GRUNTLED_UI_ADDRESS")
-	if address == "" {
-		address = "127.0.0.1:8080"
-	}
-	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", address)
+	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", address())
 	if err != nil {
 		return err
 	}
@@ -92,6 +90,13 @@ func Run(ctx context.Context, log io.Writer) error {
 	logger.Info("stopped")
 	return nil
 }
+
+func address() string {
+	return cmp.Or(os.Getenv("GRUNTLED_UI_ADDRESS"), "127.0.0.1:8080")
+}
+
+// CheckHealth returns an error unless a UI with the same GRUNTLED_UI_ADDRESS is healthy.
+func CheckHealth(ctx context.Context) error { return health.Check(ctx, address()) }
 
 // checkAccess refuses to start next to gruntled's secrets, because only a mistake can put them there. Other access that
 // the UI doesn't need is normal on a laptop, so it only gets a warning.
@@ -200,7 +205,7 @@ func (h *handler) protect(next http.Handler) http.Handler {
 			return
 		}
 		// Health checks use whatever name the container has, and the answer is not private.
-		if r.URL.Path == "/healthz" {
+		if r.URL.Path == health.Path {
 			h.health(w)
 			return
 		}

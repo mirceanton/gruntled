@@ -38,6 +38,10 @@ type server struct {
 	wake chan struct{}
 	// unposted holds the commits whose results the last poll found unposted.
 	unposted chan []store.PullRequest
+	// expired takes what each poll found out about open pull requests, so that old runs can be deleted.
+	expired chan store.OpenPullRequests
+	// monitor is what the metrics and the health check know.
+	monitor *monitor
 	// reporting protects the file with the details of the last problem. claiming can be locked while it is held.
 	reporting sync.Mutex
 }
@@ -62,8 +66,14 @@ func Run(ctx context.Context, log io.Writer) error {
 	if err := config.claim(); errors.Is(err, errForeign) {
 		return err
 	}
+	listener, err := listen(ctx, config.metricsAddress)
+	if err != nil {
+		return err
+	}
 	s := newServer(config, forge.NewGitHub(config.github), slog.New(slog.NewTextHandler(log, nil)))
 	s.log.Info("watching pull requests", "repo", config.github.Repo, "branch", config.branch, "interval", config.pollInterval)
+	stopServing := s.serve(listener)
+	defer stopServing()
 	s.run(ctx)
 	s.log.Info("stopped")
 	return nil
@@ -74,6 +84,7 @@ func newServer(config config, github forge.Forge, log *slog.Logger) *server {
 		config: config, forge: github, log: log,
 		retries: newRetries(config.pollInterval), posts: newRetries(config.pollInterval),
 		wake: make(chan struct{}, 1), unposted: make(chan []store.PullRequest, 1),
+		expired: make(chan store.OpenPullRequests, 1), monitor: newMonitor(config),
 	}
 	s.queue = queue.New(s.do)
 	return s
@@ -84,6 +95,7 @@ func (s *server) run(ctx context.Context) {
 	var working sync.WaitGroup
 	working.Go(func() { s.queue.Run(ctx) })
 	working.Go(func() { s.postResults(ctx) })
+	working.Go(func() { s.deleteExpired(ctx) })
 	s.watch(ctx)
 	working.Wait()
 }
@@ -94,6 +106,7 @@ func (s *server) watch(ctx context.Context) {
 	wait := s.config.pollInterval
 	var next time.Time
 	for woken := false; ctx.Err() == nil; {
+		s.monitor.pollStarts()
 		if s.poll(ctx) {
 			wait = s.config.pollInterval
 			next = time.Now().Add(wait)
@@ -139,9 +152,11 @@ func (s *server) report(message string, err error, about ...any) {
 // results that must be posted. It reports whether GitHub was available.
 func (s *server) poll(ctx context.Context) (available bool) {
 	open, err := s.list(ctx)
+	s.expire(open, err == nil)
 	if err != nil {
 		return !errors.Is(err, forge.ErrUnavailable)
 	}
+	s.monitor.pollWorked()
 	// This comes before the plans are queued, because they take their titles from it.
 	s.saveStatus(open)
 	commits := s.commits(open)
@@ -211,7 +226,8 @@ func (s *server) skipped(pr forge.PullRequest) store.Skipped {
 func (s *server) saveStatus(open []forge.PullRequest) {
 	status := store.ServerStatus{Repo: s.config.github.Repo, Branch: s.config.branch, PolledAt: time.Now(),
 		// Rounded up, so that a short interval doesn't look like an unknown one.
-		PollInterval: int64(math.Ceil(s.config.pollInterval.Seconds()))}
+		PollInterval:  int64(math.Ceil(s.config.pollInterval.Seconds())),
+		RetainApplies: int64(math.Ceil(s.config.retention.Applies.Seconds())), RetainRuns: int64(math.Ceil(s.config.retention.Others.Seconds()))}
 	for _, pr := range open {
 		status.PullRequests = append(status.PullRequests,
 			store.OpenPullRequest{Number: pr.Number, Title: pr.Title, Head: pr.Head, Skipped: s.skipped(pr)})

@@ -23,6 +23,9 @@ type ServerStatus struct {
 	PullRequests []OpenPullRequest `json:"pull_requests"`
 	// PollInterval is how many seconds the server waits between polls while GitHub is available. It is 0 if that isn't known.
 	PollInterval int64 `json:"poll_interval,omitempty"`
+	// RetainApplies and RetainRuns are how many seconds applies and other runs are kept. They are 0 if that isn't known.
+	RetainApplies int64 `json:"retain_applies,omitempty"`
+	RetainRuns    int64 `json:"retain_runs,omitempty"`
 	// Blocked is set while applies are blocked, and NextDriftCheck while one is scheduled. The server does neither yet.
 	Blocked        *Blocked   `json:"blocked,omitempty"`
 	NextDriftCheck *time.Time `json:"next_drift_check,omitempty"`
@@ -83,8 +86,10 @@ func ReadServerStatus(root string) (*ServerStatus, error) {
 		return nil, errors.New("status.json was written by another version of gruntled")
 	case status.PullRequests == nil || status.PolledAt.IsZero():
 		return nil, errors.New("status.json is incomplete")
-	case status.PollInterval < 0 || status.PollInterval > math.MaxInt64/int64(time.Second):
+	case !possible(status.PollInterval):
 		return nil, errors.New("status.json has an impossible poll interval")
+	case !possible(status.RetainApplies) || !possible(status.RetainRuns):
+		return nil, errors.New("status.json has an impossible period")
 	}
 	for _, pr := range status.PullRequests {
 		// Without these, a pull request could be shown with another one's plan.
@@ -94,3 +99,6 @@ func ReadServerStatus(root string) (*ServerStatus, error) {
 	}
 	return &status, nil
 }
+
+// possible reports whether a number of seconds can be a time.Duration that isn't negative.
+func possible(seconds int64) bool { return seconds >= 0 && seconds <= math.MaxInt64/int64(time.Second) }
