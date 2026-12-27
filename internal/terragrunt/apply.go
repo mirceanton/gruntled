@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/mirceanton/gruntled/internal/block"
+	"github.com/mirceanton/gruntled/internal/disk"
 	"github.com/mirceanton/gruntled/internal/process"
 )
 
@@ -52,6 +53,8 @@ type Applied struct {
 	// Units is sorted by name.
 	Units   []Unit
 	Unsaved Unsaved
+	// NoSpace means that a unit failed, and each one that did was only refused because there was too little space.
+	NoSpace bool
 }
 
 // Unsaved is what is known about states that an apply didn't save. Until someone recovers them, another apply can create
@@ -130,12 +133,17 @@ func ApplyAll(ctx context.Context, dir string, env []string, scratch string, blo
 	}
 	reportFile := filepath.Join(scratch, "report.json")
 
-	cmd := command(context.WithoutCancel(ctx), dir, env, "terragrunt", "run", "--all", "--non-interactive",
+	arguments := []string{"run", "--all", "--non-interactive"}
+	if most := mostAtOnce(blocks.State, env, len(planned)); most > 0 {
+		fmt.Fprintf(log, "There is little space left, so at most %d units are applied at once.\n", most)
+		arguments = append(arguments, "--parallelism", strconv.Itoa(most))
+	}
+	cmd := command(context.WithoutCancel(ctx), dir, env, "terragrunt", append(arguments,
 		"--no-filters-file", "--tf-path", tofu, "--download-dir", downloads,
 		// There are no saved plans here. This only makes Terragrunt tell the stand-in which unit it applies.
 		"--out-dir", applies,
 		"--report-file", reportFile, "--report-format", "json",
-		"--", "apply", "-auto-approve", "-lock-timeout=5m")
+		"--", "apply", "-auto-approve", "-lock-timeout=5m")...)
 	// Without this, Terragrunt reads the outputs of some dependencies in a way that terragrunt render can't, which checkMocks
 	// uses. It would also fill in the mocks of a stack's units one by one, which render doesn't show.
 	cmd.Env = append(withoutSettings(cmd.Env, applySettings), "TG_NO_DEPENDENCY_FETCH_OUTPUT_FROM_STATE=true")
@@ -178,6 +186,7 @@ func ApplyAll(ctx context.Context, dir string, env []string, scratch string, blo
 		}
 	}
 	result := Applied{Started: true, Units: applyResults(found, planned, applies)}
+	result.NoSpace = onlyLackedSpace(found, result.Units, applies)
 	unsaved, searchErr := UnsavedState(dir)
 	err = errors.Join(err, private(errors.New("can't tell whether every state was saved"), searchErr))
 	for _, file := range unsaved {
@@ -204,6 +213,46 @@ func ApplyAll(ctx context.Context, dir string, env []string, scratch string, blo
 	}
 	fmt.Fprintf(log, "The apply isn't complete, so the downloaded sources stay in %s\n", downloads)
 	return result, errors.Join(err, ctx.Err())
+}
+
+// mostAtOnce returns how many units can be applied at the same time, or 0 if the space for that doesn't matter. Each needs some of its
+// own, and there must be enough left once they all have it. Otherwise units would be refused only because others were quicker.
+func mostAtOnce(state string, env []string, units int) int {
+	// The directory may not exist yet, but it will be on the same volume.
+	for ; filepath.Dir(state) != state; state = filepath.Dir(state) {
+		if _, err := os.Stat(state); !errors.Is(err, fs.ErrNotExist) {
+			break
+		}
+	}
+	free, err := disk.Free(state)
+	if err != nil || free >= disk.ForApply+uint64(units)*block.Reserved {
+		return 0
+	}
+	most := 1
+	if free > disk.ForApply {
+		most = max(1, int((free-disk.ForApply)/block.Reserved))
+	}
+	if wanted, err := strconv.Atoi(getenv(env, "TG_PARALLELISM")); err == nil && wanted > 0 && wanted <= most {
+		return 0
+	}
+	return most
+}
+
+// onlyLackedSpace reports whether units failed, but each only because the stand-in refused it for lack of space.
+func onlyLackedSpace(found []foundUnit, units []Unit, applies string) bool {
+	lacked := false
+	for _, f := range found {
+		i := slices.IndexFunc(units, func(u Unit) bool { return u.Name == f.name })
+		if i < 0 || units[i].Applied == Succeeded || units[i].Applied != Failed && f.report.Name != "" {
+			// One that depends on a unit that failed isn't tried.
+			continue
+		}
+		if err := readRecord(filepath.Join(applies, f.path, planFile)+recordSuffix, ""); err == nil || err.Error() != errNoSpace.Error() {
+			return false
+		}
+		lacked = true
+	}
+	return lacked
 }
 
 var errScratch = errors.New("can't write to the scratch directory")

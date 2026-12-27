@@ -4,7 +4,7 @@ A private GitOps runner for Terragrunt and OpenTofu.
 
 Status: agreed design, being built in the order of section 12. First versions of `gruntled plan`, `gruntled apply`,
 `gruntled unblock`, `gruntled drift`, `gruntled serve` and `gruntled ui` exist. The server applies when `main` changes if that is
-turned on, but it shouldn't be before shutdown and crash recovery exist, see section 9. Date: 2026-12-27.
+turned on. Date: 2026-12-28.
 
 ## 1. Summary
 
@@ -141,6 +141,7 @@ Both containers use the same image.
 /data/state/pull-requests.json     which answers open PRs already have, and their attempts, see "Queue" and "Attempts"
 /data/state/last-applied.json      last commit applied successfully, and the attempts since, see "Apply" in section 5
 /data/state/blocked/               one record for each state that may not be saved, see section 9
+/data/state/apply-journal          what the server's last apply began and saved, see "Crash recovery" in section 9
 /scratch/<run-id>/                 saved plans and plan JSON
 ```
 
@@ -178,8 +179,8 @@ works on a full volume. These always stay:
   copy of a state, or say where that is. `run.json` has `state_unsaved: true` then. The blocks themselves can't tell, because the CLI
   keeps its own somewhere else. These runs stay after `gruntled unblock` too, and the user can delete them then.
 - An apply that never said how it ended. `gruntled apply` may be running it on the same results directory, and it doesn't take the
-  server's lock. If its period is over, the log says that such applies are kept. Once crash recovery exists, it gives killed ones
-  an end.
+  server's lock. If its period is over, the log says that such applies are kept. The server gives its own an end when it starts, see
+  "Crash recovery" in section 9.
 - A run that can't be read at the moment, or that another version of gruntled wrote, because it may be the last good one. If its
   period is over, the log says that such runs are kept. A run is damaged, and can be deleted, only if `run.json` or `summary.json`
   is missing, isn't JSON or contradicts something.
@@ -707,8 +708,10 @@ On the server, this comes before it:
 5. It deletes the checkout of the last apply and makes a new one in `/data/work/apply`. That is a repo of its own, without a link to
    the server's clone, because the clone can be deleted while someone recovers a state in the checkout.
 6. If less than 256 MiB are left for the checkout, the state directory or scratch, it deletes the clone, because many units are applied at
-   once and 8 MiB are reserved for each. If less than 16 MiB are left even then, no unit could be applied. So nothing starts, the attempt
-   doesn't count, and the log says so. An apply that fills a volume gives back what it had reserved, so afterwards the volume may no longer
+   once and 9 MiB are reserved for each. If less than 16 MiB are left even then, or 25 MiB in the state directory, where that is reserved,
+   no unit could be applied. So nothing starts, the attempt doesn't count, and the log says so. It checks this again after the plan. If there
+   isn't enough for all units at once, `--parallelism` limits them, so that they don't take the space from each other. If something else
+   takes it during the apply, and units fail only because they were refused for that, the attempt doesn't count either. An apply that fills a volume gives back what it had reserved, so afterwards the volume may no longer
    count as full, although it is too full for the next apply.
 
 The checkout is deleted before the next plan, drift check or apply, unless there is a block, an apply is still running or there is an
@@ -726,26 +729,30 @@ start.
 
 | What happens | `attempts` in `last-applied.json` | What the server does next |
 |---|---|---|
-| `main` has a new commit | Those of the commit before are forgotten | Starts an attempt |
+| `main` has a new commit | Those of the commit before move to `attempts_before`, until a fetch confirms that this one is the newest | Starts an attempt |
 | An attempt starts | `count` is one higher, `running` | Fetches and compares |
 | No infrastructure file differs | Empty. `unchanged` names the commit | Nothing |
 | Applies are blocked | `count` is one lower, `blocked` | Waits for `gruntled unblock`, then starts an attempt |
 | GitHub or the server is to blame, before the plan | `count` is one lower, `wait` | Starts an attempt after the wait |
-| The plan is done and the apply starts | `applying`. `partial` is set too, until an apply succeeds | Applies. If this can't be saved, it doesn't |
+| The plan is done and the apply starts | `applying`, and `run` names it. `partial` is set too, until an apply succeeds | Applies. If this can't be saved, it doesn't |
 | Every unit was applied | Empty. `commit` and `run` are the new ones | Nothing |
 | The attempt failed | Not `running`. `wait`, or `gave_up` after the last attempt | Starts an attempt after the wait, or nothing until the next push |
 | It took too long, or a state may be lost | `gave_up` | Nothing until the next push |
 | The server is stopped normally | `count` is one lower, not `running` | The next server starts an attempt |
 | The server is killed while `running` | The next server treats it as a failed attempt, or sets `gave_up` if there is a block or an `errored.tfstate` | As after a failed attempt |
-| The server is killed while `applying` | `gave_up` | Nothing until the next push |
+| The server is killed while `applying`, and the journal proves that every state is saved | As in the row above. `left_locks` says which locks it may have left, until an apply succeeds | As after a failed attempt |
+| The server is killed while `applying`, and anything is unclear | `gave_up` | Nothing until the next push |
 
-Going back to an earlier commit counts as a new push. If `GRUNTLED_BRANCH` is changed, the newest commit of the new branch is compared with the last
+Going back to an earlier commit counts as a new push. GitHub can answer with an older commit for a while, though. That isn't one: its attempts
+don't replace those of the newest commit for good before a fetch has confirmed it. Otherwise the server would forget that it gave up a
+commit that lost a state, and apply it again. If `GRUNTLED_BRANCH` is changed, the newest commit of the new branch is compared with the last
 successful apply like any other, so it is applied at once if infrastructure files differ.
 
 **If something can't be saved** at the end of an apply, for example because a volume is full, the server first makes space: it deletes the
 clone and what plans have left, but nothing of the apply. It keeps in memory what still can't be saved, and tries again with every poll, also
-without GitHub. The log says so once. The check is posted once the run could be saved. If the server is restarted before that, the run
-stays `running` until crash recovery exists.
+without GitHub. The log says so once. The apply still counts as successful if every unit was applied, so the open PRs are planned again at once. The check is
+posted once the run could be saved. If the server is restarted before that, the next one gives the run an end, see "Crash recovery" in
+section 9.
 
 Checks are posted for the newest 20 applies only, because reading all of them with each poll would take too long. So after an outage with
 more applies than that, some commits have no check.
@@ -911,7 +918,8 @@ Holds the run's kind, commit, attempt number, start and end times, status and th
 `head` with the full hash of the commit, `posted_at` once GitHub has the check, and `applied_run` with the ID of the last successful
 apply before a plan. A PR run also has `pr` and the PR's `title`. It also has `removed_units`
 like `summary.json`, and `not_planned` with the value `merge_conflict` after one, because a run that fails early has no
-`summary.json`. The other values are `gave_up` and `unsaved_state`, see "Attempts" in section 5, and `committed_state`, see section 9. No other kind of run has either of the two.
+`summary.json`. The other values are `gave_up` and `unsaved_state`, see "Attempts" in section 5, and `committed_state`, see section 9. No other kind of run has
+`pr` or one of these values. An interrupted apply of the server that never said how it ended has one of five others, see "Crash recovery" in section 9.
 
 Plans take no lock, so theirs has no lock identity. An apply's is the `user@host` that OpenTofu writes into its locks. Status is `running`, `succeeded`, `failed`, `interrupted` or `blocked`. A drift check that finds drift has `succeeded`. Files are written to a temporary name and then renamed, so the UI never reads half a file.
 
@@ -1103,12 +1111,11 @@ On the server, a commit whose attempts have all failed isn't applied again. The 
 also survives a restart. A commit whose apply may have lost a state is never applied again, not even after `gruntled unblock`, because the
 operator has to look at the result first. A commit that only came while applies were blocked is applied after `gruntled unblock`.
 
-After a restart, an attempt that never ended counts. It is repeated only if its apply hadn't started. Otherwise a state may be lost, and a
-missing block doesn't prove the opposite, because the operator can have run `gruntled unblock` before the server started again. So
-`last-applied.json` says that the apply starts before it does, `gruntled unblock` doesn't change that, and the server reads it before it asks
-GitHub for anything. This also gives up a commit whose apply was killed between two units, when nothing is lost. If the server is stopped normally during an
-apply, OpenTofu is interrupted as described in "Shutdown", and the attempt doesn't count. Until steps 1 to 3 there exist, an apply isn't
-allowed to finish, so **don't turn on `APPLY_ON_PUSH` before that**. The server warns about it when it starts.
+After a restart, an attempt that never ended counts. It is repeated only if it is certain that no state was lost, see "Crash recovery". A
+missing block doesn't prove that, because the operator can have run `gruntled unblock` before the server started again. So
+`last-applied.json` says that the apply starts before it does, `gruntled unblock` changes neither that nor the journal, and the server reads
+both before it asks GitHub for anything. If the server is stopped normally and has to interrupt an apply, as described in "Shutdown", the
+attempt doesn't count.
 
 ### Blocked applies
 
@@ -1125,8 +1132,8 @@ An apply blocks later ones if any of this is true:
 **Records.** Each apply of a unit has its own files in `blocked/` of the state directory. A `.json` record holds the time, the run,
 the unit and the working directory. Next to it, `.stdout` and `.stderr` hold what OpenTofu prints. They can contain a state, so all of it
 is private. The stand-in flushes the record to disk before OpenTofu may change anything, and deletes it only once the state is known
-to be saved. So nothing has to be written after a failure, and a crash at any point in between blocks. Nothing distinguishes a crash
-that lost a state from one that didn't, so both need `gruntled unblock`.
+to be saved. So nothing has to be written after a failure, and a crash at any point in between blocks. Once OpenTofu may have changed
+something, nothing distinguishes a crash that lost the state from one that didn't, so both need `gruntled unblock`.
 
 OpenTofu inherits a lock on `.stdout`. As long as it holds that, the record means that an apply is running, and doesn't block a run
 from starting. If OpenTofu fails before its question, nothing has changed. Then there is no record, unless it says that it couldn't
@@ -1161,8 +1168,8 @@ This leaves some gaps:
   has the lock. One that a hook runs during a plan, or without the stand-in, has no record. Only its `errored.tfstate` blocks.
 
 **Space.** OpenTofu may fail to write `errored.tfstate` for the same reason as the state. So 8 MiB are reserved for `.stderr`, where it prints the state, before
-it starts, where the file system can do that, and the record already exists. No apply starts with less than 16 MiB left in the
-checkout, the state directory or scratch. A state larger than the reservation, or a disk that fails, can still lose the state, but not
+it starts, and 1 MiB for `.stdout`, where the file system can do that, and the record already exists. No apply starts with less than 16 MiB left in the
+checkout, the state directory or scratch after that. A state larger than the reservation, or a disk that fails, can still lose the state, but not
 the block. The outputs are kept in the state directory because scratch and the results can be gone with a container.
 
 **States that plans leave.** Plans and drift checks aren't blocked, and save no state themselves. But a hook in one can apply something. The
@@ -1222,7 +1229,10 @@ with `--output full`. If a record is damaged or its checkout is gone for good, t
 
 1. On SIGTERM, stop polling and taking new work. Cancel a running plan.
 2. Let a running apply finish. Terragrunt runs in its own process group so it doesn't receive the container's signal.
-3. One minute before the grace period ends, stop the apply as described below, so OpenTofu can stop and save state.
+3. One minute before `SHUTDOWN_TIMEOUT` ends, stop the apply as described below, so OpenTofu can stop and save state. If the timeout is
+   shorter than two minutes, this happens after half of it. The run is `interrupted`, and the next server applies the commit again.
+
+Meanwhile the server is healthy, so nothing restarts it. The check of the apply is posted by the next server.
 
 `gruntled apply` has no queue, so it skips to step 3 after the first SIGINT, SIGTERM, SIGHUP or SIGQUIT. An apply stops like this:
 
@@ -1252,11 +1262,41 @@ Set the container's stop timeout above the longest normal apply, starting with 1
 
 On startup, any `run.json` still marked `running` becomes `interrupted`. For an interrupted apply:
 
-1. If there is a block, or the apply checkout contains `errored.tfstate`, applies are blocked, so alert and stop here. The server
+1. If there is a block, or the work directory contains `errored.tfstate`, applies are blocked, so alert and stop here. The server
    can't clear a block itself: after a crash during an apply, nobody knows what OpenTofu saved.
-2. Otherwise, find leftover locks. Clear a lock only if its recorded owner matches this app's previous run.
-3. If a lock belongs to anyone else, leave it and alert.
-4. Queue an apply of current `main`, unless it is the commit whose apply was killed. That one isn't applied again, see above.
+2. Otherwise, look for leftover locks before each unit's next apply. Clear a lock only if its recorded owner matches this app's previous run.
+3. If a lock belongs to anyone else, leave it. The apply waits for it as usual and then fails, and the log says why.
+4. Apply current `main`. The commit whose apply was killed is only applied again if it is certain that no state was lost.
+
+**The journal** gives that certainty. Something that is missing, such as a block, can't: `gruntled unblock`, a manual cleanup and a full volume all
+look like that too. So the server's applies write `apply-journal` in the state directory, and nothing starts if that fails:
+
+- The server replaces it by an empty one for the run before `last-applied.json` says `applying`.
+- The stand-in adds that a unit is opened before OpenTofu can lock its state, that an apply begins before it approves it, and that this
+  apply saved its state once its record is deleted. Each line is flushed to disk before the next step.
+- An OpenTofu command of a hook that goes through the stand-in and can change a state counts as an apply that never saves.
+- The next server closes it, after which nothing that outlived the last one can begin an apply. No state was lost only if the journal
+  is complete, belongs to the run in `last-applied.json`, and each apply that began has saved its state, and if there is neither a block nor
+  an `errored.tfstate`. Damage or a missing line can only take proof away.
+
+OpenTofu that a hook runs itself, without the stand-in, isn't in the journal. Only an `errored.tfstate` shows that it lost a state.
+
+**Leftover locks.** Before OpenTofu starts for a unit that the killed run had opened, the stand-in asks who holds the lock, with a
+`tofu force-unlock` for an ID that no lock has. It clears the lock by its exact ID if the owner is the run's `lock_identity`, the operation is an
+apply, and it was created between the start of that run and the start of the next server. This works for `s3` with a lock only. On other
+backends, the lock stays, and so it does if a state may be lost, because then the operator has to look first. The run's private log names each lock that was cleared.
+
+**What the run and its check say.** `not_planned` in `run.json` holds what is known about an apply without an end:
+
+| Value | Meaning | Check |
+|---|---|---|
+| `killed_early` | Nothing was applied yet | `failure`, "Interrupted" |
+| `killed_safely` | Something may have been applied, and every state is saved | `failure`, "Interrupted" |
+| `killed_unsafely` | A state may not be saved | `failure`, "Interrupted, and a state may not be saved" |
+| `killed_late` | Every unit was applied, but the end couldn't be saved | `success`, "Applied to every unit" |
+| `result_lost` | Its end couldn't be saved, but the journal proves that every state is | `failure`, "The result is lost" |
+
+A later attempt replaces the check on the same commit.
 
 ### Recovering from a blocked state
 
@@ -1297,7 +1337,7 @@ All variables use the `GRUNTLED_` prefix.
 | `PUBLIC_URL` | required by `serve` | Base URL for links. `ui` answers to this host too, see section 8. If the URL has a path, all its pages are under that path, and a reverse proxy has to pass the path on. `/healthz` stays where it is |
 | `UI_ADDRESS` | `127.0.0.1:8080`, or `:8080` in the image | Where `gruntled ui` listens |
 | `METRICS_ADDRESS` | `127.0.0.1:8081`, or `:8081` in the image | Where `gruntled serve` answers for metrics and health |
-| `APPLY_ON_PUSH` | `false` | Apply when `main` changes. Only `true` and `false` are allowed. Leave it off until shutdown and crash recovery exist, see section 9 |
+| `APPLY_ON_PUSH` | `false` | Apply when `main` changes. Only `true` and `false` are allowed |
 | `APPLY_SCHEDULE` | empty | Cron schedule for full applies |
 | `DRIFT_SCHEDULE` | empty | Cron schedule for drift checks |
 | `DRIFT_ISSUE` | `false` | Keep one GitHub issue updated |
@@ -1612,7 +1652,8 @@ failure using Terragrunt alone, before `gruntled` is involved.
 Levels 1 to 3 are self-contained: one command starts the containers, runs the tests and removes everything it created.
 They also run in CI. Level 3 must cover:
 
-- A container killed mid-apply, and one stopped normally mid-apply.
+- A container killed mid-apply, one stopped normally mid-apply, and one that can't wait for the apply when it is stopped.
+- A lock that a killed apply left, and one of someone else in its place.
 - A second container on the same volume, and one that starts after another was killed.
 - A plan that is outdated, and one that never ends.
 - A PR that crashes the server at each attempt, and one with links that would need more memory than the server has.
@@ -1627,7 +1668,6 @@ They also run in CI. Level 3 must cover:
 - A server that is killed during an apply, started while GitHub is down, and unblocked before GitHub is back.
 - A credential replaced while the server is running.
 - A results volume without any space, and old runs that expire with and without GitHub.
-- A lock held by someone else.
 - A failed drift check while a drift issue is open.
 - A sensitive marker value in the fixtures, which must never reach the fake GitHub API, container logs or public summary.
 

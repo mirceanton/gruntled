@@ -933,11 +933,175 @@ resource "terraform_data" "replica" {`)
 	last := hub.Push(t)
 	hub.SetPullRequest(3, last)
 	waitFor(t, "a plan", func() bool { return len(hub.Checks(last)) == 1 })
-	if found := runs(t, "apply"); len(found) != applies || len(hub.Checks(killed)) != 0 {
-		t.Errorf("got applies %v, want %d, and checks %+v", found, applies, hub.Checks(killed))
+	if found := runs(t, "apply"); len(found) != applies {
+		t.Errorf("got applies %v, want %d", found, applies)
 	}
+	expect(killed, "failure", "Interrupted, and a state may not be saved")
 	if strings.Contains(hub.Received(), marker) || strings.Contains(hub.Received(), "terraform_data") {
 		t.Error("GitHub got something private")
+	}
+}
+
+// TestStops plays GitHub for a server that test/level3.sh stops and kills while it applies.
+func TestStops(t *testing.T) {
+	hub := serveSecrets(t)
+	project := hub.Work
+	const lock = "infrastructure/database/terraform.tfstate.tflock"
+	target, err := url.Parse(s3Endpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// While hold is set, OpenTofu gets the lock of a state but not the state. So it can't have asked for approval.
+	var hold, locked atomic.Bool
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	storage := &http.Server{Addr: ":9100", ReadHeaderTimeout: time.Minute, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if hold.Load() && locked.Load() && strings.HasSuffix(r.URL.Path, strings.TrimSuffix(lock, ".tflock")) {
+			<-r.Context().Done()
+			return
+		}
+		proxy.ServeHTTP(w, r)
+		if hold.Load() && r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, lock) {
+			locked.Store(true)
+		}
+	})}
+	go func() { _ = storage.ListenAndServe() }()
+	t.Cleanup(func() { _ = storage.Close() })
+	name := regexp.MustCompile(`s3_bucket += "(.*)"`)
+	backend, err := os.ReadFile(filepath.Join(project, "backend.hcl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	object := name.FindStringSubmatch(string(backend))[1] + "/" + lock
+
+	signal := func(name string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join("/data", name), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	signalled := func(name string) func() bool { return func() bool { return exists(filepath.Join("/data", name)) } }
+	latest := func(commit string) github.Check {
+		if checks := hub.Checks(commit); len(checks) > 0 {
+			return checks[len(checks)-1]
+		}
+		return github.Check{}
+	}
+	applied := func(commit string) {
+		t.Helper()
+		waitFor(t, "the apply of "+commit, func() bool { return latest(commit).Output.Title == "Applied to 7 units" })
+	}
+	// killed returns the reasons of the applies that a server didn't finish.
+	killed := func() (why []string) {
+		t.Helper()
+		for _, dir := range runs(t, "apply") {
+			var run struct {
+				Why string `json:"not_planned"`
+			}
+			if data, err := os.ReadFile(filepath.Join(dir, "run.json")); err != nil {
+				t.Fatal(err)
+			} else if err := json.Unmarshal(data, &run); err != nil {
+				t.Fatal(err)
+			}
+			if strings.HasPrefix(run.Why, "killed_") {
+				why = append(why, run.Why)
+			}
+		}
+		return why
+	}
+	const main = "infrastructure/database/main.tf"
+	slow := func(step string) string {
+		return fmt.Sprintf("touch /data/%[1]s-started && while ! [ -e /data/%[1]s-finish ]; do sleep 0.1; done", step)
+	}
+
+	waitFor(t, "a clean drift check", func() bool {
+		response, err := http.Get("http://runner:8081/metrics")
+		if err != nil {
+			return false
+		}
+		_ = response.Body.Close()
+		return strings.Contains(metrics(t, "runner"), `gruntled_units{kind="drift",status="no_changes"} 7`)
+	})
+
+	t.Log("a stop during an apply, which finishes")
+	edit(t, filepath.Join(project, "backend.hcl"), s3Endpoint, "http://github:9100")
+	edit(t, filepath.Join(project, main), `resource "terraform_data" "database" {`, `resource "terraform_data" "slow" {
+  triggers_replace = "stop"
+  provisioner "local-exec" {
+    command = "`+slow("stop")+`"
+  }
+}
+
+resource "terraform_data" "database" {`)
+	// test/level3.sh waits for the file, stops the server and lets the apply go on.
+	applied(hub.Push(t))
+
+	t.Log("a stop that can't wait for the apply")
+	edit(t, filepath.Join(project, main), slow("stop"), slow("hurry"))
+	edit(t, filepath.Join(project, main), `"stop"`, `"hurry"`)
+	hurried := hub.Push(t)
+	waitFor(t, "the end of the server", signalled("hurried"))
+	if state := pullState(t, project, "database"); !strings.Contains(state, `"tainted"`) {
+		t.Errorf("the state wasn't saved:\n%s", state)
+	}
+	if _, err := s3("HEAD", object, "--head"); err == nil {
+		t.Error("the state is still locked")
+	}
+	shell(t, project, "find . -name .terragrunt-cache -prune -exec rm -r {} + ; find . -name .terraform -prune -exec rm -r {} +")
+	signal("hurry-finish")
+	signal("state-checked")
+	applied(hurried)
+
+	t.Log("a server that is killed before it approves anything")
+	hold.Store(true)
+	edit(t, filepath.Join(project, main), `"hurry"`, `"kill"`)
+	repeated := hub.Push(t)
+	waitFor(t, "the lock", locked.Load)
+	left, err := s3("GET", object)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signal("locked")
+	waitFor(t, "the kill", signalled("killed"))
+	if now, err := s3("GET", object); err != nil || string(now) != string(left) {
+		t.Errorf("got lock %s, %v, want %s", now, err, left)
+	}
+	hold.Store(false)
+	signal("restart")
+	applied(repeated)
+	if why := killed(); !slices.Equal(why, []string{"killed_safely"}) {
+		t.Errorf("got %q", why)
+	}
+
+	t.Log("the same with a lock of someone else")
+	locked.Store(false)
+	hold.Store(true)
+	edit(t, filepath.Join(project, main), `"kill"`, `"foreign"`)
+	foreign := hub.Push(t)
+	waitFor(t, "the lock", locked.Load)
+	signal("locked-again")
+	waitFor(t, "the kill", signalled("killed-again"))
+	owner := regexp.MustCompile(`"Who":"[^"]*"`)
+	if left, err = s3("GET", object); err != nil || !owner.Match(left) {
+		t.Fatalf("got lock %s, %v", left, err)
+	}
+	theirs := owner.ReplaceAllString(string(left), `"Who":"someone@elsewhere"`)
+	if _, err := s3("PUT", object, "--data-binary", theirs); err != nil {
+		t.Fatal(err)
+	}
+	hold.Store(false)
+	signal("restart-again")
+	// OpenTofu waits for the lock for 5 minutes, and so does waitFor.
+	time.Sleep(4 * time.Minute)
+	waitFor(t, "the end of the apply", func() bool { return latest(foreign).Output.Title == "Not every unit was applied" })
+	if now, err := s3("GET", object); err != nil || string(now) != theirs {
+		t.Errorf("got lock %s, %v, want %s", now, err, theirs)
+	}
+	if _, err := s3("DELETE", object); err != nil {
+		t.Fatal(err)
+	}
+	applied(foreign)
+	if strings.Contains(hub.Received(), "someone@elsewhere") {
+		t.Error("GitHub got who holds the lock")
 	}
 }
 
@@ -966,7 +1130,7 @@ func TestAttempts(t *testing.T) {
 	started := func() (hanging, attempts int) {
 		for _, dir := range runs(t, "pr1") {
 			data, err := os.ReadFile(filepath.Join(dir, "run.json"))
-			if err == nil && strings.Contains(string(data), `"running"`) {
+			if err == nil && (strings.Contains(string(data), `"running"`) || strings.Contains(string(data), `"interrupted"`)) {
 				attempts++
 			}
 		}
@@ -1139,6 +1303,12 @@ func TestDownloads(t *testing.T) {
 	}
 	hub.RefusePacks(0)
 	expectCheck(t, hub, waiting, "")
+
+	// test/level3.sh looks at the server's processes now.
+	if err := os.WriteFile("/data/downloaded", nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the look at the processes", func() bool { return exists("/data/checked") })
 }
 
 // TestFilledVolume needs a small volume for all of the server's data.

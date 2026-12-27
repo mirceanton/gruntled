@@ -83,6 +83,8 @@ type Server struct {
 	loseNext  bool
 	onCheck   func(*http.Request) int
 	onComment func(*http.Request) int
+	// staleHead is what the API says about every branch instead of the truth, unless it is empty.
+	staleHead string
 	onBranch  func(*http.Request) int
 	packs     int
 	refused   []string
@@ -320,6 +322,21 @@ func (s *Server) Push(t testing.TB) string {
 	return strings.TrimSpace(s.git(t, "rev-parse", "HEAD"))
 }
 
+// SetBranchHead makes the API answer with an outdated commit for every branch, until it is called with an empty one. git still has the
+// newest.
+func (s *Server) SetBranchHead(sha string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.staleHead = sha
+}
+
+// Reset makes the branch that is checked out go back to a commit.
+func (s *Server) Reset(t testing.TB, sha string) {
+	t.Helper()
+	s.git(t, "reset", "--quiet", "--hard", sha)
+	s.git(t, "push", "--quiet", "--force", "origin", "HEAD")
+}
+
 // Title returns the title of every pull request with this number. Anyone who can open one chooses its title.
 func Title(number int) string { return fmt.Sprintf("Change %d <script>alert(1)</script>", number) }
 
@@ -555,6 +572,11 @@ func (s *Server) getBranch(bare string) http.HandlerFunc {
 			reply(w, http.StatusNotFound, map[string]string{"message": "Not Found"})
 			return
 		}
+		s.mu.Lock()
+		if s.staleHead != "" {
+			commit = []byte(s.staleHead)
+		}
+		s.mu.Unlock()
 		reply(w, http.StatusOK, map[string]any{"ref": name, "object": map[string]string{"type": "commit", "sha": strings.TrimSpace(string(commit))}})
 	}
 }

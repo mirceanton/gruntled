@@ -93,10 +93,15 @@ func Apply(ctx context.Context, config Config, retry Retry, done func(Attempt)) 
 	}
 }
 
+// MayHaveLostState reports whether an apply that ended may not have saved a state, or its plan. Then applies are blocked.
+func MayHaveLostState(outcome *Outcome, err error) bool {
+	return outcome != nil && outcome.Unsaved.Possible || errors.Is(err, terragrunt.ErrUnsavedByHook)
+}
+
 // MayBeTemporary reports whether an apply is worth repeating, and safe to repeat.
 func MayBeTemporary(outcome *Outcome, err error) bool {
 	switch {
-	case errors.Is(err, ErrBlocked) || errors.Is(err, terragrunt.ErrUnsavedByHook):
+	case errors.Is(err, ErrBlocked) || MayHaveLostState(outcome, err):
 		return false
 	case errors.Is(err, ErrTimeLimit):
 		// It would only take as long again, and create again whatever it was stopped at.
@@ -104,8 +109,6 @@ func MayBeTemporary(outcome *Outcome, err error) bool {
 	case outcome == nil:
 		// Nothing was applied.
 		return err != nil
-	case outcome.Unsaved.Possible:
-		return false
 	default:
 		// If every unit was applied, only the cleanup failed.
 		return outcome.Status == store.Failed && outcome.Summary.Result != result.Complete

@@ -44,6 +44,24 @@ const (
 	GaveUp NotPlanned = "gave_up"
 )
 
+// These are for an apply that never said how it ended, because gruntled was killed or couldn't save it. They say what the next server
+// knows about it.
+const (
+	// KilledEarly means that nothing was applied yet.
+	KilledEarly NotPlanned = "killed_early"
+	// KilledSafely means that something may have been applied, but every state is saved.
+	KilledSafely NotPlanned = "killed_safely"
+	// KilledUnsafely means that a state may be lost.
+	KilledUnsafely NotPlanned = "killed_unsafely"
+	// KilledLate means that every unit was applied.
+	KilledLate NotPlanned = "killed_late"
+	// ResultLost means that nothing is known, except that every state is saved.
+	ResultLost NotPlanned = "result_lost"
+)
+
+// ApplyEnds holds the reasons that only an apply without an end can have.
+var ApplyEnds = []NotPlanned{KilledEarly, KilledSafely, KilledUnsafely, KilledLate, ResultLost}
+
 // MaxAttempts is how often one commit is tried before GaveUp.
 const MaxAttempts = 5
 

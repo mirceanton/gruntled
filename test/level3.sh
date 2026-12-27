@@ -8,7 +8,7 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 # shellcheck source=test/common.sh
 source "$root/test/common.sh"
-remove_on_exit runner second bound-first bound-second ui level3 crashing crashes rustfs network network2 secrets secrets2 data data2 downloads killed network3 secrets3 data3 filled small network4 secrets4 data4 tight tiny network5 secrets5 data5 applies applying applying-ui network6 secrets6 data6 image
+remove_on_exit runner second bound-first bound-second ui level3 crashing crashes rustfs network network2 secrets secrets2 data data2 downloads killed network3 secrets3 data3 filled small network4 secrets4 data4 tight tiny network5 secrets5 data5 applies applying applying-ui network6 secrets6 data6 stops stopping hurried network7 secrets7 data7 image
 
 start_rustfs &
 docker build --quiet --tag "${prefix}image" "$root" >/dev/null
@@ -211,6 +211,15 @@ docker network create "${prefix}network3" >/dev/null
 docker network connect --alias rustfs "${prefix}network3" "${prefix}rustfs"
 start_tests downloads 3 Downloads
 start_runner killed 3 --memory 450m --memory-swap 450m --env GRUNTLED_POLL_INTERVAL=200ms
+wait_for_file downloads /data/downloaded killed
+# git that was killed must not stay as a zombie, because gruntled is the first process of its container.
+# docker top doesn't show those.
+zombies=$(docker exec "${prefix}killed" sh -c "cat /proc/[0-9]*/stat 2>/dev/null || true" | grep ') Z ' || true)
+if [[ -n $zombies ]]; then
+  echo "FAIL: the server left zombies behind: $zombies" >&2
+  exit 1
+fi
+docker exec "${prefix}downloads" touch /data/checked
 expect_tests downloads killed
 
 # A pull request that fills the volume with everything on it.
@@ -228,6 +237,52 @@ docker volume create --opt type=tmpfs --opt device=tmpfs --opt o=size=64m "${pre
 start_tests tight 5 SmallVolume
 start_runner tiny 5 --memory 2g --memory-swap 2g --env GRUNTLED_POLL_INTERVAL=200ms
 expect_tests tight tiny
+
+# Applies during which the server is stopped or killed.
+docker network create "${prefix}network7" >/dev/null
+docker network connect --alias rustfs "${prefix}network7" "${prefix}rustfs"
+start_tests stops 7 Stops
+start_stopping() {
+  start_runner "$1" 7 --memory 2g --memory-swap 2g --env GRUNTLED_APPLY_ON_PUSH=true --env GRUNTLED_RETRY_INITIAL_BACKOFF=1s "${@:2}"
+}
+# expect_stop <name>: fails unless a server has stopped normally.
+expect_stop() {
+  if [[ $(docker inspect --format '{{.State.Running}} {{.State.ExitCode}}' "$prefix$1") != "false 0" ]]; then
+    echo "FAIL: the server '$1' didn't stop normally during an apply:" >&2
+    docker logs "$prefix$1" >&2
+    return 1
+  fi
+}
+start_stopping stopping
+wait_for_file stops /data/stop-started stopping
+docker stop --time 120 "${prefix}stopping" >/dev/null &
+stop=$!
+wait_for_log stopping "the server finishes the apply that is running before it stops"
+sleep 2
+docker exec "${prefix}stops" touch /data/stop-finish
+wait "$stop"
+expect_stop stopping
+
+start_stopping hurried --env GRUNTLED_SHUTDOWN_TIMEOUT=20s
+wait_for_file stops /data/hurry-started hurried
+docker stop --time 20 "${prefix}hurried" >/dev/null
+expect_stop hurried
+wait_for_log hurried "GRUNTLED_SHUTDOWN_TIMEOUT is almost over"
+docker exec "${prefix}stops" touch /data/hurried
+wait_for_file stops /data/state-checked
+
+docker start "${prefix}stopping" >/dev/null
+wait_for_file stops /data/locked stopping
+docker kill "${prefix}stopping" >/dev/null
+docker exec "${prefix}stops" touch /data/killed
+wait_for_file stops /data/restart
+docker start "${prefix}stopping" >/dev/null
+wait_for_file stops /data/locked-again stopping
+docker kill "${prefix}stopping" >/dev/null
+docker exec "${prefix}stops" touch /data/killed-again
+wait_for_file stops /data/restart-again
+docker start "${prefix}stopping" >/dev/null
+# The rest takes over 5 minutes, because OpenTofu waits that long for a lock. It goes on during the next tests.
 
 # Applies: a first start, a push, a state that can't be saved, and everything after that until it is recovered.
 docker network create "${prefix}network6" >/dev/null
@@ -287,6 +342,14 @@ for private in FAKE-SENSITIVE-MARKER terraform_data random_ gruntled-test-fake-s
     exit 1
   fi
 done
+
+# The end of the tests that began before those about applies.
+expect_tests stops stopping
+wait_for_log stopping "someone else has locked the state of a unit"
+if [[ $(docker logs "${prefix}stopping" 2>&1) == *someone@elsewhere* ]]; then
+  echo "FAIL: the server's log says who holds a lock" >&2
+  exit 1
+fi
 
 # A server that is killed must not keep the next one from starting.
 docker start "${prefix}runner" >/dev/null

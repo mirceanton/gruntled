@@ -72,7 +72,7 @@ type PullRequest struct {
 }
 
 // Start creates a run's directory under root and records it as running. commit can be empty, and pr
-// is nil unless the run is for a pull request.
+// is nil unless the run belongs to a server. Its number is 0 if it isn't for a pull request.
 func Start(root string, kind result.Kind, commit string, pr *PullRequest, now time.Time) (*Run, error) {
 	runs := filepath.Join(root, "runs")
 	if err := os.MkdirAll(runs, 0o700); err != nil {
@@ -82,7 +82,7 @@ func Start(root string, kind result.Kind, commit string, pr *PullRequest, now ti
 	base := now.Format("20060102T150405Z") + "-" + string(kind)
 	if pr == nil {
 		pr = &PullRequest{}
-	} else {
+	} else if pr.Number > 0 {
 		base += fmt.Sprintf("-pr%d", pr.Number)
 	}
 	if dir, err := os.OpenRoot(root); err == nil {
@@ -130,6 +130,62 @@ func (r *Run) Finish(status Status, now time.Time) error {
 	r.record.Status, r.record.EndedAt = status, &now
 	return r.saveJSON("run.json", r.record)
 }
+
+// Unended returns the runs of servers that never recorded an end, newest first. Before a server starts any itself, these are the ones of
+// a server that is gone. It leaves out those of the CLI, which may still be running. After an error, the others are still returned.
+func Unended(root string) ([]*Run, error) {
+	runs, err := OpenRuns(root, time.Now)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var unended []*Run
+	var problems error
+	for _, id := range runs.ids {
+		run := &Run{ID: id.name, Dir: runs.dir(id)}
+		switch err := readJSON(run.Dir, "run.json", &run.record); {
+		case errors.Is(err, fs.ErrNotExist):
+		case err != nil:
+			problems = errors.Join(problems, fmt.Errorf("run.json of %s: %w", run.ID, err))
+		case run.record.Status == Running && run.record.Head != "":
+			unended = append(unended, run)
+		}
+	}
+	return unended, problems
+}
+
+// End records what is known about a run that never recorded an end itself. why is only for an apply. It doesn't matter if the units
+// were saved, because they say more. Nobody knows when the run ended, unless it is known to have applied everything.
+func (r *Run) End(why result.NotPlanned) error {
+	r.record.Status = Interrupted
+	if r.record.Kind == result.KindApply {
+		summary, err := os.Stat(filepath.Join(r.Dir, "summary.json"))
+		switch {
+		case err != nil && !errors.Is(err, fs.ErrNotExist):
+			return err
+		case err != nil:
+			r.record.NotPlanned = why
+		case why == result.KilledLate:
+			// That was the last thing before the end.
+			return r.Finish(Succeeded, summary.ModTime())
+		}
+		if why == result.KilledUnsafely {
+			r.MarkUnsaved()
+		}
+	}
+	return r.saveJSON("run.json", r.record)
+}
+
+// Kind returns the kind of the run.
+func (r *Run) Kind() result.Kind { return r.record.Kind }
+
+// StartedAt returns when the run started.
+func (r *Run) StartedAt() time.Time { return r.record.StartedAt }
+
+// LockIdentity returns the name in the locks that the run took, or nothing if it didn't get to that. It is private.
+func (r *Run) LockIdentity() string { return r.record.LockIdentity }
 
 // FindPlan returns the newest finished plan of a pull request's commit, or nil if there is none. A plan that was
 // interrupted didn't finish.

@@ -63,8 +63,13 @@ type Config struct {
 	// MakeSpace is called before something is saved that must not be lost: when a plan has left an unsaved state, or may have, and
 	// at the end of every apply. Terragrunt has ended then, so it can delete files, but not the checkout of an apply. It can be nil.
 	MakeSpace func()
-	// Unsaved is given an apply of which something couldn't be saved. It can call SaveRest later. It can be nil.
+	// Unsaved is given an apply of which something couldn't be saved. It has to call SaveRest later, so for the apply this isn't an
+	// error. It can be nil.
 	Unsaved func(*store.Run)
+	// Journal makes an apply keep a journal, see block.StartJournal. The next server needs it if this one is killed.
+	Journal bool
+	// Left holds the locks that earlier applies may have left when they were killed. This one clears them.
+	Left []terragrunt.LeftLocks
 	// Started is told the ID of the run as soon as it is on disk. It can be nil.
 	Started func(id string)
 	// Applying is called when the plan is done and an apply is about to start. After an error, nothing is applied. It can be nil.
@@ -95,7 +100,11 @@ func start(ctx context.Context, config *Config, kind result.Kind) (*store.Run, e
 		// Terragrunt creates files in the repo, so this must come first.
 		commit = git.Commit(ctx, config.Repo)
 	}
-	saved, err := store.Start(config.Results, kind, commit, config.PullRequest, time.Now())
+	about := config.PullRequest
+	if about == nil && config.Commit != "" {
+		about = &store.PullRequest{Head: config.Commit}
+	}
+	saved, err := store.Start(config.Results, kind, commit, about, time.Now())
 	err = unusable(resultsSetting, err)
 	if err == nil && config.Started != nil {
 		config.Started(saved.ID)
@@ -132,6 +141,14 @@ func unusable(setting string, err error) error {
 	return fmt.Errorf("%s can't be used", setting)
 }
 
+// notSaved returns an error about saving something of an apply that has started, unless it will be saved later.
+func (c *Config) notSaved(err error) error {
+	if c.Unsaved != nil {
+		return nil
+	}
+	return unusable(resultsSetting, err)
+}
+
 // inLog says that the run's log has the details of an error.
 func inLog(err error, run *store.Run) error {
 	return fmt.Errorf("%w (details are in the private log of run %s)", err, run.ID)
@@ -161,6 +178,8 @@ type Outcome struct {
 	Units []terragrunt.Unit
 	// Unsaved is about the states that an apply may not have saved. Applies are blocked if there are any.
 	Unsaved terragrunt.Unsaved
+	// NoSpace means that units failed, but only because there was too little space to start them.
+	NoSpace bool
 	// Dir is where the run was saved, and LogFile is its private log.
 	Dir, LogFile string
 }
@@ -222,6 +241,7 @@ func Execute(ctx context.Context, config Config, kind result.Kind) (*Outcome, er
 		Summary: result.Summarise(saved.ID, kind, saved.PR(), saved.Commit(), tools, classify(units)),
 		Units:   units,
 		Unsaved: done.Unsaved,
+		NoSpace: done.NoSpace,
 		Dir:     saved.Dir,
 		LogFile: saved.LogFile(),
 	}
@@ -236,7 +256,7 @@ func Execute(ctx context.Context, config Config, kind result.Kind) (*Outcome, er
 		if errors.Is(err, context.Canceled) {
 			outcome.Status, err = store.Interrupted, errors.New("interrupted")
 		}
-		err = errors.Join(err, unusable(resultsSetting, saved.SaveResults(units, outcome.Summary)))
+		err = errors.Join(err, config.notSaved(saved.SaveResults(units, outcome.Summary)))
 		if err == nil && outcome.Summary.Result == result.Complete {
 			outcome.Status = store.Succeeded
 		}
@@ -268,7 +288,11 @@ func Execute(ctx context.Context, config Config, kind result.Kind) (*Outcome, er
 	if unsaved && outcome.Status == store.Failed && kind == result.KindPlan && saved.PR() != 0 {
 		saved.SetNotPlanned(result.UnsavedState)
 	}
-	if err := errors.Join(err, unusable(resultsSetting, saved.Finish(outcome.Status, time.Now()))); err != nil {
+	finishErr := saved.Finish(outcome.Status, time.Now())
+	if applied {
+		finishErr = config.notSaved(finishErr)
+	}
+	if err := errors.Join(err, unusable(resultsSetting, finishErr)); err != nil {
 		if applied {
 			return outcome, err
 		}
@@ -376,6 +400,9 @@ func runUnits(ctx context.Context, config Config, kind result.Kind, saved *store
 		}
 		if readErr == nil {
 			readErr = unusable(resultsSetting, saved.SaveLog(text, cut))
+			if done.Started {
+				readErr = config.notSaved(readErr)
+			}
 		}
 		if err != nil && readErr == nil {
 			err = inLog(err, saved)
@@ -420,12 +447,19 @@ func runUnits(ctx context.Context, config Config, kind result.Kind, saved *store
 	if err := saved.SetLockIdentity(terragrunt.LockIdentity(config.Env)); err != nil {
 		return done, tools, unusable(resultsSetting, err)
 	}
+	if config.Journal {
+		// This comes before anyone is told that something may be applied, so that it can't be missing then.
+		if err := block.StartJournal(config.State, saved.ID); err != nil {
+			fmt.Fprintln(log, err)
+			return done, tools, errors.New("can't record what is applied, so nothing was")
+		}
+	}
 	if config.Applying != nil {
 		if err := config.Applying(); err != nil {
 			return done, tools, err
 		}
 	}
-	blocks := terragrunt.Blocks{State: config.State, RunID: saved.ID}
+	blocks := terragrunt.Blocks{State: config.State, RunID: saved.ID, Journal: config.Journal, Left: config.Left}
 	done, err = terragrunt.ApplyAll(ctx, dir, config.Env, scratch, blocks, missing, units, file)
 	if done.Started {
 		makeSpace()

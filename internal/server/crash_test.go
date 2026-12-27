@@ -112,25 +112,37 @@ func (e *environment) block(t *testing.T) {
 
 // Whenever the operator recovers the state and clears the block, the server must know that the commit had begun to be applied.
 func TestKilledApplyIsNotRepeated(t *testing.T) {
-	for _, when := range []string{"while the server is stopped", "while GitHub is down"} {
+	for _, when := range []string{"while the server is stopped", "while GitHub is down", "and the journal is gone too"} {
 		t.Run(when, func(t *testing.T) {
 			e := applying(t)
-			lost := e.killedWhile(t, "hold-apply", "started-apply")
-			// The stand-in for OpenTofu isn't used here, so its block is missing.
+			write(t, filepath.Join(e.calls, "stand-in"), "")
+			lost := e.killedWhile(t, "hold-change", "started-change")
+			eventually(t, "the end of what outlived the server", func() bool { return !e.isApplying(t) })
+			// What outlived the server has saved the state after all. In a container, it would have been killed too.
 			e.block(t)
-			if when == "while the server is stopped" {
-				e.unblocked(t)
-				e.start(t)
-			} else {
+			e.notSaved(t)
+			switch when {
+			case "while GitHub is down":
 				e.github.SetDown(true)
 				e.start(t)
 				eventually(t, "a poll", func() bool { return strings.Contains(e.log.String(), "GitHub is unavailable") })
 				e.unblocked(t)
 				e.github.SetDown(false)
+			case "and the journal is gone too":
+				remove(t, filepath.Join(e.state(), "apply-journal"))
+				fallthrough
+			default:
+				e.unblocked(t)
+				e.start(t)
+			}
+			check := e.check(t, lost)
+			if check.Conclusion != "failure" || check.Output.Title != "Interrupted, and a state may not be saved" {
+				t.Errorf("got check %+v", check)
 			}
 			e.waitForPoll(t)
 			e.waitForPoll(t)
-			if applies, attempts := e.of(t, "apply"), e.applyAttempts(t); len(applies) != 1 || attempts.Head != lost || !attempts.GaveUp {
+			applies, attempts := e.of(t, "apply"), e.applyAttempts(t)
+			if len(applies) != 1 || applies[0]["status"] != "interrupted" || applies[0]["state_unsaved"] != true || attempts.Head != lost || !attempts.GaveUp {
 				t.Errorf("got applies %v and attempts %+v", applies, attempts)
 			}
 			if !strings.Contains(e.log.String(), `next="it isn't applied again, only the next push"`) {
@@ -139,6 +151,89 @@ func TestKilledApplyIsNotRepeated(t *testing.T) {
 			// Even without a change of infrastructure files, the next one is.
 			e.waitForApplied(t, e.push(t, "", ""))
 		})
+	}
+}
+
+// A server that doesn't apply reads nothing about attempts, but it must not say less about the run than the journal does.
+func TestKilledApplyWithoutAnotherOne(t *testing.T) {
+	for _, test := range []struct{ what, want string }{{"saved", "result_lost"}, {"lost", "killed_unsafely"}} {
+		t.Run(test.what, func(t *testing.T) {
+			e := applying(t)
+			write(t, filepath.Join(e.calls, "stand-in"), "")
+			e.killedWhile(t, "hold-change", "started-change")
+			eventually(t, "the end of what outlived the server", func() bool { return !e.isApplying(t) })
+			if test.what == "lost" {
+				e.notSaved(t)
+			}
+			t.Setenv("GRUNTLED_APPLY_ON_PUSH", "false")
+			e.start(t)
+			eventually(t, "the end of the run", func() bool { return e.of(t, "apply")[0]["status"] == "interrupted" })
+			if apply := e.of(t, "apply")[0]; apply["not_planned"] != test.want {
+				t.Errorf("got %v, want %s", apply, test.want)
+			}
+		})
+	}
+}
+
+// isApplying reports whether something from a server that was killed is still running.
+func (e *environment) isApplying(t *testing.T) bool {
+	t.Helper()
+	blocks, err := block.List(e.state())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return len(blocks) > 0
+}
+
+// notSaved makes the journal look as if the state of the last unit had never been saved.
+func (e *environment) notSaved(t *testing.T) {
+	t.Helper()
+	file := filepath.Join(e.state(), "apply-journal")
+	text, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, _, found := strings.Cut(string(text), "saved ")
+	if !found {
+		t.Fatalf("got journal %q", text)
+	}
+	write(t, file, before)
+}
+
+// If every apply that began has saved its state, the same commit is applied again, and a lock of the killed apply doesn't stop that.
+func TestKilledApplyThatLostNothingIsRepeated(t *testing.T) {
+	e := applying(t)
+	write(t, filepath.Join(e.calls, "stand-in"), "")
+	commit := e.killedWhile(t, "hold-tofu", "started-tofu")
+	// The stand-in that outlived the server isn't allowed to start the change any more.
+	started := e.of(t, "apply")[0]
+	write(t, filepath.Join(e.calls, "lock"), fmt.Sprintf(`
+Error: Failed to unlock state: lock id "gruntled-asks" from s3 does not match existing lock
+Lock Info:
+  ID:        2507a5a7-b038-38a1-d98d-451f58508d03
+  Operation: OperationTypeApply
+  Who:       %s
+  Created:   %s
+`, started["lock_identity"], time.Now().UTC().Format("2006-01-02 15:04:05.999999999 -0700 MST")))
+	e.start(t)
+	e.waitForApplied(t, commit)
+	eventually(t, "the check of the last attempt", func() bool {
+		checks := e.github.Checks(commit)
+		return len(checks) == 1 && checks[0].Output.Title == "Applied to 1 unit"
+	})
+	applies := e.of(t, "apply")
+	if len(applies) != 2 || applies[0]["status"] != "interrupted" || applies[0]["not_planned"] != "killed_safely" || applies[1]["attempt"] != 2.0 {
+		t.Errorf("got applies %v", applies)
+	}
+	if unlocked, err := os.ReadFile(filepath.Join(e.calls, "unlocked")); err != nil || string(unlocked) != "gruntled-asks\n2507a5a7-b038-38a1-d98d-451f58508d03\n" {
+		t.Errorf("unlocked %q, %v", unlocked, err)
+	}
+	if !strings.Contains(e.log.String(), `found="every state is saved" next="it is tried again"`) {
+		t.Error("the log doesn't say what the server found")
+	}
+	// The locks are forgotten once an apply has succeeded.
+	if strings.Contains(e.lastApplied(t), "left_locks") {
+		t.Errorf("got\n%s", e.lastApplied(t))
 	}
 }
 
@@ -256,7 +351,10 @@ func readOnly(t *testing.T, dir string) (writable func()) {
 // What a crash means must be reported if it can't be saved, and saved as soon as that works, without a push.
 func TestCrashThatCannotBeSaved(t *testing.T) {
 	e := applying(t)
-	lost := e.killedWhile(t, "hold-apply", "started-apply")
+	write(t, filepath.Join(e.calls, "stand-in"), "")
+	lost := e.killedWhile(t, "hold-change", "started-change")
+	eventually(t, "the end of what outlived the server", func() bool { return !e.isApplying(t) })
+	e.notSaved(t)
 	writable := readOnly(t, e.state())
 	e.start(t)
 	e.waitForPoll(t)
@@ -318,6 +416,59 @@ func TestResultThatCannotBeSaved(t *testing.T) {
 	}
 }
 
+// The result counts although nothing of it could be saved, so pull requests are planned again at once. If the server is killed before the
+// rest is saved, the next one still knows that everything was applied.
+func TestAppliedAlthoughNothingCanBeSaved(t *testing.T) {
+	e := applying(t)
+	pr := e.open(t, 1)
+	kill := e.startKillable(t)
+	e.waitForDrift(t, 1)
+	e.check(t, pr)
+	hold := filepath.Join(e.calls, "hold-apply")
+	write(t, hold, "")
+	commit := e.push(t, "network", create)
+	eventually(t, "the apply", func() bool { return exists(filepath.Join(e.calls, "started-apply")) })
+	writable := readOnly(t, filepath.Join(e.results, "runs", e.of(t, "apply")[0]["run_id"].(string)))
+	remove(t, hold)
+	e.waitForApplied(t, commit)
+	eventually(t, "a new plan", func() bool { return len(e.github.Checks(pr)) == 2 })
+	kill()
+	writable()
+	e.start(t)
+	if check := e.check(t, commit); check.Conclusion != "success" || check.Output.Title != "Applied to every unit" {
+		t.Errorf("got check %+v", check)
+	}
+	e.waitForPoll(t)
+	if applies := e.of(t, "apply"); len(applies) != 1 || applies[0]["not_planned"] != "killed_late" {
+		t.Errorf("got applies %v", applies)
+	}
+}
+
+// For a while, GitHub can answer with a commit from before the last push. That must not make the server forget what it knows about the
+// newest one.
+func TestOutdatedAnswerAboutTheBranch(t *testing.T) {
+	e := applying(t)
+	t.Setenv("GRUNTLED_RETRY_MAX_ATTEMPTS", "1")
+	e.started(t)
+	older := e.push(t, "", "")
+	eventually(t, "the comparison", func() bool { return strings.Contains(e.log.String(), `nothing is applied" commit=`+older) })
+	write(t, filepath.Join(e.github.Work, "infrastructure", "network", "apply-fails"), "")
+	failing := e.github.Push(t)
+	eventually(t, "the end", func() bool { return e.applyAttempts(t).GaveUp })
+	e.github.SetBranchHead(older)
+	eventually(t, "the outdated commit", func() bool { return strings.Contains(e.log.String(), "there is a newer commit already") })
+	e.github.SetBranchHead("")
+	e.waitForPoll(t)
+	// A push that goes back to it counts as a new one, once the one in between was seen. By then, any other attempt would be in the log.
+	between := e.push(t, "", "")
+	e.check(t, between)
+	if attempts := strings.Count(e.log.String(), "msg=applying commit="+failing); attempts != 1 {
+		t.Errorf("the commit that the server gave up was applied %d times", attempts)
+	}
+	e.github.Reset(t, failing)
+	eventually(t, "another apply of the same commit", func() bool { return len(e.of(t, "apply")) == 3 })
+}
+
 // Plans, clones and their files have to make space, but not the checkout of the apply.
 func TestVolumeThatAnApplyFills(t *testing.T) {
 	e := applying(t)
@@ -368,11 +519,11 @@ func TestApplyMakesTheSpaceItNeeds(t *testing.T) {
 	}
 }
 
-// If something else takes the space, no commit is to blame.
+// If something else takes the space, no commit is to blame. A unit needs 16 MiB after 9 MiB were reserved for it.
 func TestApplyWaitsForSpace(t *testing.T) {
 	e := setUp(t)
 	junk := filepath.Join(e.calls, "junk")
-	leave(t, 9<<20, func() bool { return exists(junk) })
+	leave(t, 24<<20, func() bool { return exists(junk) })
 	e = applyingIn(t, e)
 	e.started(t)
 	write(t, junk, "")
@@ -380,6 +531,28 @@ func TestApplyWaitsForSpace(t *testing.T) {
 	eventually(t, "a few attempts", func() bool { return strings.Count(e.log.String(), "has too little space for an apply") >= 2 })
 	if attempts := e.applyAttempts(t); attempts.Count > 1 || attempts.GaveUp || len(e.of(t, "apply")) != 0 {
 		t.Errorf("got attempts %+v and applies %v", attempts, e.of(t, "apply"))
+	}
+	remove(t, junk)
+	e.waitForApplied(t, commit)
+}
+
+// The same goes if the space is gone when the plan before the apply is done.
+func TestSpaceThatIsGoneAfterThePlan(t *testing.T) {
+	e := setUp(t)
+	junk, hold, started := filepath.Join(e.calls, "junk"), filepath.Join(e.calls, "hold"), filepath.Join(e.calls, "started")
+	leave(t, 24<<20, func() bool { return exists(junk) })
+	e = applyingIn(t, e)
+	e.started(t)
+	remove(t, started)
+	write(t, hold, "")
+	commit := e.push(t, "network", create)
+	eventually(t, "the plan", func() bool { return exists(started) })
+	write(t, junk, "")
+	remove(t, hold)
+	eventually(t, "the problem", func() bool { return strings.Contains(e.log.String(), "there is too little space for an apply") })
+	e.waitForPoll(t)
+	if attempts := e.applyAttempts(t); attempts.Count > 1 || attempts.GaveUp || len(e.of(t, "apply")) != 0 || len(e.github.Checks(commit)) != 0 {
+		t.Errorf("got attempts %+v, applies %v and checks %v", attempts, e.of(t, "apply"), e.github.Checks(commit))
 	}
 	remove(t, junk)
 	e.waitForApplied(t, commit)

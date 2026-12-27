@@ -89,6 +89,9 @@ func (v *view) incomplete(run *store.SavedRun) string {
 			return why.text
 		}
 	case store.WasInterrupted:
+		if why := notPlanned[run.NotPlanned]; why.text != "" {
+			return why.text
+		}
 		if run.Kind == result.KindApply {
 			return "It was stopped before it finished, so some units may have been applied."
 		}

@@ -248,6 +248,7 @@ lists those that are left. In a container of the server, run it with `docker exe
 
 `gruntled` records each apply of a unit right before OpenTofu changes anything, and deletes the record once the state is saved. So
 the next apply is refused if `gruntled`, its container or the machine is killed in between, even if no state was lost.
+A server also writes `apply-journal` there, which proves after a crash that every state was saved. Don't edit or delete it.
 
 The records are in `infrastructure/.gruntled/`, which git ignores, or in `GRUNTLED_STATE_DIR` if you set that. Give each repo its own.
 
@@ -264,7 +265,7 @@ The records are in `infrastructure/.gruntled/`, which git ignores, or in `GRUNTL
 - **Copies of a checkout count as the same one,** because a copy can't be told from a checkout that was moved. So `gruntled unblock` in
   a copy without the `errored.tfstate` can clear the block of the original. Run it where the apply ran, and don't build
   `infrastructure/.gruntled/` into images: every container would count as the same checkout. Add it to `.dockerignore`.
-- **On a full disk,** 8 MiB for each apply are reserved for what OpenTofu prints, and no apply starts with less than 16 MiB left. The
+- **On a full disk,** 8 MiB for each apply are reserved for what OpenTofu prints, and no apply starts with less than 16 MiB left after that. The
   reservation needs Linux and a file system such as ext4, XFS, Btrfs or tmpfs. If the state is larger, or the disk itself fails, a
   state can still be lost. Its unit is blocked even then.
 - **Don't run `gruntled apply` or `gruntled unblock` on the host while a container is applying,** or the other way round. On Docker
@@ -323,14 +324,18 @@ Nothing in the UI can change anything. The pages also work without JavaScript.
   `:8081` in the image. Nothing private is served there, but there is no login either, so don't publish the port. The
   [design](docs/design.md#metrics) lists the metrics.
 - `--health-cmd "gruntled health serve"` lets Docker check it. It is healthy as long as it keeps polling, even without GitHub.
-- `GRUNTLED_APPLY_ON_PUSH=true` makes it apply when the branch changes. **Leave it off for now:** the server can't yet let an apply
-  finish before it stops, or release the locks of one that was killed.
+- `GRUNTLED_APPLY_ON_PUSH=true` makes it apply when the branch changes.
   - At its first start, or if its volume was lost, it applies nothing and checks for drift. From then on it applies each push that
     changes infrastructure files, and shows the result as the check `gruntled apply` on the commit. Then it plans the open pull requests again.
   - A failed apply is tried again, as described [above](#applying). A newer push replaces it.
   - One that takes longer than `GRUNTLED_RUN_TIMEOUT` (`30m`) is stopped and not tried again, because it would only take as long again. So
     set the limit higher than your longest apply. It covers the plan before the apply too.
-  - An apply during which the server was killed isn't tried again either, because a state may be lost. The log says so. Push a new commit.
+  - When it is stopped, it lets a running apply finish. Set the container's stop timeout and `GRUNTLED_SHUTDOWN_TIMEOUT` (`15m`) to the same
+    value, above your longest apply. One minute before it is over, or after half of it if that is later, the server interrupts the apply so that OpenTofu can
+    save its state. The next server applies the commit again.
+  - If it is killed during an apply, the next server applies the commit again only if every state is certainly saved. It then
+    clears the locks that the killed apply left in S3, and never one of someone else. Otherwise applies are blocked, or the log says that the
+    commit isn't applied again. Then check the state and push a new commit.
   - Going back to an older commit counts as a new push, even if that commit was applied or given up before.
   - Changing `GRUNTLED_BRANCH` applies the new branch at once if its infrastructure files differ from what was applied last.
   - As long as the server can't apply at all, for example because a secret is missing or a volume is full, the commit gets no check. Only the

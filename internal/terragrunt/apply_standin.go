@@ -163,8 +163,12 @@ func runApply(scratch, tofu string, args []string) error {
 		return pending.Start()
 	}
 	pending, err := block.Prepare(project.Blocks.State, about)
-	if err != nil {
+	if errors.Is(err, syscall.ENOSPC) {
+		err = errNoSpace
+	} else if err != nil {
 		err = fmt.Errorf("gruntled refused to apply this, because it couldn't record that a state may not be saved: %w", err)
+	}
+	if err != nil {
 		return errors.Join(err, saveResult(err))
 	}
 	finish := func(saved, keepOutput bool) error {

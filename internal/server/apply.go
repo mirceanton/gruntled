@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -69,40 +70,111 @@ func (s *server) blockedApplies() *store.Blocked {
 	return nil
 }
 
-// mayHaveLostState reports whether anything says that a state may be lost. Unlike for blockedApplies, an apply that is still running
-// counts, because it goes on after the server that started it was killed. This can take long.
-func (s *server) mayHaveLostState() bool {
-	if blocks, err := block.List(s.config.stateDir); err != nil || len(blocks) > 0 {
-		return true
+// examineCrash finds out what an apply left that was running when an earlier server was killed. It is certain that no state is lost only
+// if the journal of that apply says so and nothing else says the opposite. The operator can have run gruntled unblock before this server
+// started, so a missing block proves nothing. This can take long.
+func (s *server) examineCrash(attempts applyAttempts) crash {
+	found := crash{attempts: attempts}
+	var units []string
+	if attempts.Applying {
+		var err error
+		// This also keeps anything that has outlived the server from applying something from now on.
+		units, err = block.CloseJournal(s.config.stateDir, attempts.Run)
+		found.lost = err != nil || attempts.Run == ""
 	}
-	files, err := terragrunt.UnsavedState(s.config.workDir)
-	return len(files) > 0 || err != nil && !errors.Is(err, os.ErrNotExist)
+	risk, err := run.FindRisk(s.config.stateDir, s.config.workDir)
+	found.lost = found.lost || err != nil || risk.Any()
+	i := slices.IndexFunc(s.unended, func(u unendedRun) bool { return u.run.ID == attempts.Run })
+	if !found.lost && len(units) > 0 && i >= 0 {
+		killed := s.unended[i].run
+		found.left = &terragrunt.LeftLocks{RunID: killed.ID, Identity: killed.LockIdentity(), From: killed.StartedAt(), Until: s.started, Units: units}
+	}
+	return found
+}
+
+// unendedRun is a run that an earlier server never gave an end.
+type unendedRun struct {
+	run *store.Run
+	// why is only for an apply, and empty until the server has read what was applied.
+	why result.NotPlanned
+}
+
+// endRuns gives the runs of an earlier server an end, so that the check of an apply says what is known. crashed is the apply during which
+// that server was killed, if this was found out just now.
+func (s *server) endRuns(crashed *crash) (problems []problem) {
+	if len(s.unended) == 0 || s.applies != nil && !s.applies.loaded() {
+		return nil
+	}
+	var failed error
+	for i := range s.unended {
+		// What is known changes with the next apply, so this is only worked out once.
+		if u := &s.unended[i]; u.run.Kind() == result.KindApply && u.why == "" {
+			u.why = s.whyUnended(u.run, crashed)
+		}
+	}
+	s.unended = slices.DeleteFunc(s.unended, func(u unendedRun) bool {
+		err := u.run.End(u.why)
+		failed = errors.Join(failed, err)
+		return err == nil
+	})
+	if failed != nil {
+		const message = "runs that an earlier server didn't finish can't be marked as interrupted yet"
+		problems = append(problems, problem{message, message, reason.Wrap("GRUNTLED_RESULTS_DIR can't be written to", failed), nil})
+	}
+	return problems
+}
+
+func (s *server) whyUnended(apply *store.Run, crashed *crash) result.NotPlanned {
+	if s.applies.lastRun() == apply.ID {
+		return result.KilledLate
+	}
+	if crashed != nil && crashed.attempts.Head == apply.Head() {
+		switch {
+		case crashed.lost:
+			return result.KilledUnsafely
+		case crashed.attempts.Run == apply.ID:
+			return result.KilledSafely
+		}
+	}
+	if apply.LockIdentity() == "" {
+		return result.KilledEarly
+	}
+	// Its end couldn't be saved. A missing block proves nothing here either.
+	if _, err := block.CloseJournal(s.config.stateDir, apply.ID); err != nil {
+		return result.KilledUnsafely
+	}
+	return result.ResultLost
 }
 
 // loadApplies reads what was applied, and saves what couldn't be saved before. It needs no GitHub, so that nobody can recover a
 // state and clear the block before the server knows whose it was.
 func (s *server) loadApplies() (problems []problem) {
 	if s.applies == nil {
-		return nil
+		return s.endRuns(nil)
 	}
 	fail := func(message, why string, err error) {
 		problems = append(problems, problem{message + why, message, reason.Wrap(why, err), nil})
 	}
-	crashed, err := s.applies.load(s.mayHaveLostState)
+	crashed, err := s.applies.load(s.examineCrash)
 	switch {
 	case errors.Is(err, errDamaged):
 		s.report("nobody knows what was applied last, so the server starts again at the newest commit",
 			reason.Wrap(appliedFile+" in GRUNTLED_STATE_DIR can't be used. It was renamed to "+appliedFile+damagedSuffix, err))
-	case err != nil && crashed == "":
+	case err != nil && crashed == nil:
 		fail("nothing is applied", appliedFile+" in GRUNTLED_STATE_DIR can't be read or written", err)
 	}
-	if crashed != "" {
-		next := "it is tried again"
-		if known, _ := s.applies.about(); known.of(crashed).GaveUp {
+	if crashed != nil {
+		head := crashed.attempts.Head
+		lost, next := "every state is saved", "it is tried again"
+		if crashed.lost {
+			lost = "a state may not be saved"
+		}
+		if known, _ := s.applies.about(); known.of(head).GaveUp {
 			next = "it isn't applied again, only the next push"
 		}
-		s.log.Warn("the server stopped while it applied this", "commit", crashed, "next", next)
+		s.log.Warn("the server was killed while it applied this", "commit", head, "found", lost, "next", next)
 	}
+	problems = append(problems, s.endRuns(crashed)...)
 	return append(problems, s.saveApplies()...)
 }
 
@@ -278,6 +350,8 @@ func (s *server) apply(ctx context.Context, head string) (id string, err error) 
 		return id, reason.Wrap("applies are blocked. Recover the state, then run gruntled unblock", run.ErrBlocked)
 	}
 	config.Attempt = number
+	known, _ := s.applies.about()
+	config.Journal, config.Left = true, known.Left
 	if err := s.deleteApply(limited); err != nil {
 		return postpone(reason.Wrap("the checkout of the last apply can't be deleted", err))
 	}
@@ -296,8 +370,18 @@ func (s *server) apply(ctx context.Context, head string) (id string, err error) 
 
 	s.log.Info("applying", "commit", head, "attempt", number)
 	config.Applying = func() error {
-		if err := s.applies.started(head); err != nil {
+		// The plan can have used up what there was before it.
+		if err := s.spaceForApply(limited); err != nil {
+			return fmt.Errorf("%w: %w", errNoSpace, err)
+		}
+		if err := s.applies.started(head, id); err != nil {
 			return reason.Wrap("GRUNTLED_STATE_DIR can't be written to, so nothing was applied", err)
+		}
+		return nil
+	}
+	config.Excuse = func(failure error) error {
+		if errors.Is(failure, errNoSpace) {
+			return reason.New("there is too little space for an apply")
 		}
 		return nil
 	}
@@ -318,7 +402,7 @@ func (s *server) apply(ctx context.Context, head string) (id string, err error) 
 	s.backlog.start(toApply(head))
 	outcome, err := run.Execute(limited, config, result.KindApply)
 	switch {
-	case outcome != nil && outcome.Unsaved.Possible || errors.Is(err, terragrunt.ErrUnsavedByHook):
+	case run.MayHaveLostState(outcome, err):
 		// This attempt must not be repeated, even if the server is stopping.
 		s.remembered(s.applies.fail(head, true))
 		return id, reason.Wrap("a state may not have been saved, so applies are blocked. Recover it, then run gruntled unblock", errors.Join(run.ErrBlocked, err))
@@ -328,12 +412,16 @@ func (s *server) apply(ctx context.Context, head string) (id string, err error) 
 		return id, nil
 	case ctx.Err() != nil:
 		return id, err
+	case errors.Is(err, errNoSpace):
+		return postpone(err)
+	case err == nil && outcome.NoSpace:
+		return postpone(reason.Wrap("there was too little space to apply every unit", errors.New("see run "+id)))
 	case errors.Is(err, run.ErrBlocked):
 		s.remembered(s.applies.block(head))
 		return id, reason.Wrap("applies are blocked. Recover the state, then run gruntled unblock", err)
 	}
 	s.remembered(s.applies.fail(head, !run.MayBeTemporary(outcome, err)))
-	known, _ := s.applies.about()
+	known, _ = s.applies.about()
 	next := "It is tried again"
 	if known.of(head).GaveUp {
 		next = "It isn't tried again until the branch changes"
@@ -344,6 +432,8 @@ func (s *server) apply(ctx context.Context, head string) (id string, err error) 
 		why = "it took longer than GRUNTLED_RUN_TIMEOUT"
 	case err != nil:
 		why = "the apply failed"
+	case outcome.Locked():
+		why = "someone else has locked the state of a unit, and the run's page says who. gruntled only clears locks that its own applies left"
 	}
 	return id, reason.Wrap(why+". "+next, errors.Join(errors.New("see run "+id), err))
 }
@@ -356,25 +446,35 @@ const plentyForApply = 256 << 20
 func (s *server) spaceForApply(ctx context.Context) error {
 	// These are the volumes where the stand-in for OpenTofu looks.
 	volumes := []volume{{"GRUNTLED_WORK_DIR", s.config.workDir}, {"GRUNTLED_STATE_DIR", s.config.stateDir}, {"GRUNTLED_SCRATCH_DIR", s.config.run.Scratch}}
-	below := func(least uint64) *volume {
+	// What OpenTofu prints is reserved in the state directory, and there must be enough left after that.
+	enough := func(setting string) uint64 {
+		if setting == "GRUNTLED_STATE_DIR" {
+			return disk.ForApply + block.Reserved
+		}
+		return disk.ForApply
+	}
+	below := func(least func(setting string) uint64) *volume {
 		for _, volume := range volumes {
-			if free, err := disk.Free(volume.dir); err == nil && free < least {
+			if free, err := disk.Free(volume.dir); err == nil && free < least(volume.setting) {
 				return &volume
 			}
 		}
 		return nil
 	}
-	if below(plentyForApply) == nil {
+	if below(func(string) uint64 { return plentyForApply }) == nil {
 		return nil
 	}
 	if err := disk.RemoveAll(ctx, s.clone(), nil); err != nil {
 		return reason.Wrap("the clone can't be deleted to make space", err)
 	}
-	if full := below(disk.ForApply); full != nil {
-		return reason.New(full.setting + " has too little space for an apply, which needs 16 MiB")
+	if full := below(enough); full != nil {
+		return reason.New(full.setting + fmt.Sprintf(" has too little space for an apply, which needs %d MiB", enough(full.setting)>>20))
 	}
 	return nil
 }
+
+// errNoSpace means that an apply didn't start after its plan, because there is too little space.
+var errNoSpace = errors.New("nothing was applied")
 
 // fetchApply fetches the newest commit of the branch, and reports whether it has to be applied. An error says nothing about the
 // commit.
@@ -396,6 +496,7 @@ func (s *server) fetchApply(ctx context.Context, head string) (wanted bool, err 
 	if newest != head {
 		return false, reason.Wrap("there is a newer commit already, which the next poll finds", errors.New(newest))
 	}
+	s.remembered(s.applies.confirm(head))
 	if known.Partial || lost {
 		return true, nil
 	}
@@ -415,15 +516,12 @@ func (s *server) deleteApply(ctx context.Context) error {
 	if _, err := os.Lstat(dir); errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
-	blocks, err := block.List(s.config.stateDir)
-	if err != nil {
-		return err
-	}
-	if len(blocks) > 0 {
-		return errApplyNeeded
-	}
 	// This comes first, because after a part is deleted, the rest is of less use.
-	if files, err := terragrunt.UnsavedState(dir); err != nil || len(files) > 0 {
+	risk, err := run.FindRisk(s.config.stateDir, dir)
+	switch {
+	case risk.Blocked || risk.Running:
+		return errApplyNeeded
+	case risk.File || err != nil:
 		return errors.Join(errUnsavedApply, err)
 	}
 	return disk.RemoveAll(ctx, dir, func(file string) error {

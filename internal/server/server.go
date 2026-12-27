@@ -38,6 +38,9 @@ type server struct {
 	answers *answers
 	// applies remembers what was applied. It is nil if the server doesn't apply anything.
 	applies *applies
+	// started is when this server started, and unended holds the runs that say since before that they are running. Only polls use it.
+	started time.Time
+	unended []unendedRun
 	// compares holds the commits that were compared while the server can't plan anything, because that is worth doing only
 	// once.
 	compares *retries
@@ -116,9 +119,6 @@ func Run(ctx context.Context, log io.Writer) error {
 	}
 	s := newServer(config, forge.NewGitHub(config.github), slog.New(slog.NewTextHandler(log, nil)))
 	s.log.Info("watching pull requests", "repo", config.github.Repo, "branch", config.branch, "interval", config.pollInterval)
-	if config.applyOnPush {
-		s.log.Warn("applying on push is on. The server can't yet finish an apply before it stops, or recover from a crash during one")
-	}
 	stopServing := s.serve(listener)
 	defer stopServing()
 	s.run(ctx)
@@ -129,7 +129,7 @@ func Run(ctx context.Context, log io.Writer) error {
 func newServer(config config, github forge.Forge, log *slog.Logger) *server {
 	clock := clock.System()
 	s := &server{
-		config: config, forge: github, log: log,
+		config: config, forge: github, log: log, started: time.Now(),
 		compares: newRetries(config.pollInterval),
 		posts:    map[part]*retries{checkPart: newRetries(config.pollInterval), commentPart: newRetries(config.pollInterval)},
 		wake:     make(chan struct{}, 1), unposted: make(chan []posting, 1),
@@ -151,6 +151,14 @@ func newServer(config config, github forge.Forge, log *slog.Logger) *server {
 	}
 	if err != nil {
 		s.report("attempts to plan a pull request may be forgotten", reason.Wrap(stateProblem, err))
+	}
+	// Nothing else uses the results directory, so whatever runs there was killed. After an error, the rest stays as it is.
+	unended, err := store.Unended(config.run.Results)
+	if err != nil {
+		s.report("some runs of an earlier server may never be marked as interrupted", reason.Wrap("GRUNTLED_RESULTS_DIR can't be read", err))
+	}
+	for _, run := range unended {
+		s.unended = append(s.unended, unendedRun{run: run})
 	}
 	s.queue = queue.New(s.do, func(item queue.Item) bool {
 		return item.Kind == queue.Plan && s.answers.crashed(store.PullRequest{Number: item.PR, Head: item.Commit})
@@ -239,12 +247,15 @@ func (s *server) pollNow() {
 func (s *server) report(message string, err error, about ...any) {
 	s.reporting.Lock()
 	defer s.reporting.Unlock()
-	s.log.Error(message, append(about, "reason", reason.Of(err))...)
+	// The file comes first, so that whoever sees the log finds the details.
 	if s.config.claim() == nil {
 		details := fmt.Sprintf("%s %s %v\n%v\n", time.Now().UTC().Format(time.RFC3339), message, about, err)
-		// Without the file there is still the log.
-		_ = os.WriteFile(filepath.Join(s.config.workDir, problemFile), []byte(details), 0o600)
+		if err := store.SaveFile(s.config.workDir, problemFile, []byte(details)); err != nil {
+			// A full volume may still have room for it in the place of the old one. Without the file there is still the log.
+			_ = os.WriteFile(filepath.Join(s.config.workDir, problemFile), []byte(details), 0o600)
+		}
 	}
+	s.log.Error(message, append(about, "reason", reason.Of(err))...)
 }
 
 // poll queues a plan for every open pull request that needs one, drops the plans that are outdated and hands over the

@@ -212,6 +212,9 @@ func Add(state string, b Block) error {
 // reservedOutput is how many bytes OpenTofu can print to Stderr even if the disk is full by then. A state must fit in it.
 const reservedOutput = 8 << 20
 
+// Reserved is how many bytes Prepare sets aside in all.
+const Reserved = reservedOutput + reservedOutput/8
+
 // Pending is an apply that is about to start or is running. As long as OpenTofu has Stdout, List says that it is running.
 type Pending struct {
 	Block
