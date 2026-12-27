@@ -52,11 +52,18 @@ func main() {
 	command, full, err := parseArgs(os.Args[1:])
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "gruntled:", err)
-		fmt.Fprintln(os.Stderr, "usage: gruntled plan|apply|drift [--output full] | gruntled serve | gruntled ui | gruntled version")
+		fmt.Fprintln(os.Stderr, "usage: gruntled plan|apply|drift|unblock [--output full] | gruntled serve | gruntled ui | gruntled version")
 		os.Exit(1)
 	}
 	if command == "version" {
 		if err := printVersions(os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, "gruntled:", err)
+			os.Exit(1)
+		}
+		return
+	}
+	if command == "unblock" {
+		if err := unblock(os.Stdout, full || printsFullByDefault(os.Stdout)); err != nil {
 			fmt.Fprintln(os.Stderr, "gruntled:", err)
 			os.Exit(1)
 		}
@@ -75,8 +82,7 @@ func main() {
 			fmt.Fprintln(os.Stderr, "gruntled: stopping. This can take a while, because state must be saved. Killing gruntled now could lose it")
 		})
 	}
-	outcome, err := execute(ctx, os.Stdout, result.Kind(command), full || printsFullByDefault(os.Stdout),
-		func() { applying.Store(true) })
+	outcome, err := execute(ctx, os.Stdout, result.Kind(command), full || printsFullByDefault(os.Stdout), &applying)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "gruntled:", err)
 		os.Exit(1)
@@ -98,8 +104,8 @@ func exitCode(outcome *run.Outcome) int {
 
 // parseArgs returns the command, and reports whether private output was requested.
 func parseArgs(args []string) (command string, full bool, err error) {
-	if len(args) == 0 || args[0] != "plan" && args[0] != "apply" && args[0] != "drift" && args[0] != "version" {
-		return "", false, errors.New("the command must be plan, apply, drift, serve, ui or version")
+	if len(args) == 0 || args[0] != "plan" && args[0] != "apply" && args[0] != "drift" && args[0] != "unblock" && args[0] != "version" {
+		return "", false, errors.New("the command must be plan, apply, drift, unblock, serve, ui or version")
 	}
 	command = args[0]
 	flags := flag.NewFlagSet(command, flag.ContinueOnError)
@@ -127,37 +133,66 @@ func printsFullByDefault(stdout *os.File) bool {
 	return term.IsTerminal(int(stdout.Fd())) && (ci == "" || ci == "false")
 }
 
-// execute carries out a run, and prints and returns the results. Only the public summary is printed unless full is set.
-// applying is called when an apply is about to start.
-func execute(ctx context.Context, w io.Writer, kind result.Kind, full bool, applying func()) (*run.Outcome, error) {
+// execute carries out a run, prints the results and returns them. An apply can take several runs. Only the public summary is
+// printed unless full is set. applying is true while something may be applied.
+func execute(ctx context.Context, w io.Writer, kind result.Kind, full bool, applying *atomic.Bool) (*run.Outcome, error) {
 	config, err := run.ConfigFromEnv(".")
 	if err != nil {
 		return nil, err
 	}
-	config.Applying = applying
-	outcome, runErr := run.Execute(ctx, config, kind)
-	if outcome == nil {
-		return nil, runErr
+	if kind != result.KindApply {
+		outcome, err := run.Execute(ctx, config, kind)
+		return outcome, errors.Join(err, printOutcome(w, outcome, full))
 	}
-	if len(outcome.Unsaved) > 0 {
+	retry, err := run.RetryFromEnv()
+	if err != nil {
+		return nil, err
+	}
+	config.Applying = func() { applying.Store(true) }
+	var printErr error
+	outcome, err := run.Apply(ctx, config, retry, func(attempt run.Attempt) {
+		applying.Store(false)
+		// Problems with the output change nothing about the next attempt.
+		printErr = errors.Join(printErr, printOutcome(w, attempt.Outcome, full))
+		if attempt.Wait == 0 {
+			return
+		}
+		if attempt.Err != nil {
+			fmt.Fprintln(os.Stderr, "gruntled:", attempt.Err)
+		}
+		fmt.Fprintf(os.Stderr, "gruntled: attempt %d of %d failed, the next one starts in %s\n", attempt.Number, retry.Attempts, attempt.Wait)
+	})
+	return outcome, errors.Join(err, printErr)
+}
+
+// printOutcome prints the results of a run, if there are any.
+func printOutcome(w io.Writer, outcome *run.Outcome, full bool) error {
+	if outcome == nil {
+		return nil
+	}
+	if outcome.MayBeUnsaved {
 		// Whatever happens to the rest of the output, nobody may miss this.
-		defer fmt.Fprintf(os.Stderr, "gruntled: a state couldn't be saved, the private log of run %s says where it is. Recover it before the next apply\n",
+		problem := "a state may not have been saved, the private errors and the log of run %s say more"
+		if len(outcome.Unsaved) > 0 {
+			problem = "a state couldn't be saved, the private log of run %s says where it is"
+		}
+		defer fmt.Fprintf(os.Stderr, "gruntled: "+problem+". Nothing can be applied until you recover it and run gruntled unblock\n",
 			outcome.Summary.RunID)
 	}
 	if full {
 		printPrivate(w, outcome.Units)
 	}
 	if err := printSummary(w, outcome.Summary); err != nil {
-		return nil, errors.Join(runErr, err)
+		return err
 	}
 	if full {
 		if outcome.Unexplained() {
 			if err := printLogEnd(w, outcome.LogFile); err != nil {
-				return nil, errors.Join(runErr, err)
+				return err
 			}
 		}
 		fmt.Fprintf(w, "\nSaved in %s\n", outcome.Dir)
-		return outcome, runErr
+		return nil
 	}
 	if outcome.Unexplained() {
 		fmt.Fprintf(os.Stderr, "gruntled: some units are unknown, details are in the private log of run %s\n", outcome.Summary.RunID)
@@ -166,7 +201,31 @@ func execute(ctx context.Context, w io.Writer, kind result.Kind, full bool, appl
 		// Who holds it is a user and host name, so that is private.
 		fmt.Fprintf(os.Stderr, "gruntled: the state of some units is locked, the private errors of run %s say by whom\n", outcome.Summary.RunID)
 	}
-	return outcome, runErr
+	return nil
+}
+
+// unblock lets applies start again once every state is recovered. The files that are left are only listed if full is set.
+func unblock(w io.Writer, full bool) error {
+	config, err := run.ConfigFromEnv(".")
+	if err != nil {
+		return err
+	}
+	err = run.Unblock(config)
+	var left *run.StillUnsavedError
+	switch {
+	case errors.Is(err, run.ErrNotBlocked):
+		fmt.Fprintln(w, "Applies aren't blocked.")
+		return nil
+	case errors.As(err, &left):
+		if full {
+			fmt.Fprintf(w, "States that nobody has recovered yet:\n%s\n", strings.Join(left.Files, "\n"))
+		}
+		return fmt.Errorf("%w. Recover the state, delete the file and try again", err)
+	case err != nil:
+		return err
+	}
+	fmt.Fprintln(w, "Applies can start again.")
+	return nil
 }
 
 func printPrivate(w io.Writer, units []terragrunt.Unit) {

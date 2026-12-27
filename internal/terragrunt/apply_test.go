@@ -14,6 +14,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/mirceanton/gruntled/internal/disk"
 )
 
 func TestCheckApplyArguments(t *testing.T) {
@@ -250,8 +252,8 @@ func TestMayUseMocks(t *testing.T) {
 }
 
 // The search must not end at a link or at a directory that can't be read, because it would miss state that is about to be
-// deleted. The downloads of other runs aren't its business.
-func TestFindUnsavedState(t *testing.T) {
+// deleted. The downloads of other runs count too, because gruntled could have been killed right after them.
+func TestUnsavedState(t *testing.T) {
 	dir := t.TempDir()
 	unreadable := filepath.Join(dir, "a")
 	downloads := filepath.Join(cacheDir, "gruntled-apply-1")
@@ -268,17 +270,17 @@ func TestFindUnsavedState(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(unreadable, 0o700) })
-	files, err := findUnsavedState(link, filepath.Join(link, downloads))
+	files, err := UnsavedState(link)
 	if err == nil && os.Getuid() != 0 {
 		t.Error("got no error about the directory that can't be read")
 	}
-	for _, name := range []string{"b", downloads} {
+	for _, name := range []string{"b", downloads, filepath.Join(cacheDir, "gruntled-apply-2")} {
 		if want := filepath.Join(realPath(dir), name, unsavedState); !slices.Contains(files, want) {
 			t.Errorf("%s is missing from %q", want, files)
 		}
 	}
-	if slices.ContainsFunc(files, func(file string) bool { return strings.Contains(file, "gruntled-apply-2") }) {
-		t.Errorf("got a file of another run: %q", files)
+	if _, err := UnsavedState(filepath.Join(dir, "missing")); err == nil {
+		t.Error("got no error about a missing directory")
 	}
 }
 
@@ -372,5 +374,43 @@ func TestApplyWithLargeEnvironment(t *testing.T) {
 	applied, err := ApplyAll(t.Context(), t.TempDir(), env, t.TempDir(), nil, []Unit{{Name: "a"}}, log)
 	if applied.Started || err == nil || !strings.Contains(err.Error(), "the environment is too large") {
 		t.Errorf("got %+v and error %v", applied, err)
+	}
+}
+
+// Whatever isn't known to be fine counts as a state that may be lost.
+func TestSavedState(t *testing.T) {
+	free := disk.Free
+	t.Cleanup(func() { disk.Free = free })
+	for _, test := range []struct {
+		name, script string
+		full, want   bool
+	}{
+		{"success", "exit 0", true, true},
+		{"failure", "echo 'Error: a resource failed'; exit 1", false, true},
+		{"failure on a full disk", "exit 1", true, false},
+		{"state not saved", "echo 'Error: Failed to save state'; exit 1", false, false},
+		{"state not saved, JSON", `echo '{"@message":"Error: Failed to persist state to backend"}'; exit 1`, false, false},
+		{"interrupted twice", "echo 'Two interrupts received. Exiting immediately.'; exit 1", false, false},
+		{"crash", "exit 11", false, false},
+		{"killed", "kill -9 $$", false, false},
+	} {
+		disk.Free = func(string) (uint64, error) {
+			if test.full {
+				return 0, nil
+			}
+			return disk.Low, nil
+		}
+		file := filepath.Join(t.TempDir(), "output")
+		cmd := exec.Command("sh", "-c", test.script)
+		text, _ := cmd.Output()
+		if err := os.WriteFile(file, text, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got := savedState(cmd.ProcessState, filepath.Dir(file), file); got != test.want {
+			t.Errorf("%s: got %t", test.name, got)
+		}
+	}
+	if savedState(func() *os.ProcessState { cmd := exec.Command("false"); _ = cmd.Run(); return cmd.ProcessState }(), t.TempDir(), "missing") {
+		t.Error("it believes output that it can't read")
 	}
 }

@@ -171,6 +171,12 @@ func (r *Run) SetTitle(title string) {
 	_ = r.saveJSON("run.json", r.record)
 }
 
+// SetAttempt records that the run is a later attempt of an apply. Like for a title, Finish tries again.
+func (r *Run) SetAttempt(n int) {
+	r.record.Attempt = n
+	_ = r.saveJSON("run.json", r.record)
+}
+
 // Commit returns the short hash of the run's commit, or nothing if no commit matches.
 func (r *Run) Commit() string { return r.record.Commit }
 

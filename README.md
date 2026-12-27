@@ -2,8 +2,8 @@
 
 A private GitOps runner for [Terragrunt](https://terragrunt.gruntwork.io) and [OpenTofu](https://opentofu.org).
 
-> **Status:** early development. Only first versions of `gruntled plan`, `gruntled apply`, `gruntled drift`, `gruntled serve`
-> and `gruntled ui` exist.
+> **Status:** early development. Only first versions of `gruntled plan`, `gruntled apply`, `gruntled unblock`, `gruntled drift`,
+> `gruntled serve` and `gruntled ui` exist.
 
 Running Terragrunt from a public repo's CI tends to put full plans in public logs. `gruntled` runs it on your own
 hardware instead. GitHub gets unit names, change counts, a risk level and a link. Full plans and errors stay in a
@@ -122,7 +122,7 @@ docker run --rm -it --stop-timeout 900 --tmpfs /scratch --volume "$PWD:/repo" --
 | `blocked` | Not applied, because a unit it depends on failed |
 | `unknown` | Nobody knows. For example, Terragrunt didn't report it, or its configuration ignored an error |
 
-It exits 0 only if every unit was applied. Otherwise look for unsaved state first, see below. Then fix the cause and run it again,
+It exits 0 only if every unit was applied. Otherwise fix the cause and run it again,
 which applies the rest. The counts are labelled "planned", because they come from the plan before the apply.
 
 - **Interrupting it:** press Ctrl-C once and wait. OpenTofu gets all the time it needs to save its state, and more signals don't
@@ -135,12 +135,15 @@ which applies the rest. The counts are labelled "planned", because they come fro
   lock behind, so compare the real resources with the state before you remove the lock with `terragrunt force-unlock`.
 - **Locks:** an apply waits up to 5 minutes for a state that someone else has locked, and then fails. The private error text of
   the unit says who holds the lock. If it says that the state couldn't be locked, look for the cause there, such as missing access.
-- **Unsaved state:** if OpenTofu can't save a state, it leaves it in a file called `errored.tfstate`. The run then fails, and the
-  private error text of the unit and the private log say where the file is. **Recover it before you apply again.** `gruntled`
-  doesn't stop you yet, and another apply would create the same resources a second time. In the unit's directory, compare the file
-  with `terragrunt state pull`, save it with `terragrunt state push <absolute path of the file>`, and delete the file.
+- **Retries:** if an apply fails, `gruntled` waits a minute and tries again, then waits two. `GRUNTLED_RETRY_MAX_ATTEMPTS` (`3`,
+  including the first), `GRUNTLED_RETRY_INITIAL_BACKOFF` (`1m`) and `GRUNTLED_RETRY_MAX_BACKOFF` (`15m`) change that. The wait
+  doubles each time up to the longest one. Set the attempts to `1` for no retries. Each attempt is saved as a run of its own.
+- **Unsaved state:** if OpenTofu can't save a state, or may not have saved it, `gruntled` doesn't try again and refuses every later
+  apply until you [recover the state](#recovering-a-state).
 - **Downloads:** unless every unit was applied, they stay in `infrastructure/.terragrunt-cache/gruntled-apply-*`. Look for an
-  `errored.tfstate` before you delete them, above all if `gruntled` was killed.
+  `errored.tfstate` before you delete them, above all if `gruntled` was killed. `gruntled` refuses to apply as long as there is
+  one. In CI, everything in the checkout is usually gone after the job, and with it an unsaved state. So keep the checkout, or at
+  least that directory, in a private place when an apply fails.
 - **Refused units:** each unit needs a backend that keeps its state outside Terragrunt's cache, in the selected workspace too. It
   can't be applied with arguments such as `-target`, `-destroy` or `-lock=false`.
 - **Hooks and provisioners:** if a hook runs OpenTofu itself, an interrupt can kill that before it has saved its state. Processes
@@ -153,6 +156,52 @@ which applies the rest. The counts are labelled "planned", because they come fro
   `read_terragrunt_config(...).inputs` or a block's `.outputs`, its mocks can be applied unnoticed. Keep the whole configuration or
   block, unchanged, or set the block's `mock_outputs_allowed_terraform_commands` to a list without `apply`, such as `["plan"]`. An
   empty list allows every command, and with `enabled = false` no list helps.
+
+### Recovering a state
+
+When OpenTofu can't save a state, for example because the storage fails during an apply, it leaves it in a file called
+`errored.tfstate`. The run's private log and the private error text of the unit say where that is. Another apply would create the
+same resources a second time, so `gruntled apply` refuses to start.
+
+First make sure that the storage works again and that nobody else is applying. Then, for each file, run this in the unit's directory,
+with the same environment as the apply:
+
+```sh
+file=<absolute path of the errored.tfstate>
+dir=$(mktemp -d)   # in the container: mktemp -d -p /scratch. The state in it isn't encrypted
+
+# Decrypt a copy. This does no harm if the state isn't encrypted.
+cp "$file" "$dir/terraform.tfstate"
+(cd "$dir" && tofu state pull >recovered.tfstate)
+
+# Compare it with the stored state.
+terragrunt state pull >"$dir/stored.tfstate"
+grep -oE '"(serial|lineage)": *[^,]*' "$dir/recovered.tfstate" "$dir/stored.tfstate"
+```
+
+Continue only if the recovered state has the higher `serial` and the same `lineage`. After a unit's first apply, the stored state
+has the serial 0 and any lineage is fine. Then save it:
+
+```sh
+terragrunt state push "$dir/recovered.tfstate"
+```
+
+If this says that the state is locked, the failed apply couldn't release its own lock. Check that `Who` is the `lock_identity` in the
+`run.json` of that run, remove the lock with `terragrunt force-unlock <ID>` and push again. At last, delete the files and allow
+applies again, in the root of the repo:
+
+```sh
+rm -r "$dir" "$file"
+gruntled unblock
+```
+
+`gruntled unblock` refuses as long as there is an `errored.tfstate`. On a terminal, it lists those that are left.
+
+If something killed OpenTofu, there may be no such file. If OpenTofu couldn't write the file either, the private log has the state.
+Otherwise compare the real resources with the stored state, and import or delete what is missing there. Then run `gruntled unblock`.
+
+`gruntled` remembers that applies are blocked in `infrastructure/.terragrunt-cache/blocked.json`, or in `GRUNTLED_STATE_DIR` if you
+set that. Give each repo its own.
 
 ## Private UI
 

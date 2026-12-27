@@ -316,26 +316,6 @@ func TestApplyWithoutBackend(t *testing.T) {
 	run.checkError(t, "relative", "configure a backend")
 }
 
-// Terragrunt retries an apply if its configuration says so. That must not hide state that couldn't be saved.
-func TestNoRetryAfterUnsavedState(t *testing.T) {
-	t.Parallel()
-	project := appliedProject(t)
-	appendTo(t, project, "standalone", `errors {
-  retry "everything" {
-    retryable_errors   = [".*"]
-    max_attempts       = 2
-    sleep_interval_sec = 1
-  }
-}`)
-	run := apply(t, project, 1, replaceCommand(t, "tofu", `[ "$1" = apply ] && [ ! -e errored.tfstate ] && grep -q hello main.tf`,
-		"echo unsaved >errored.tfstate; echo state not saved; exit 1"))
-	run.checkStatuses(t, map[string]string{"standalone": "failed", "network": "applied"})
-	kept, err := exec.Command("find", append(run.downloads(t), "-name", "errored.tfstate")...).Output()
-	if err != nil || len(kept) == 0 {
-		t.Errorf("the unsaved state is gone: %v", err)
-	}
-}
-
 // The apply phase starts when database is being applied, and only then can state be lost.
 func startSlowApply(t *testing.T, project string) *planRun {
 	t.Helper()

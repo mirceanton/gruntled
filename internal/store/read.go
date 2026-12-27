@@ -42,8 +42,8 @@ func (o Outcome) Successful() bool {
 	return slices.Contains([]Outcome{Planned, Applied, Clean, Drifted}, o)
 }
 
-// runBlocked is the status of an apply that didn't start. Nothing in this package saves one yet.
-const runBlocked Status = "blocked"
+// RunBlocked is the status of an apply that didn't start, because an earlier one couldn't save a state.
+const RunBlocked Status = "blocked"
 
 // SavedRun is a run as its files describe it. Everything in it except the ID is untrusted text.
 type SavedRun struct {
@@ -298,7 +298,7 @@ func (r *SavedRun) readRecord(now time.Time) (Status, error) {
 		r.outcome = DidFail
 	case Interrupted:
 		r.outcome = WasInterrupted
-	case runBlocked:
+	case RunBlocked:
 		r.outcome = WasBlocked
 	case Succeeded:
 	default:

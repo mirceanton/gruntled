@@ -32,6 +32,8 @@ const (
 	recordSuffix = ".apply"
 	// dirSuffix makes the name of the file that says in which directory OpenTofu runs for a unit.
 	dirSuffix = ".dir"
+	// maybeSuffix makes the name of the file that is there as long as a state may not have been saved, see runApply.
+	maybeSuffix = ".unsaved"
 	// permitFile exists as long as applies may start and go on. Deleting it stops them, which works even on a full disk.
 	permitFile = "permit"
 	// runningFile is locked as long as something is being applied. OpenTofu shares the lock of its stand-in, so it stays locked
@@ -52,6 +54,9 @@ type Applied struct {
 	// Unsaved holds the files with state that OpenTofu couldn't save. It is private. Nothing deletes them, and until someone
 	// recovers them another apply can create resources a second time.
 	Unsaved []string
+	// MayBeUnsaved is true unless every state is known to be saved. Unsaved can be empty even so: OpenTofu can fail to write
+	// that file too, something can kill it, or the search for the file can fail.
+	MayBeUnsaved bool
 }
 
 // ApplyAll applies every unit under dir in the order of their dependencies. planned holds what PlanAll returned, with the
@@ -146,9 +151,14 @@ func ApplyAll(ctx context.Context, dir string, env []string, scratch string, mis
 		}
 	}
 	result := Applied{Started: true, Units: applyResults(found, planned, applies)}
-	unsaved, searchErr := findUnsavedState(dir, downloads)
+	unsaved, searchErr := UnsavedState(dir)
 	err = errors.Join(err, private(errors.New("can't tell whether every state was saved"), searchErr))
 	result.Unsaved = unsaved
+	marked, everyMarkFound := blameMarked(found, result.Units, applies)
+	result.MayBeUnsaved = len(unsaved) > 0 || searchErr != nil || marked
+	if !everyMarkFound {
+		err = errors.Join(err, errors.New("a state may not have been saved"))
+	}
 	for _, file := range unsaved {
 		fmt.Fprintf(log, "OpenTofu couldn't save a state. It is in %s\n", file)
 	}
@@ -157,7 +167,7 @@ func ApplyAll(ctx context.Context, dir string, env []string, scratch string, mis
 	}
 
 	notApplied := func(u Unit) bool { return u.Applied != Succeeded }
-	if err == nil && len(unsaved) == 0 && len(result.Units) > 0 && !slices.ContainsFunc(result.Units, notApplied) {
+	if err == nil && !result.MayBeUnsaved && len(result.Units) > 0 && !slices.ContainsFunc(result.Units, notApplied) {
 		result.Complete = true
 		return result, removeDownloads()
 	}
@@ -167,9 +177,12 @@ func ApplyAll(ctx context.Context, dir string, env []string, scratch string, mis
 
 var errScratch = errors.New("can't write to the scratch directory")
 
-// findUnsavedState returns the files under dir in which OpenTofu saved state that it couldn't save in the right place. It
-// ignores the downloads of other runs.
-func findUnsavedState(dir, downloads string) ([]string, error) {
+// CacheDir returns the directory under dir in which Terragrunt, and gruntled too, keep what they download.
+func CacheDir(dir string) string { return filepath.Join(dir, cacheDir) }
+
+// UnsavedState returns the files under dir in which OpenTofu saved state that it couldn't save in the right place, whichever
+// run it was. If there is an error too, there can be more of them.
+func UnsavedState(dir string) ([]string, error) {
 	var files []string
 	var problems error
 	dir, err := filepath.Abs(dir)
@@ -177,21 +190,51 @@ func findUnsavedState(dir, downloads string) ([]string, error) {
 		return nil, err
 	}
 	// WalkDir doesn't follow dir itself if it is a link.
-	dir, downloads = realPath(dir), realPath(downloads)
+	dir = realPath(dir)
 	err = filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
 		switch {
+		case errors.Is(err, fs.ErrNotExist) && path != dir:
+			// Another run, such as a plan, has just deleted its own downloads.
 		case err != nil:
 			// Go on with the rest.
 			problems = errors.Join(problems, err)
-		case entry.IsDir() && path != downloads && filepath.Dir(path) == filepath.Dir(downloads) &&
-			strings.HasPrefix(entry.Name(), "gruntled-"):
-			return filepath.SkipDir
 		case !entry.IsDir() && entry.Name() == unsavedState:
 			files = append(files, path)
 		}
 		return nil
 	})
 	return files, errors.Join(problems, err)
+}
+
+// blameMarked marks every unit as failed if the stand-in couldn't tell whether its state was saved. It reports whether there
+// was any such state at all, and whether it knows the unit of each.
+func blameMarked(found []foundUnit, units []Unit, applies string) (marked, all bool) {
+	all = true
+	err := filepath.WalkDir(applies, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() || !strings.HasSuffix(path, maybeSuffix) {
+			return nil
+		}
+		marked = true
+		for _, unit := range found {
+			i := slices.IndexFunc(units, func(u Unit) bool { return u.Name == unit.name })
+			if i >= 0 && path == filepath.Join(applies, unit.path, planFile)+maybeSuffix {
+				units[i].Applied, units[i].Unsaved = Failed, true
+				units[i].ErrorText = "The state of this unit may not have been saved, because OpenTofu said so or didn't end normally. " +
+					"If it printed the state, that is in the log.\nCompare the real resources with the state before the next apply, " +
+					"which could create resources a second time otherwise.\n" + units[i].ErrorText
+				return nil
+			}
+		}
+		all = false
+		return nil
+	})
+	if err != nil {
+		return true, false
+	}
+	return marked, all
 }
 
 // blameUnits marks every unit that has unsaved state as failed, whatever Terragrunt said. It returns false if it doesn't
@@ -217,7 +260,7 @@ func blameUnits(found []foundUnit, units []Unit, unsaved []string, dir, applies 
 			all = false
 			continue
 		}
-		units[i].Applied = Failed
+		units[i].Applied, units[i].Unsaved = Failed, true
 		units[i].ErrorText = fmt.Sprintf("OpenTofu couldn't save the state of this unit. It is in %s\n"+
 			"Recover it before the next apply, which could create resources a second time otherwise.\n%s", file, units[i].ErrorText)
 	}

@@ -492,8 +492,8 @@ func newRun(t *testing.T, command, project string, args ...string) *planRun {
 	run := &planRun{results: t.TempDir(), scratch: t.TempDir(), oldDownloads: listDownloads(t, project)}
 	run.cmd = exec.Command("gruntled", append([]string{command}, args...)...)
 	run.cmd.Dir = project
-	// CI is unset, because safe output must not depend on it.
-	run.cmd.Env = append(os.Environ(), "CI=", "GRUNTLED_RESULTS_DIR="+run.results, "GRUNTLED_SCRATCH_DIR="+run.scratch)
+	// CI is unset, because safe output must not depend on it. Tests of retries allow more attempts.
+	run.cmd.Env = append(os.Environ(), "CI=", "GRUNTLED_RETRY_MAX_ATTEMPTS=1", "GRUNTLED_RESULTS_DIR="+run.results, "GRUNTLED_SCRATCH_DIR="+run.scratch)
 	run.cmd.Stdout, run.cmd.Stderr = &run.stdout, &run.stderr
 	return run
 }

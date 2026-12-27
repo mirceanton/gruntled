@@ -3,6 +3,8 @@ package run
 import (
 	"os"
 	"path/filepath"
+
+	"github.com/mirceanton/gruntled/internal/terragrunt"
 )
 
 // ConfigFromEnv returns the configuration for a run in repo. The defaults are in section 4 of docs/design.md.
@@ -19,7 +21,15 @@ func ConfigFromEnv(repo string) (Config, error) {
 	if config.Results, err = filepath.Abs(results); err != nil {
 		return config, err
 	}
-	config.Scratch, err = filepath.Abs(scratch)
+	if config.Scratch, err = filepath.Abs(scratch); err != nil {
+		return config, err
+	}
+	// By default, the block stays with the checkout that has the unsaved state, because one user can have several.
+	state := os.Getenv("GRUNTLED_STATE_DIR")
+	if state == "" {
+		state = terragrunt.CacheDir(filepath.Join(config.Repo, config.WorkingDir))
+	}
+	config.State, err = filepath.Abs(state)
 	return config, err
 }
 

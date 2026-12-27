@@ -74,6 +74,7 @@ func configFromEnv(ctx context.Context) (config, error) {
 		}
 	}
 	c.run, err = run.ConfigFromEnv(filepath.Join(c.workDir, planDir))
+	c.run.State = c.stateDir
 	return c, err
 }
 

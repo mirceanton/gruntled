@@ -1,6 +1,7 @@
 package terragrunt
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -18,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/mirceanton/gruntled/internal/disk"
 	"github.com/mirceanton/gruntled/internal/process"
 )
 
@@ -108,10 +110,12 @@ func runApply(scratch, tofu string, args []string) error {
 
 	record := func(error) error { return nil }
 	applies := filepath.Join(scratch, appliesDir)
+	maybeUnsaved := ""
 	// Without this argument it is a hook that applies something, which says nothing about the unit.
 	if last := len(args) - 1; last >= 0 && strings.HasPrefix(args[last], applies+string(filepath.Separator)) && filepath.Base(args[last]) == planFile {
 		file := args[last]
 		args = args[:last]
+		maybeUnsaved = file + maybeSuffix
 		record = func(problem error) error { return saveRecord(file+recordSuffix, problem) }
 		unit, err := filepath.Rel(applies, filepath.Dir(file))
 		if err == nil {
@@ -127,7 +131,6 @@ func runApply(scratch, tofu string, args []string) error {
 	if err := record(errors.New("OpenTofu was started, but nobody knows how it ended")); err != nil {
 		return err
 	}
-
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
 	// Terragrunt may be gone before OpenTofu has saved its state, so writing to it must not be deadly either. Ignoring the
@@ -150,8 +153,21 @@ func runApply(scratch, tofu string, args []string) error {
 	cmd.ExtraFiles = []*os.File{running}
 	// Nothing but this process may interrupt it, because a second interrupt makes it stop without saving its state.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	if err := cmd.Start(); err != nil {
+	// This file stays unless OpenTofu ends normally and doesn't say that it couldn't save its state.
+	if maybeUnsaved == "" {
+		maybeUnsaved = filepath.Join(applies, fmt.Sprintf("hook-%d-%d", os.Getpid(), time.Now().UnixNano())+maybeSuffix)
+	}
+	marker, err := os.OpenFile(maybeUnsaved, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		if errors.Is(err, fs.ErrExist) {
+			// Terragrunt can retry an apply by itself.
+			err = errors.New("gruntled refused to apply this unit: its state may not have been saved a moment ago")
+		}
 		return errors.Join(err, record(err))
+	}
+	_ = marker.Close()
+	if err := cmd.Start(); err != nil {
+		return errors.Join(err, record(err), os.Remove(maybeUnsaved))
 	}
 	exited := make(chan error, 1)
 	go func() { exited <- cmd.Wait() }()
@@ -160,6 +176,9 @@ func runApply(scratch, tofu string, args []string) error {
 		select {
 		case <-exited: //nolint:errcheck // ProcessState says more.
 			process.KillGroup(cmd.Process.Pid)
+			if savedState(cmd.ProcessState, applies, stdout.file.Name(), stderr.file.Name()) {
+				_ = os.Remove(maybeUnsaved)
+			}
 			stdout.finish()
 			stderr.finish()
 			var problem error
@@ -190,6 +209,27 @@ func runApply(scratch, tofu string, args []string) error {
 			}
 		}
 	}
+}
+
+// lostState is what OpenTofu prints if it couldn't save its state, or was interrupted twice and didn't try.
+var lostState = []string{"Failed to save state", "Failed to persist state", "Two interrupts received"}
+
+// savedState reports whether an apply is known to have saved its state. An apply that failed usually has, and then it exits
+// with 1 and says nothing about its state. On a full disk, what it said may be missing. output is what it printed, in dir.
+func savedState(process *os.ProcessState, dir string, output ...string) bool {
+	if process.Success() {
+		return true
+	}
+	if free, err := disk.Free(dir); process.ExitCode() != 1 || err != nil || free < disk.Low {
+		return false
+	}
+	for _, file := range output {
+		text, err := os.ReadFile(file)
+		if err != nil || slices.ContainsFunc(lostState, func(problem string) bool { return bytes.Contains(text, []byte(problem)) }) {
+			return false
+		}
+	}
+	return true
 }
 
 // printed is a file that OpenTofu prints to. What is in there is forwarded to Terragrunt.

@@ -3,7 +3,7 @@
 A private GitOps runner for Terragrunt and OpenTofu.
 
 Status: agreed design, being built in the order of section 12. First versions of `gruntled plan`, `gruntled apply`,
-`gruntled drift`, `gruntled serve` and `gruntled ui` exist. Date: 2026-12-26.
+`gruntled unblock`, `gruntled drift`, `gruntled serve` and `gruntled ui` exist. Date: 2026-12-26.
 
 ## 1. Summary
 
@@ -78,6 +78,9 @@ Tested locally with Terragrunt 1.2.0 and OpenTofu 1.13.2, using throwaway units 
 | Replacement is `["delete","create"]` or `["create","delete"]` | Handle both orders |
 | Replacing a resource that has `lifecycle { destroy = false }` is `["forget","create"]`, with or without `create_before_destroy` | Count one forget and one create. The reverse order was never seen, so it is unrecognised |
 | Output-only changes have no resource changes, only `output_changes` | Count outputs separately |
+| `tofu state push` refuses an encrypted `errored.tfstate`, because it reads the file without the encryption settings | Decrypt a copy first, see section 9 |
+| When the storage fails during an apply, OpenTofu can't release its lock either | Recovery starts with removing that lock |
+| If OpenTofu can't write `errored.tfstate`, it prints the state and exits 1 like for any failure | Look for its message in the output, only to be more careful |
 | Encrypted state worked with `dependency` outputs, on a local backend and on S3-style storage (RustFS) | Encryption is viable. Repeat the test on R2 |
 | With `use_lockfile` on RustFS, a second apply of the same unit was refused while the first ran | Locking can be tested fully in Docker |
 | With plan encryption on, saved plans are encrypted but `--json-out-dir` files are **plain text** | Write JSON to memory-backed storage and delete it after counting |
@@ -130,7 +133,7 @@ Both containers use the same image.
 /data/cache/providers              provider cache
 /data/state/runner.lock            locked while a server runs, see "Deployment"
 /data/state/last-applied.json      last commit applied successfully
-/data/state/blocked.json           present when applies are blocked
+/data/state/blocked.json           present when applies are blocked, see section 9
 /scratch/<run-id>/                 saved plans and plan JSON
 ```
 
@@ -140,7 +143,9 @@ checkout until the next plan replaces that. The one of an apply is called `grunt
 applied, see section 5.
 
 The image sets `GRUNTLED_RESULTS_DIR=/data/results` and `GRUNTLED_SCRATCH_DIR=/scratch`. Without them, the CLI saves results
-in `$XDG_STATE_HOME/gruntled`, or `~/.local/state/gruntled`, and uses the system's temporary directory for scratch. Only the
+in `$XDG_STATE_HOME/gruntled`, or `~/.local/state/gruntled`, and uses the system's temporary directory for scratch. Unless
+`GRUNTLED_STATE_DIR` is set, the CLI keeps `blocked.json` in `.terragrunt-cache` of the working directory. So it stays with the
+unsaved state that it is about, and a block in one checkout doesn't affect another repo of the same user. Only the
 owner can read run directories (0700) and their files (0600).
 
 Scratch files are deleted after success, failure and an interrupt (SIGINT, SIGTERM, SIGHUP or SIGQUIT). Nothing can delete them after
@@ -209,7 +214,7 @@ published, without another build. Pull requests run every step except publishing
 | `git` | Reads the commit that is checked out, fetches commits and checks out merges |
 | `result` | Classifies units, counts changes, sets the risk level, builds the public summary |
 | `store` | Writes, reads and prunes run directories, and owns their layout. It decides whether a saved run can be believed |
-| `run` | Carries out a run: scratch files, Terragrunt, classification, saving and the run's status |
+| `run` | Carries out a run: scratch files, Terragrunt, classification, saving and the run's status. Retries applies and blocks them |
 | `forge` | Interface plus the GitHub implementation |
 | `queue` | Ordering, replacement, cancelling and shutdown |
 | `server`, `ui` | Polling, schedules, retries and the volume's lock; read-only web pages |
@@ -475,8 +480,9 @@ Plans don't lock, so they can't leave a stale lock behind. After an apply change
 
 ### Apply
 
-1. Stop if `blocked.json` exists.
-2. Write `run.json` with status `running` and flush it to disk.
+1. Write `run.json` with status `running` and flush it to disk.
+2. Stop with the status `blocked` if `blocked.json` exists or can't be read, or if there is any `errored.tfstate` in the working
+   directory. In the second case, write `blocked.json` first. If the search fails, the run fails.
 3. Plan all units first, for the counts and a private record.
 4. Delete the saved plans and plan JSON, and run the command below, even if some units couldn't be planned: a unit without mock
    outputs can't be before its dependency is applied. Saved plans are **not** used, because a dependent unit may have been
@@ -494,11 +500,14 @@ Plans don't lock, so they can't leave a stale lock behind. After an apply change
 5. Read the report. A unit is `applied` only if the report says `succeeded` and the stand-in saw OpenTofu's last apply of that
    unit succeed. Whatever the result, search the working directory for `errored.tfstate`, because a hook's own apply can leave one
    too. If there is one, its unit has failed, and the private error text and log say where it is. If it belongs to no unit, the
-   run has failed. The downloads of earlier runs aren't searched.
+   run has failed. The downloads of earlier runs are searched too.
+   If a state wasn't saved, or isn't known to be, write `blocked.json` before anything else. See section 9.
 6. On full success, update `last-applied.json`. Otherwise follow section 9.
 
 An apply needs current sources too, but its download directory must stay until the run is resolved, because `errored.tfstate` is
 written there. `gruntled apply` deletes it only when every unit was applied and the search found nothing. Don't use `--source-update`.
+A plan searches its downloads as well before it deletes them, because a hook can apply something. If it finds a state, the run
+fails and the downloads stay.
 
 If another apply holds the lock of a unit's state for longer than 5 minutes, the unit has failed. Its private error text names
 the holder, as `user@host`. Public output only says that a state is locked and which run has the details.
@@ -611,6 +620,8 @@ A resource that is forgotten and then created again is high risk because of the 
 - For a PR, `commit` is the PR's newest commit, not the merge that was planned.
 - A CLI run has no `pr`. Its `commit` is the short `HEAD`, read before Terragrunt creates files. It is left out when there
   is no git repo or there are uncommitted changes, including untracked files.
+- An apply that was blocked has no `summary.json` either, only a `run.json` with status `blocked` and the private log, which
+  names the files.
 - An interrupted run has no `summary.json`, only a `run.json` with status `interrupted` and the private log. The same goes
   for a run that couldn't list its units, with status `failed`.
 - An apply that is interrupted after its plan does have a `summary.json`, because some units may have been applied. Its status is
@@ -766,14 +777,46 @@ Applies post a check on the `main` commit. Failed units never include the error 
 | Failure | Response |
 |---|---|
 | Plan fails or takes too long | Check fails. No automatic retry; a new commit starts another plan |
-| Apply fails | Retry with backoff, re-reading secrets and using the newest `main` |
+| Apply fails | Retry with backoff. The server re-reads the secrets and uses the newest `main`. The CLI uses its own environment and checkout again |
 | All apply attempts fail | Alert once. The next push or schedule tries again |
-| State can't be saved | No retry. Write `blocked.json`, keep the checkout, alert |
+| State can't be saved, or may not have been | No retry. Write `blocked.json`, keep the checkout, alert |
 | Lock held by someone else | Counts as a failed attempt, so it retries |
 | GitHub unavailable | Keep the result on disk and post it later, unless the PR has been closed or has a new commit. If PRs can't be listed, polling backs off, up to 15 minutes, until a list works again. A download or post that fails is tried again with growing waits of its own, see section 5, and slows down neither polling nor other PRs. A commit that can't be downloaded counts as GitHub being unavailable, so its PR isn't blamed, unless the download is too slow |
 | Volume full | Start no new runs, and alert. Section 5 says what happens to a plan that was running |
 
 Default retries are 3 attempts, waiting 1 minute and then 2, doubling up to 15 minutes. A newer push replaces a waiting retry.
+
+Each attempt is a run of its own, with its number in `run.json`. Any failed attempt is retried, also one that failed before
+anything was applied, except in these cases:
+
+- A state wasn't saved, or may not have been.
+- Applies are blocked.
+- `gruntled` got a signal, during the attempt or the wait. During a wait it ends right away.
+- Every unit was applied, and only the cleanup failed.
+
+### Blocked applies
+
+An apply blocks later ones if any of this is true:
+
+| Sign | Why |
+|---|---|
+| There is an `errored.tfstate` anywhere in the working directory, whichever run left it | OpenTofu couldn't save this state |
+| OpenTofu failed and printed that it couldn't save its state, or that it was interrupted twice | It may have been unable to write the file too, and then prints the state. The text is only used to be more careful |
+| OpenTofu was killed or crashed, or its stand-in was killed | Nobody knows what it saved |
+| OpenTofu failed while less than 1 MiB was free in scratch | What it printed may be missing |
+| The search for `errored.tfstate` failed | There may be one |
+
+The stand-in creates a file in scratch before it starts OpenTofu, and deletes it only if none of the middle three is true. As long as
+it exists, the stand-in also refuses another apply of the unit, which Terragrunt's own `retry` could start.
+
+`blocked.json` holds the time, the run, the units, the working directory and the files. It is private. Plans and drift checks
+aren't blocked. If `gruntled` is killed before it has written `blocked.json`, the `errored.tfstate` itself blocks the next apply.
+If the private log can't be saved, it stays in scratch, because it can hold the only copy of a state.
+
+`gruntled unblock` deletes `blocked.json`. It searches the working directory here and the one in `blocked.json`, and refuses as
+long as it finds an `errored.tfstate`, or if it can't search them or can't read `blocked.json`. If the block is kept outside the
+working directory, the checkout that it names must be there. Without an `errored.tfstate`, it takes the user's word that the state
+was checked. It lists the files that are left only on a terminal or with `--output full`.
 
 ### Shutdown
 
@@ -817,9 +860,16 @@ On startup, any `run.json` still marked `running` becomes `interrupted`. For an 
 ### Recovering from a blocked state
 
 1. Open a shell in the runner container.
-2. Compare the serial of `errored.tfstate` with the remote state.
-3. Push it with `tofu state push` from that unit's directory.
-4. Run `gruntled unblock`, which refuses while an `errored.tfstate` still exists.
+2. Make a new directory in scratch, copy `errored.tfstate` there as `terraform.tfstate` and run `tofu state pull` in it. That
+   decrypts the state if `TF_ENCRYPTION` is set.
+3. Compare the serial with that of the stored state, from `terragrunt state pull` in the unit's directory. Continue only if the
+   recovered one is higher and the lineage is the same.
+4. Push the recovered state with `terragrunt state push`. If the failed apply left its lock behind, remove that first with
+   `terragrunt force-unlock`, once it is sure that nobody else is applying.
+5. Delete the copy and `errored.tfstate`, and run `gruntled unblock`.
+
+If there is no `errored.tfstate`, look for a printed state in the private log. If there is none, compare the real resources with
+the stored state, and import or delete what is missing there.
 
 ### When the runner breaks its own network
 
@@ -860,7 +910,7 @@ All variables use the `GRUNTLED_` prefix.
 | `SCRATCH_DIR` | `/scratch` in the image, see section 4 | Where saved plans and plan JSON are kept during a run |
 | `WORK_DIR` | `/data/work` | Where the server keeps its clone and checkouts |
 | `CACHE_DIR` | `/data/cache` | Where the server keeps providers |
-| `STATE_DIR` | `/data/state` | Where the server keeps its lock and what it has applied |
+| `STATE_DIR` | `/data/state`. For the CLI see section 4 | Where the server keeps its lock and what it has applied, and where `blocked.json` is |
 | `GITHUB_API_URL` | `https://api.github.com` | Lets tests use a fake GitHub |
 | `GIT_URL` | from `REPO` | Lets tests use a local git remote |
 
@@ -881,12 +931,15 @@ The latest run for each open PR is always kept.
 | `gruntled plan` | 0 when every unit planned, 1 otherwise |
 | `gruntled apply` | 0 when every unit applied, 1 otherwise |
 | `gruntled drift` | 0 clean, 2 drifted, 1 incomplete |
+| `gruntled unblock` | 0 when applies can start, 1 otherwise |
 | `gruntled ui` | 0 when stopped by a signal, 1 if it can't start |
 | `gruntled version` | 0 when gruntled, Terragrunt and OpenTofu all gave a version, 1 otherwise |
 
 `apply` takes no confirmation, like the server.
 
 Wrong arguments, an interrupt and any other error also exit 1. Only a run whose status is `succeeded` can exit 0 or 2. `drift` prints its result above the risk level.
+
+With retries, `apply` prints the result of every attempt, and its exit code is that of the last one.
 
 `plan`, `apply` and `drift` print the full readable plan and any errors only when their standard output is an interactive
 terminal, or when `--output full` is given. Otherwise they print only the public summary, so a pipe, a file, a CI log

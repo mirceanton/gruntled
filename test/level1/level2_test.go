@@ -7,10 +7,17 @@ import (
 	"crypto/sha256"
 	"encoding/xml"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
+	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -131,6 +138,101 @@ standalone  failed   -       -       -        -        -       -       -     -  
 Risk: high
 `, "TF_ENCRYPTION="+test.encryption)
 		})
+	}
+}
+
+// The storage goes away while database is being applied, so OpenTofu can neither save the state nor release its lock. The
+// recovery follows the steps in README.md.
+func TestStorageFailsDuringApply(t *testing.T) {
+	t.Parallel()
+	project := appliedProject(t)
+	target, err := url.Parse(s3Endpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var down atomic.Bool
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	storage := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if down.Load() {
+			panic(http.ErrAbortHandler)
+		}
+		proxy.ServeHTTP(w, r)
+	}))
+	t.Cleanup(storage.Close)
+	edit(t, filepath.Join(project, "backend.hcl"), s3Endpoint, storage.URL)
+	applyScenario(t, "slow-apply", project)
+	finish := filepath.Join(t.TempDir(), "finish")
+	edit(t, filepath.Join(project, "infrastructure/database/main.tf"), "sleep 60", "while ! [ -e "+finish+" ]; do sleep 0.1; done")
+
+	run := newRun(t, "apply", project)
+	run.cmd.Env = append(run.cmd.Env, "GRUNTLED_RETRY_MAX_ATTEMPTS=3", "GRUNTLED_RETRY_INITIAL_BACKOFF=1s")
+	if err := run.cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	waitForFile(t, filepath.Join(project, "infrastructure/database/slow-started"))
+	for _, unit := range []string{"network", "secrets", "standalone"} {
+		run.waitForApplied(t, unit)
+	}
+	down.Store(true)
+	if err := os.WriteFile(finish, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = run.cmd.Wait()
+	if exit := run.cmd.ProcessState.ExitCode(); exit != 1 {
+		t.Errorf("exit code %d, want 1", exit)
+	}
+	run.checkApplied(t, false)
+	run.checkSaved(t, "apply", "incomplete", "failed")
+	run.checkStatuses(t, map[string]string{"network": "applied", "database": "failed", "app/api": "blocked", "dns": "blocked"})
+	if got := run.attempts(t); len(got) != 1 {
+		t.Errorf("got attempts %q, want one", got)
+	}
+	files := recoveryFiles(t, project)
+	if len(files) != 1 {
+		t.Fatalf("got recovery files %q, want one", files)
+	}
+	run.checkError(t, "database", files[0])
+	if text := readFile(t, files[0]); !strings.Contains(text, `"encrypted_data"`) || strings.Contains(text, marker) {
+		t.Error("the recovery file isn't encrypted")
+	}
+
+	// It stays blocked, also when the storage works again.
+	checkBlocked(t, project)
+	down.Store(false)
+	checkBlocked(t, project)
+	unblock(t, project, 1)
+
+	database := filepath.Join(project, "infrastructure/database")
+	recovered := t.TempDir()
+	shell(t, database, `
+		cp "$file" "$dir/terraform.tfstate"
+		(cd "$dir" && tofu state pull >recovered.tfstate)
+		terragrunt state pull >"$dir/stored.tfstate"
+		serial() { grep -oE '"serial": *[0-9]+' "$1" | grep -oE '[0-9]+'; }
+		lineage() { grep -oE '"lineage": *"[^"]*"' "$1"; }
+		[ "$(serial "$dir/recovered.tfstate")" -gt "$(serial "$dir/stored.tfstate")" ]
+		[ "$(lineage "$dir/recovered.tfstate")" = "$(lineage "$dir/stored.tfstate")" ]
+		! TG_NO_COLOR=true terragrunt state push "$dir/recovered.tfstate" 2>"$dir/error"
+		id=$(sed -nE 's/^ *ID: +([0-9a-f-]+)$/\1/p' "$dir/error" | head -n 1)
+		terragrunt force-unlock -force "$id"
+		terragrunt state push "$dir/recovered.tfstate"
+	`, "file="+files[0], "dir="+recovered)
+	unblock(t, project, 1)
+	if err := os.Remove(files[0]); err != nil {
+		t.Fatal(err)
+	}
+	unblock(t, project, 0)
+
+	// The resource that was created during the failure is known, so nothing is created a second time.
+	created := regexp.MustCompile(`"name":\s*"slow"`)
+	before := pullState(t, project, "database")
+	if !created.MatchString(before) || strings.Contains(before, `"tainted"`) {
+		t.Errorf("the recovered state lacks the new resource:\n%s", before)
+	}
+	again := apply(t, project, 0)
+	again.checkStatuses(t, map[string]string{"database": "applied  0 +0 +0", "dns": "applied"})
+	if after := pullState(t, project, "database"); after != before {
+		t.Errorf("the next apply changed the state, before:\n%s\nafter:\n%s", before, after)
 	}
 }
 

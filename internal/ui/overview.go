@@ -324,10 +324,12 @@ func commands(lines ...string) (split [][]string) {
 
 // recovery is what section 9 of docs/design.md says about a blocked state.
 var recovery = []recoveryStep{
-	{1, "Open a shell in the runner container, then go to the unit’s directory in the apply checkout.",
-		commands("find /data/work/apply -name errored.tfstate")},
-	{2, "Compare the serial number of the saved file with the stored state. Continue only if the saved file’s is higher.",
-		commands("tofu state pull | jq .serial", "jq .serial errored.tfstate")},
-	{3, "Push the saved state, then move the file out of the checkout.", commands("tofu state push errored.tfstate")},
+	{1, "Open a shell in the runner container, find the saved file, then go to the unit’s directory in the apply checkout.",
+		commands("file=$(find /data/work/apply -name errored.tfstate)")},
+	{2, "Decrypt a copy in memory, and compare its serial number with the stored state. Continue only if the copy’s is higher.",
+		commands("dir=$(mktemp -d -p /scratch)", "cp $file $dir/terraform.tfstate", "(cd $dir && tofu state pull >recovered.tfstate)",
+			`grep -o '"serial": *[0-9]*' $dir/recovered.tfstate`, `terragrunt state pull | grep -o '"serial": *[0-9]*'`)},
+	{3, "Push the copy, then delete it and the saved file. If the failed apply left its lock behind, remove that first with terragrunt force-unlock.",
+		commands("terragrunt state push $dir/recovered.tfstate", "rm -r $dir $file")},
 	{4, "Allow applies again. This refuses if a recovery file is still there.", commands("gruntled unblock")},
 }

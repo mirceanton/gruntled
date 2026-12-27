@@ -22,6 +22,10 @@ type Config struct {
 	Repo, WorkingDir string
 	// Results keeps every run, and Scratch holds files that are deleted when the run ends. Both are absolute.
 	Results, Scratch string
+	// State is the directory of the block that keeps applies from starting, see block. It is absolute.
+	State string
+	// Attempt counts the attempts of an apply. 0 means the first.
+	Attempt int
 	// PullRequest is what the checkout holds, merged into the branch it targets. It is nil outside the server.
 	PullRequest *store.PullRequest
 	// Title is that of the pull request. It is only for readers of the run.
@@ -50,6 +54,9 @@ func start(ctx context.Context, config Config, kind result.Kind) (*store.Run, er
 	if err == nil && config.Title != "" {
 		saved.SetTitle(config.Title)
 	}
+	if err == nil && config.Attempt > 1 {
+		saved.SetAttempt(config.Attempt)
+	}
 	return saved, err
 }
 
@@ -71,6 +78,9 @@ type Outcome struct {
 	Units []terragrunt.Unit
 	// Unsaved holds the files with state that an apply couldn't save, see terragrunt.Applied. It is private.
 	Unsaved []string
+	// MayBeUnsaved is true if not every state of an apply is known to be saved, even if Unsaved is empty. Applies are blocked
+	// then.
+	MayBeUnsaved bool
 	// Dir is where the run was saved, and LogFile is its private log.
 	Dir, LogFile string
 }
@@ -100,6 +110,9 @@ var ErrTimeLimit = errors.New("the run was stopped at its time limit")
 // the run as failed, because an interrupted run is worth repeating and this one would only take as long again. Excuse isn't
 // asked about it.
 //
+// An apply doesn't start if applies are blocked. The run's status then says so, and the error is ErrBlocked. An apply that
+// may leave a state unsaved blocks later ones.
+//
 // Once an apply has started, Execute always returns what is known about the units, even along with an error.
 func Execute(ctx context.Context, config Config, kind result.Kind) (*Outcome, error) {
 	saved, err := start(ctx, config, kind)
@@ -117,7 +130,7 @@ func Execute(ctx context.Context, config Config, kind result.Kind) (*Outcome, er
 		Status:  store.Failed,
 		Summary: result.Summarise(saved.ID, kind, saved.PR(), saved.Commit(), tools, classify(units)),
 		Units:   units,
-		Unsaved: done.Unsaved,
+		Unsaved: done.Unsaved, MayBeUnsaved: done.MayBeUnsaved,
 		Dir:     saved.Dir,
 		LogFile: saved.LogFile(),
 	}
@@ -135,6 +148,8 @@ func Execute(ctx context.Context, config Config, kind result.Kind) (*Outcome, er
 		if err == nil && outcome.Summary.Result == result.Complete {
 			outcome.Status = store.Succeeded
 		}
+	case errors.Is(err, ErrBlocked):
+		outcome.Status = store.RunBlocked
 	case tooLong:
 	case errors.Is(ctx.Err(), context.Canceled):
 		outcome.Status, err = store.Interrupted, errors.New("interrupted")
@@ -169,7 +184,12 @@ func runUnits(ctx context.Context, config Config, kind result.Kind, saved *store
 	if err := os.Mkdir(scratch, 0o700); err != nil {
 		return done, tools, err
 	}
-	defer func() { err = errors.Join(err, os.RemoveAll(scratch)) }()
+	keep := false
+	defer func() {
+		if !keep {
+			err = errors.Join(err, os.RemoveAll(scratch))
+		}
+	}()
 
 	log, err := os.Create(filepath.Join(scratch, "log.txt"))
 	if err != nil {
@@ -186,12 +206,22 @@ func runUnits(ctx context.Context, config Config, kind result.Kind, saved *store
 		if readErr == nil {
 			readErr = saved.SaveLog(text)
 		}
+		if readErr != nil && done.MayBeUnsaved {
+			// OpenTofu prints a state that it can't save anywhere else.
+			keep = true
+			readErr = fmt.Errorf("the private log can hold the only copy of a state, so it stays in the scratch directory: %w", readErr)
+		}
 		if err != nil && readErr == nil {
 			err = fmt.Errorf("%w (details are in the private log of run %s)", err, saved.ID)
 		}
 		err = errors.Join(err, readErr, log.Close())
 	}()
 	dir := filepath.Join(config.Repo, config.WorkingDir)
+	if kind == result.KindApply {
+		if err := checkBlock(config, dir, saved.ID, log); err != nil {
+			return done, tools, err
+		}
+	}
 	missing, inside, err := git.MissingSubmodules(ctx, dir, log)
 	if err != nil {
 		return done, tools, err
@@ -216,5 +246,9 @@ func runUnits(ctx context.Context, config Config, kind result.Kind, saved *store
 		config.Applying()
 	}
 	done, err = terragrunt.ApplyAll(ctx, dir, config.Env, scratch, missing, units, log)
+	if done.MayBeUnsaved {
+		// This comes before anything else that could fail or be interrupted.
+		err = errors.Join(err, block(config, dir, saved.ID, done, log))
+	}
 	return done, tools, err
 }

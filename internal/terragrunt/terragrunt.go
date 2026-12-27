@@ -40,6 +40,8 @@ type Unit struct {
 	Applied Result
 	// Lock is set if the unit wasn't applied because someone else holds the lock of its state.
 	Lock *Lock
+	// Unsaved is true if the state of the unit wasn't saved after an apply, or may not have been.
+	Unsaved bool
 }
 
 // Versions holds the versions of the tools used.
@@ -137,6 +139,12 @@ func PlanAll(ctx context.Context, dir string, env []string, scratch string, miss
 		return nil, errors.New("can't create a directory for downloads in the working directory")
 	}
 	defer func() {
+		// A plan saves no state, but a hook can apply something.
+		if files, searchErr := UnsavedState(downloads); len(files) > 0 || searchErr != nil {
+			fmt.Fprintln(log, "A state couldn't be saved, or the search for it failed:", files, searchErr)
+			err = errors.Join(err, errors.New("a hook may have left a state that couldn't be saved, so the downloaded sources stay in the working directory"))
+			return
+		}
 		if removeErr := removeDownloadDir(downloads); removeErr != nil {
 			fmt.Fprintln(log, removeErr)
 			err = errors.Join(err, errors.New("can't delete the downloaded sources in the working directory"))
