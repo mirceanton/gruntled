@@ -103,7 +103,9 @@ fi
 
 # A directory of the host. Docker Desktop lets both containers lock the same file there, so both must refuse to start.
 # Anywhere else, only the second one may.
-host=$(mktemp -d)
+host=$(mktemp -d "${TMPDIR:-/tmp}/${prefix}XXXXXX")
+# The containers go first, or one could still create the file.
+trap 'cleanup; rm -f "$host/runner.lock"; rmdir "$host"' EXIT
 bound_runner() {
   docker run --detach --name "$prefix$1" --user "$(id -u):$(id -g)" --volume "$host:/state" \
     --env GRUNTLED_STATE_DIR=/state --env GRUNTLED_WORK_DIR=/tmp/work \
@@ -119,5 +121,3 @@ else
   bound_runner bound-second
   wait_for_log bound-second "another gruntled server is using GRUNTLED_STATE_DIR"
 fi
-rm -f "$host/runner.lock"
-rmdir "$host"

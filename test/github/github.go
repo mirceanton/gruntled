@@ -74,6 +74,7 @@ type Server struct {
 	loseNext bool
 	onCheck  func(*http.Request) int
 	packs    int
+	refused  []string
 	pulls    []pull
 	checks   []Check
 	received bytes.Buffer
@@ -177,10 +178,11 @@ func (s *Server) SetDown(down bool) {
 const RemoteText = "text-from-the-remote"
 
 // RefusePacks makes the git remote answer only requests for commits with an HTTP status, or send them again if it is 0.
-func (s *Server) RefusePacks(status int) {
+// With commits, it refuses only requests that name one of them.
+func (s *Server) RefusePacks(status int, commits ...string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.packs = status
+	s.packs, s.refused = status, commits
 }
 
 // StallGit makes the git remote accept requests without ever answering them, or answer again.
@@ -439,11 +441,12 @@ func (s *Server) withGitCredentials(next http.Handler) http.Handler {
 			return
 		}
 		s.mu.Lock()
-		stalled, packs := s.stalled, s.packs
+		stalled, packs, refused := s.stalled, s.packs, s.refused
 		s.mu.Unlock()
 		if packs != 0 && r.Method == http.MethodPost {
 			body, err := io.ReadAll(r.Body)
-			if err != nil || bytes.Contains(body, []byte("command=fetch")) {
+			if err != nil || bytes.Contains(body, []byte("command=fetch")) && (len(refused) == 0 ||
+				slices.ContainsFunc(refused, func(commit string) bool { return bytes.Contains(body, []byte(commit)) })) {
 				http.Error(w, RemoteText, packs)
 				return
 			}

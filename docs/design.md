@@ -252,17 +252,28 @@ Comparing `main` with the *last successful apply*, not the previous commit, mean
 - A PR that gets a new commit keeps its place in the queue while its plan waits. If its plan was already running, the PR had
   its turn, so the new plan goes behind the other PRs. Otherwise many commits in a row would keep them waiting.
 
-Polling goes on while something runs, because that is how the server notices that a plan is outdated. While GitHub is
-unavailable, nothing is cancelled.
+Polling goes on while something runs, because that is how the server notices that a plan is outdated. As long as listing PRs
+works, it keeps to the normal interval, whatever else fails. Only when a list finds GitHub unavailable do the waits between
+polls double, up to 15 minutes, until a list works again. Meanwhile, nothing is cancelled.
 
 A cancelled plan posts nothing and doesn't count as a failed attempt. It stops like after an interrupt: its scratch files,
 downloads and processes are gone before the next run starts. Its run stays on disk as `interrupted`, so the commit is planned
 again if it becomes the PR's newest one again.
 
-When a plan ends, the server polls right away instead of waiting for the interval. Results are posted one after another
-next to polling, so a slow GitHub doesn't delay cancelling. The PRs are listed again before each post, and a result whose
-commit is no longer the PR's newest isn't posted. A commit that is pushed during the post itself can't be noticed any more.
-Posting stops at the first result for which GitHub is unavailable, and the next poll tries again.
+When a plan ends with a result, the server polls right away instead of waiting for the interval. If that poll fails, the next
+one comes when it would have come anyway. A plan that was cancelled, or an attempt without a result, causes no extra poll: the
+poll that cancelled a plan has already queued what follows, and an attempt that failed has to wait.
+
+Results are posted one after another next to polling, so a slow GitHub doesn't delay cancelling. The PRs are listed again
+before each post, and a result whose commit is no longer the PR's newest isn't posted. A commit that is pushed during the
+post itself can't be noticed any more.
+
+A download or post that fails is tried again on its own. The waits belong to one commit of one PR, start at the poll interval
+and double, up to 15 minutes. They don't hold up other PRs: a result that hasn't failed goes before those that have, so at
+most it waits for the request that is under way. A download uses the queue, so one that hangs blocks it until its limit, see
+"Plan" below. If listing the PRs fails while results are being posted, posting stops and the next poll that works finds them
+again. So once the queued plans have failed to download, an outage leaves only polls, less and less often. The waits are kept in memory, but the results are on
+disk, so a restart loses none and tries them right away.
 
 **Time limit.** An attempt that takes longer than `RUN_TIMEOUT` is stopped, so nothing blocks the queue forever. For a plan:
 
@@ -271,6 +282,8 @@ Posting stops at the first result for which GitHub is unavailable, and the next 
   private log and the server's log name the time limit. The commit isn't planned again. A new commit starts another plan.
 - If the commit was still being fetched or checked out, it counts as one of its 5 attempts, see below.
 - If the server was still checking itself, no PR is to blame, and the next poll tries again.
+- If the plan failed before the limit, the server's check whether it is to blame itself gets the same limit again. Otherwise
+  the check could be cut short, and the server would blame itself.
 
 ### Plan
 
@@ -580,7 +593,7 @@ Applies post a check on the `main` commit. Failed units never include the error 
 | All apply attempts fail | Alert once. The next push or schedule tries again |
 | State can't be saved | No retry. Write `blocked.json`, keep the checkout, alert |
 | Lock held by someone else | Counts as a failed attempt, so it retries |
-| GitHub unavailable | Keep the result on disk and post it later, unless the PR has been closed or has a new commit. Polling backs off, up to 15 minutes, and goes back to the normal interval as soon as a list, download or post works again. A commit that can't be downloaded counts as GitHub being unavailable, unless GitHub says that it doesn't exist or the download is only too slow. A problem with one PR or on the server itself doesn't slow polling down |
+| GitHub unavailable | Keep the result on disk and post it later, unless the PR has been closed or has a new commit. If PRs can't be listed, polling backs off, up to 15 minutes, until a list works again. A download or post that fails is tried again with growing waits of its own, see section 5, and slows down neither polling nor other PRs. A commit that can't be downloaded counts as GitHub being unavailable, so its PR isn't blamed, unless the download is too slow |
 | Volume full | Start no new runs, and alert. Section 5 says what happens to a plan that was running |
 
 Default retries are 3 attempts, waiting 1 minute and then 2, doubling up to 15 minutes. A newer push replaces a waiting retry.

@@ -22,7 +22,8 @@ type config struct {
 	// branch is what pull requests are merged into before they are planned.
 	branch       string
 	pollInterval time.Duration
-	// runTimeout limits one attempt to plan a pull request, from reading the secrets to saving the results.
+	// runTimeout limits one attempt to plan a pull request, from reading the secrets to saving the results. If the attempt
+	// fails, it also limits the check whether the server is to blame.
 	runTimeout time.Duration
 	// secretsDir holds one directory of secrets for Terragrunt and one for the server itself.
 	secretsDir, workDir, cacheDir, stateDir string

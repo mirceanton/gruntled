@@ -65,7 +65,10 @@ func New(do func(context.Context, Item)) *Queue {
 
 // Add queues an item, unless the same work is already waiting or running. It takes the place of older work for the same
 // pull request, or of an older apply, that is still waiting. A running plan of an older commit of the same pull request
-// is cancelled. It had its turn, so the new plan goes behind the work that waits. Nothing else that runs ever is, because an apply that is cut short can leave infrastructure half changed.
+// is cancelled. It had its turn, so the new plan goes behind the work that waits.
+//
+// New work never cancels anything else, because an apply that is cut short can leave infrastructure half changed. Only
+// stopping does, see Run.
 func (q *Queue) Add(item Item) {
 	q.mu.Lock()
 	defer q.mu.Unlock()

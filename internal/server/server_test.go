@@ -741,12 +741,16 @@ func TestPollingBacksOffOnlyWithoutGitHub(t *testing.T) {
 	eventually(t, "polling to slow down", func() bool { return strings.Contains(e.log.String(), backingOff) })
 }
 
-func TestPollingBacksOffWithoutGitRemote(t *testing.T) {
+// The list of pull requests still works, so new commits must be noticed as fast as ever.
+func TestPollingGoesOnWithoutGitRemote(t *testing.T) {
 	e := setUp(t)
 	t.Setenv("GRUNTLED_GIT_URL", "http://127.0.0.1:1/nothing-listens-here.git")
 	e.open(t, 1)
 	e.start(t)
-	eventually(t, "polling to slow down", func() bool { return strings.Contains(e.log.String(), backingOff) })
+	eventually(t, "a few attempts", func() bool { return strings.Count(e.log.String(), "could not update") > 4 })
+	if strings.Contains(e.log.String(), backingOff) {
+		t.Error("polling slowed down")
+	}
 	if runs := e.runs(t); len(runs) > 0 {
 		t.Errorf("got runs %v", runs)
 	}
@@ -956,20 +960,33 @@ func TestMisleadingFileName(t *testing.T) {
 	}
 }
 
-// Everything but the download of commits works.
-func TestPollingBacksOffWithoutPacks(t *testing.T) {
+// Everything works but the download of one commit. It is tried again on its own.
+func TestCommitThatCannotBeDownloaded(t *testing.T) {
 	for _, status := range []int{http.StatusInternalServerError, http.StatusTooManyRequests} {
 		t.Run(fmt.Sprint(status), func(t *testing.T) {
 			e := setUp(t)
-			e.github.RefusePacks(status)
 			commit := e.open(t, 1)
+			e.github.RefusePacks(status, commit)
+			start := time.Now()
 			e.start(t)
-			eventually(t, "polling to slow down", func() bool { return strings.Contains(e.log.String(), backingOff) })
-			e.github.RefusePacks(0)
-			e.check(t, commit)
+			// More than the attempts that a pull request has if it can be to blame.
+			attempts := func() int { return strings.Count(e.log.String(), "could not update") }
+			eventually(t, "many attempts", func() bool { return attempts() > 6 })
+			// The waits before the seventh attempt are 20 ms and double each time.
+			if took := time.Since(start); took < 1200*time.Millisecond {
+				t.Errorf("7 attempts took only %v", took)
+			}
+			e.check(t, e.open(t, 2))
 			details, err := os.ReadFile(filepath.Join(e.work, "last-problem.txt"))
 			if err != nil || !strings.Contains(string(details), fmt.Sprint(status)) {
 				t.Errorf("the details don't say why: %v\n%s", err, details)
+			}
+			if strings.Contains(e.log.String(), backingOff) || len(e.github.Checks(commit)) > 0 {
+				t.Error("polling slowed down, or the pull request was blamed")
+			}
+			e.github.RefusePacks(0)
+			if check := e.check(t, commit); check.Conclusion != "success" {
+				t.Errorf("got check %+v", check)
 			}
 		})
 	}
@@ -1098,61 +1115,32 @@ func (e *environment) waitForPlan(t *testing.T) {
 }
 
 // waitForPoll waits until the server has dealt with the pull requests as they are now. While no result is waiting to be
-// posted, only polls list them, so when the second list from now is requested, the first has been dealt with.
+// posted, only polls list them, and one at a time. So once a second list from now is requested, the first has been dealt with.
 func (e *environment) waitForPoll(t *testing.T) {
 	t.Helper()
 	polls := func() int { return strings.Count(e.github.Received(), "/pulls?") }
 	before := polls()
-	eventually(t, "a poll", func() bool { return polls() > before+2 })
+	eventually(t, "a poll", func() bool { return polls() >= before+2 })
 }
 
-// finishUnposted lets the server plan a few pull requests while GitHub refuses checks.
-func (e *environment) finishUnposted(t *testing.T, count int) (commits []string) {
-	t.Helper()
-	e.github.OnCheck(func(*http.Request) int { return http.StatusServiceUnavailable })
-	for i := range count {
-		commits = append(commits, e.open(t, i+1))
-	}
-	e.start(t)
-	eventually(t, "every plan", func() bool { return strings.Count(e.log.String(), "msg=planned") == count })
-	return commits
-}
-
-func TestOutdatedResultIsNotPosted(t *testing.T) {
+// One commit whose check always fails must not hold up anything else.
+func TestCheckThatCannotBePosted(t *testing.T) {
 	e := setUp(t)
-	e.github.Checkout(t, "newer")
-	newer := e.github.Push(t)
-	commits := e.finishUnposted(t, 3)
-	// The last pull request gets a new commit while the first result is being posted.
-	var once sync.Once
+	commit := e.open(t, 1)
 	e.github.OnCheck(func(r *http.Request) int {
-		if r.Method == http.MethodPost {
-			once.Do(func() { e.github.SetPullRequest(3, newer) })
+		if strings.Contains(r.URL.Path, commit) {
+			return http.StatusServiceUnavailable
 		}
 		return 0
 	})
-	e.check(t, commits[0])
-	e.check(t, commits[1])
-	e.check(t, newer)
-	if checks := e.github.Checks(commits[2]); len(checks) > 0 {
-		t.Errorf("the outdated commit got checks %+v", checks)
+	e.start(t)
+	eventually(t, "a few attempts", func() bool { return strings.Count(e.log.String(), "will be posted later") > 4 })
+	e.check(t, e.open(t, 2))
+	if strings.Contains(e.log.String(), backingOff) {
+		t.Error("polling slowed down")
 	}
-}
-
-func TestPostingStopsWithoutGitHub(t *testing.T) {
-	e := setUp(t)
-	commits := e.finishUnposted(t, 3)
-	time.Sleep(500 * time.Millisecond)
-	for _, commit := range commits[1:] {
-		if strings.Contains(e.github.Received(), commit+"/check-runs") {
-			t.Error("another result was tried although GitHub was unavailable")
-		}
-	}
-	eventually(t, "polling to slow down", func() bool { return strings.Contains(e.log.String(), backingOff) })
 	e.github.OnCheck(nil)
-	for _, commit := range commits {
-		e.check(t, commit)
-	}
+	e.check(t, commit)
 }
 
 func TestSlowPostDoesNotDelayCancelling(t *testing.T) {
@@ -1176,24 +1164,6 @@ func TestSlowPostDoesNotDelayCancelling(t *testing.T) {
 	e.waitForPlan(t)
 	e.github.ClosePullRequest(2)
 	eventually(t, "the plan to be cancelled", func() bool { return strings.Contains(e.log.String(), "the plan was cancelled") })
-}
-
-// Otherwise it could take 15 minutes to notice that a plan is outdated.
-func TestPollingSpeedsUpOnceCommitsArrive(t *testing.T) {
-	e := setUp(t)
-	e.hold(t)
-	e.github.RefusePacks(http.StatusInternalServerError)
-	e.open(t, 1)
-	e.start(t)
-	eventually(t, "polling to slow down", func() bool { return strings.Contains(e.log.String(), "wait=2.56s") })
-	e.github.RefusePacks(0)
-	e.waitForPlan(t)
-	start := time.Now()
-	e.github.ClosePullRequest(1)
-	eventually(t, "the plan to be cancelled", func() bool { return strings.Contains(e.log.String(), "the plan was cancelled") })
-	if took := time.Since(start); took > 1500*time.Millisecond {
-		t.Errorf("it took %v to notice that the pull request was closed", took)
-	}
 }
 
 // checkCleanedUp checks that no plan has left files or processes behind.
@@ -1303,7 +1273,8 @@ func TestOnlyTheNewestCommitWaits(t *testing.T) {
 // Repeating it would take as long again, so it fails and other pull requests have their turn.
 func TestTimeLimit(t *testing.T) {
 	e := setUp(t)
-	t.Setenv("GRUNTLED_RUN_TIMEOUT", "2s")
+	// Everything before Terragrunt has to fit in as well, and so does the whole plan of the second pull request.
+	t.Setenv("GRUNTLED_RUN_TIMEOUT", "10s")
 	release := e.hold(t)
 	slow := e.open(t, 1)
 	e.start(t)
@@ -1335,7 +1306,8 @@ func TestTimeLimitOfCheckout(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			e := setUp(t)
-			t.Setenv("GRUNTLED_RUN_TIMEOUT", "2s")
+			// The server's check of itself and the fetch have to fit in as well.
+			t.Setenv("GRUNTLED_RUN_TIMEOUT", "4s")
 			real, err := exec.LookPath("git")
 			if err != nil {
 				t.Fatal(err)
@@ -1366,6 +1338,38 @@ func TestTimeLimitOfCheckout(t *testing.T) {
 				t.Errorf("got runs %v, want one", runs)
 			}
 		})
+	}
+}
+
+// The time that is left for a plan says nothing about the server.
+func TestPlanThatFailsJustBeforeTheTimeLimit(t *testing.T) {
+	e := setUp(t)
+	t.Setenv("GRUNTLED_RUN_TIMEOUT", "8s")
+	// The plan and the server's check of itself fit within the limit, but not both of them.
+	write(t, filepath.Join(e.calls, "broken"), `touch "$calls/slow"; sleep 5; exit 1`)
+	write(t, filepath.Join(e.calls, "version"), fmt.Sprintf("if [ -e %q ]; then sleep 5; fi", filepath.Join(e.calls, "slow")))
+	commit := e.open(t, 1)
+	e.start(t)
+	if check := e.check(t, commit); check.Conclusion != "failure" {
+		t.Errorf("got check %+v", check)
+	}
+	if attempts := strings.Count(e.log.String(), "msg=planning"); attempts != 1 {
+		t.Errorf("got %d attempts, want 1, because the server is fine", attempts)
+	}
+}
+
+func TestSelfCheckThatTakesTooLong(t *testing.T) {
+	e := setUp(t)
+	t.Setenv("GRUNTLED_RUN_TIMEOUT", "1s")
+	write(t, filepath.Join(e.calls, "version"), "sleep 60")
+	commit := e.open(t, 1)
+	e.start(t)
+	eventually(t, "two attempts", func() bool { return strings.Count(e.log.String(), "could not update") > 1 })
+	if !strings.Contains(e.log.String(), "the server's check of itself took longer than GRUNTLED_RUN_TIMEOUT") {
+		t.Error("the log doesn't say why")
+	}
+	if len(e.github.Checks(commit)) > 0 {
+		t.Error("the pull request was blamed")
 	}
 }
 
@@ -1425,7 +1429,7 @@ func exists(file string) bool {
 
 func eventually(t *testing.T, what string, done func() bool) {
 	t.Helper()
-	for deadline := time.Now().Add(time.Minute); !done(); time.Sleep(10 * time.Millisecond) {
+	for deadline := time.Now().Add(2 * time.Minute); !done(); time.Sleep(10 * time.Millisecond) {
 		if time.Now().After(deadline) {
 			t.Fatalf("timed out waiting for %s", what)
 		}

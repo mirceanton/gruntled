@@ -103,7 +103,11 @@ func TestServe(t *testing.T) {
 	t.Log("GitHub goes away during a plan")
 	hub.Checkout(t, "outage")
 	commit := push(4)
-	waitFor(t, "the plan to start", func() bool { return len(runs(t, "pr4")) == 1 })
+	waitFor(t, "the plan to start", func() bool {
+		found := runs(t, "pr4")
+		// The directory exists before the file does.
+		return len(found) == 1 && exists(filepath.Join(found[0], "run.json"))
+	})
 	hub.SetDown(true)
 	record := func() (run struct {
 		Status   string
@@ -301,6 +305,11 @@ func waitFor(t *testing.T, what string, done func() bool) {
 			t.Fatalf("timed out waiting for %s", what)
 		}
 	}
+}
+
+func exists(file string) bool {
+	_, err := os.Stat(file)
+	return err == nil
 }
 
 // runs returns the directories of a pull request's runs.

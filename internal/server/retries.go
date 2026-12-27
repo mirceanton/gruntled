@@ -9,7 +9,8 @@ import (
 )
 
 const (
-	// maxWait is the longest wait between polls while GitHub is unavailable, and between attempts to plan a commit.
+	// maxWait is the longest wait between polls while GitHub is unavailable, and between attempts to plan a commit or to
+	// post its result.
 	maxWait = 15 * time.Minute
 	// maxAttempts is how many plans of a commit may fail for a reason that seems to have nothing to do with it. A commit
 	// can cause such failures too, for example by using up all memory, so it can't have more.
@@ -22,7 +23,7 @@ func longer(wait, shortest time.Duration) time.Duration {
 	return min(max(2*wait, shortest), max(maxWait, shortest))
 }
 
-// retries holds the commits that couldn't be planned yet. It is safe for concurrent use.
+// retries holds the commits for which something failed and will be tried again. It is safe for concurrent use.
 type retries struct {
 	// shortest is the first wait.
 	shortest time.Duration
@@ -32,7 +33,7 @@ type retries struct {
 	commits map[store.PullRequest]retry
 }
 
-// retry says when to try to plan a commit again.
+// retry says when to try a commit again.
 type retry struct {
 	wait  time.Duration
 	after time.Time
@@ -51,6 +52,13 @@ func (r *retries) due(pr store.PullRequest) bool {
 	return !time.Now().Before(r.commits[pr].after)
 }
 
+// waited returns how long the last wait of a commit was, or 0 if nothing has failed yet.
+func (r *retries) waited(pr store.PullRequest) time.Duration {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.commits[pr].wait
+}
+
 // lastAttempt reports whether the next failure counts against the pull request.
 func (r *retries) lastAttempt(pr store.PullRequest) bool {
 	r.mu.Lock()
@@ -58,7 +66,7 @@ func (r *retries) lastAttempt(pr store.PullRequest) bool {
 	return r.commits[pr].attempts+1 >= maxAttempts
 }
 
-// postpone makes the next attempt to plan a commit wait longer than the last. counts says whether this attempt is one of
+// postpone makes the next attempt wait longer than the last. counts says whether this attempt is one of
 // maxAttempts.
 func (r *retries) postpone(pr store.PullRequest, counts bool) {
 	r.mu.Lock()
@@ -79,7 +87,7 @@ func (r *retries) keep(wanted func(store.PullRequest) bool) {
 	maps.DeleteFunc(r.commits, func(pr store.PullRequest, _ retry) bool { return !wanted(pr) })
 }
 
-// forget forgets a commit that has been planned.
+// forget forgets a commit for which everything worked.
 func (r *retries) forget(pr store.PullRequest) {
 	r.keep(func(other store.PullRequest) bool { return other != pr })
 }
