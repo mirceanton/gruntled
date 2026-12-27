@@ -24,6 +24,8 @@ type Config struct {
 	Results, Scratch string
 	// PullRequest is what the checkout holds, merged into the branch it targets. It is nil outside the server.
 	PullRequest *store.PullRequest
+	// Title is that of the pull request. It is only for readers of the run.
+	Title string
 	// Env is the whole environment of Terragrunt and OpenTofu. If it is nil, they get the one of this process.
 	Env []string
 	// Excuse is asked about a run that is about to fail, with its error if there is one. If it returns an error, something
@@ -44,7 +46,11 @@ func start(ctx context.Context, config Config, kind result.Kind) (*store.Run, er
 		// Terragrunt creates files in the repo, so this must come first.
 		commit = git.Commit(ctx, config.Repo)
 	}
-	return store.Start(config.Results, kind, commit, config.PullRequest, time.Now())
+	saved, err := store.Start(config.Results, kind, commit, config.PullRequest, time.Now())
+	if err == nil && config.Title != "" {
+		saved.SetTitle(config.Title)
+	}
+	return saved, err
 }
 
 // Fail records a run that failed before Terragrunt could start. reason is private.

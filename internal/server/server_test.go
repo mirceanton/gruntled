@@ -22,6 +22,7 @@ import (
 
 	"github.com/mirceanton/gruntled/internal/disk"
 	"github.com/mirceanton/gruntled/internal/server"
+	"github.com/mirceanton/gruntled/internal/store"
 	"github.com/mirceanton/gruntled/internal/terragrunt"
 	"github.com/mirceanton/gruntled/test/github"
 )
@@ -34,6 +35,44 @@ const (
 	create    = `{"format_version": "1.2", "resource_changes": [{"change": {"actions": ["create"]}}]}`
 	destroy   = `{"format_version": "1.2", "resource_changes": [{"change": {"actions": ["delete"]}}]}`
 )
+
+// The private UI has no access to GitHub, so what it shows of pull requests must be saved.
+func TestPullRequestsAreSaved(t *testing.T) {
+	e := setUp(t)
+	e.github.Checkout(t, "change")
+	e.unit(t, "network", create)
+	head := e.github.Push(t)
+	e.github.SetPullRequest(1, head)
+	e.github.SetForkPullRequest(2, head, false)
+	e.github.SetPullRequestInto("develop", 3, head)
+	before := time.Now().Truncate(time.Second)
+	e.start(t)
+	e.check(t, head)
+	status, err := store.ReadServerStatus(e.results)
+	if err != nil || status == nil {
+		t.Fatalf("got %v, %v", status, err)
+	}
+	want := []store.OpenPullRequest{
+		{Number: 1, Title: github.Title(1), Head: head},
+		{Number: 2, Title: github.Title(2), Head: head, Skipped: "fork"},
+		{Number: 3, Title: github.Title(3), Head: head, Skipped: "other_branch"},
+	}
+	if !slices.Equal(status.PullRequests, want) {
+		t.Errorf("got %+v", status.PullRequests)
+	}
+	if status.Repo != github.Repo || status.Branch != "main" || status.PollInterval != 1 || status.PolledAt.Before(before) {
+		t.Errorf("got %+v", status)
+	}
+	// The run keeps the title after the pull request is closed.
+	saved, err := store.OpenRuns(e.results, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runs := saved.Newest(10)
+	if len(runs) != 1 || runs[0].Title != github.Title(1) || runs[0].Outcome() != store.Planned {
+		t.Errorf("got %+v, %v", runs, err)
+	}
+}
 
 // The stand-in for Terragrunt runs this test in place of OpenTofu, like Terragrunt runs gruntled.
 func TestMain(m *testing.M) {
@@ -160,7 +199,7 @@ func (e *environment) check(t *testing.T, commit string) github.Check {
 // runs returns the content of every run.json.
 func (e *environment) runs(t *testing.T) []map[string]any {
 	t.Helper()
-	files, err := filepath.Glob(filepath.Join(e.results, "runs", "*", "run.json"))
+	files, err := filepath.Glob(filepath.Join(e.results, "runs", "[0-9]*", "run.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -705,7 +744,7 @@ func TestChecksAreUpdatedInPlace(t *testing.T) {
 
 	// The server stops after posting the check, but before recording that.
 	stop()
-	files, err := filepath.Glob(filepath.Join(e.results, "runs", "*", "run.json"))
+	files, err := filepath.Glob(filepath.Join(e.results, "runs", "[0-9]*", "run.json"))
 	if err != nil || len(files) != 1 {
 		t.Fatalf("got runs %v and error %v", files, err)
 	}

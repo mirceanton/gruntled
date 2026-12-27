@@ -1,0 +1,76 @@
+{
+ "units": [
+  "mikrotik/ap-capxl",
+  "mikrotik/router-rb5009",
+  "mikrotik/switch-crs310",
+  "mikrotik/switch-hex",
+  "mikrotik/router-rb5009/services/capsman",
+  "mikrotik/router-rb5009/services/cloud",
+  "mikrotik/router-rb5009/services/dhcp/dmz",
+  "mikrotik/router-rb5009/services/dhcp/guest",
+  "mikrotik/router-rb5009/services/dhcp/management",
+  "mikrotik/router-rb5009/services/dhcp/services",
+  "mikrotik/router-rb5009/services/dhcp/storage",
+  "mikrotik/router-rb5009/services/dhcp/trusted",
+  "mikrotik/router-rb5009/services/dhcp/untrusted",
+  "mikrotik/router-rb5009/services/dhcp/utils",
+  "mikrotik/router-rb5009/services/dns-server",
+  "mikrotik/router-rb5009/services/firewall",
+  "mikrotik/router-rb5009/services/pppoe-client",
+  "mikrotik/router-rb5009/services/routing",
+  "mikrotik/router-rb5009/services/wireguard/peers",
+  "mikrotik/router-rb5009/services/wireguard/server",
+  "cloudflare/primary",
+  "cloudflare/secondary",
+  "1password/Badoink",
+  "1password/kubernetes-home-ops-mikrotik",
+  "1password/kubernetes-utils-mikrotik",
+  "1password/mikrotik-users",
+  "1password/mikrotik-wireguard-keys"
+ ],
+ "changed": [
+  {
+   "name": "mikrotik/router-rb5009/services/firewall",
+   "counts": {
+    "create": 2,
+    "update": 1,
+    "destroy": 1
+   },
+   "provisional": true,
+   "plan": "  # routeros_ip_firewall_filter.rules[\"guest-to-lan\"] will be destroyed\n  # (because key [\"guest-to-lan\"] is not in for_each map)\n  - resource \"routeros_ip_firewall_filter\" \"rules\" {\n      - action        = \"accept\" -> null\n      - chain         = \"forward\" -> null\n      - in_interface  = \"bridge\" -> null\n      - id            = \"*1F\" -> null\n    }\n\n  # routeros_ip_firewall_filter.rules[\"guest-to-wan\"] will be created\n  + resource \"routeros_ip_firewall_filter\" \"rules\" {\n      + action        = \"accept\"\n      + chain         = \"forward\"\n      + in_interface  = \"vlan-guest\"\n      + out_interface = \"pppoe-wan\"\n      + id            = (known after apply)\n    }\n\n  # routeros_ip_firewall_filter.rules[\"guest-dns\"] will be created\n  + resource \"routeros_ip_firewall_filter\" \"rules\" {\n      + action        = \"accept\"\n      + chain         = \"input\"\n      + dst_port      = \"53\"\n      + in_interface  = \"vlan-guest\"\n      + protocol      = \"udp\"\n      + id            = (known after apply)\n    }\n\n  # routeros_ip_firewall_filter.rules[\"drop-guest\"] will be updated in-place\n  ~ resource \"routeros_ip_firewall_filter\" \"rules\" {\n        id            = \"*22\"\n      ~ in_interface  = \"bridge\" -> \"vlan-guest\"\n    }\n\nPlan: 2 to add, 1 to change, 1 to destroy.\n"
+  },
+  {
+   "name": "mikrotik/router-rb5009/services/dhcp/guest",
+   "counts": {
+    "update": 1,
+    "replace": 1
+   },
+   "provisional": true,
+   "plan": "  # routeros_ip_dhcp_server.this must be replaced\n-/+ resource \"routeros_ip_dhcp_server\" \"this\" {\n      ~ id            = \"*4\" -> (known after apply)\n      ~ interface     = \"bridge\" -> \"vlan-guest\" # forces replacement\n        name          = \"guest\"\n    }\n\n  # routeros_ip_dhcp_server_network.this will be updated in-place\n  ~ resource \"routeros_ip_dhcp_server_network\" \"this\" {\n        id            = \"*4\"\n      ~ gateway       = \"192.0.2.1\" -> \"198.51.100.1\"\n    }\n\nPlan: 1 to add, 1 to change, 1 to destroy.\n"
+  },
+  {
+   "name": "mikrotik/router-rb5009",
+   "counts": {
+    "create": 1
+   },
+   "provisional": false,
+   "plan": "  # routeros_interface_vlan.this[\"guest\"] will be created\n  + resource \"routeros_interface_vlan\" \"this\" {\n      + interface     = \"bridge\"\n      + name          = \"vlan-guest\"\n      + vlan_id       = 42\n      + id            = (known after apply)\n    }\n\nPlan: 1 to add, 0 to change, 0 to destroy.\n"
+  },
+  {
+   "name": "mikrotik/router-rb5009/services/capsman",
+   "counts": {
+    "update": 2
+   },
+   "provisional": true,
+   "plan": "  # routeros_wifi_datapath.this[\"guest\"] will be updated in-place\n  ~ resource \"routeros_wifi_datapath\" \"this\" {\n        id            = \"*3\"\n      ~ vlan_id       = \"1\" -> \"42\"\n    }\n\n  # routeros_wifi_security.this[\"guest\"] will be updated in-place\n  ~ resource \"routeros_wifi_security\" \"this\" {\n        id            = \"*3\"\n      ~ passphrase    = (sensitive value)\n    }\n\nPlan: 0 to add, 2 to change, 0 to destroy.\n"
+  },
+  {
+   "name": "1password/Badoink",
+   "counts": {
+    "update": 1
+   },
+   "provisional": true,
+   "plan": "  # onepassword_item.this will be updated in-place\n  ~ resource \"onepassword_item\" \"this\" {\n        id            = \"vaults/example/items/example\"\n      ~ password      = (sensitive value)\n    }\n\nPlan: 0 to add, 1 to change, 0 to destroy.\n"
+  }
+ ]
+}
