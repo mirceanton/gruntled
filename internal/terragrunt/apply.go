@@ -2,6 +2,7 @@ package terragrunt
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -18,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/mirceanton/gruntled/internal/block"
 	"github.com/mirceanton/gruntled/internal/process"
 )
 
@@ -48,10 +50,26 @@ type Applied struct {
 	// Complete is true if every unit was applied and no unsaved state is left. An error is then only about cleaning up.
 	Complete bool
 	// Units is sorted by name.
-	Units []Unit
-	// Unsaved holds the files with state that OpenTofu couldn't save. It is private. Nothing deletes them, and until someone
-	// recovers them another apply can create resources a second time.
-	Unsaved []string
+	Units   []Unit
+	Unsaved Unsaved
+}
+
+// Unsaved is what is known about states that an apply didn't save. Until someone recovers them, another apply can create
+// resources a second time.
+type Unsaved struct {
+	// Possible is false only if every state is known to be saved.
+	Possible bool
+	// Files holds the files with state that OpenTofu couldn't save. It is private, and nothing deletes them. It can be empty
+	// although a state is lost: OpenTofu can fail to write that file too, something can kill it, or the search can fail.
+	Files []string
+	// Recorded is true if a block is already saved for it.
+	Recorded bool
+}
+
+// Blocks says where the stand-in records that a state may not be saved, see package block.
+type Blocks struct {
+	// State is a directory, and RunID the run that applies.
+	State, RunID string
 }
 
 // ApplyAll applies every unit under dir in the order of their dependencies. planned holds what PlanAll returned, with the
@@ -61,8 +79,10 @@ type Applied struct {
 // If ctx is cancelled, OpenTofu gets all the time it needs to stop. ApplyAll then returns ctx's error, unless everything
 // was applied anyway. An error doesn't mean that nothing was applied, only Applied says so.
 //
+// Every state that may be lost has a block in the end, unless Applied says that it isn't recorded.
+//
 // It deletes the directory with the downloaded sources only if every unit was applied and no unsaved state is left.
-func ApplyAll(ctx context.Context, dir string, env []string, scratch string, missingSubmodules []string, planned []Unit, log *os.File) (Applied, error) {
+func ApplyAll(ctx context.Context, dir string, env []string, scratch string, blocks Blocks, missingSubmodules []string, planned []Unit, log *os.File) (Applied, error) {
 	// Errors about files name them, which is private.
 	private := func(public error, err error) error {
 		if err == nil {
@@ -109,7 +129,7 @@ func ApplyAll(ctx context.Context, dir string, env []string, scratch string, mis
 	cmd.Env = append(withoutSettings(cmd.Env, applySettings), "TG_NO_DEPENDENCY_FETCH_OUTPUT_FROM_STATE=true")
 	cmd.Env = handOver(cmd.Env)
 	cmd.Stdout, cmd.Stderr = log, log
-	if err := private(errScratch, saveApplyContext(scratch, dir, downloads, cmd)); err != nil {
+	if err := private(errScratch, saveApplyContext(scratch, dir, downloads, blocks, cmd)); err != nil {
 		return Applied{}, errors.Join(err, removeDownloads())
 	}
 	fmt.Fprintln(log, "Applying every unit.")
@@ -124,7 +144,7 @@ func ApplyAll(ctx context.Context, dir string, env []string, scratch string, mis
 		}
 		return Applied{}, errors.Join(err, removeDownloads())
 	}
-	saveLostOutput(applies, log)
+	saveLostOutput(blocks, applies, log)
 	// Like for a plan, the exit code can't be trusted either way.
 	var exitError *exec.ExitError
 	if errors.As(err, &exitError) && exitError.Exited() {
@@ -146,18 +166,27 @@ func ApplyAll(ctx context.Context, dir string, env []string, scratch string, mis
 		}
 	}
 	result := Applied{Started: true, Units: applyResults(found, planned, applies)}
-	unsaved, searchErr := findUnsavedState(dir, downloads)
+	unsaved, searchErr := UnsavedState(dir)
 	err = errors.Join(err, private(errors.New("can't tell whether every state was saved"), searchErr))
-	result.Unsaved = unsaved
 	for _, file := range unsaved {
-		fmt.Fprintf(log, "OpenTofu couldn't save a state. It is in %s\n", file)
+		fmt.Fprintf(log, "OpenTofu couldn't save a state. %s\n", whereStateIs(file))
 	}
-	if !blameUnits(found, result.Units, unsaved, dir, applies) {
-		err = errors.Join(err, errors.New("a state couldn't be saved"))
+	recorded, listErr := block.List(blocks.State)
+	err = errors.Join(err, private(errors.New("can't tell whether applies are blocked"), listErr))
+	recorded = slices.DeleteFunc(recorded, func(b block.Block) bool { return b.RunID != blocks.RunID })
+	knowsOwners := blameBlocked(found, result.Units, recorded, log)
+	// This comes last, because the text about a file says more.
+	knowsOwners = blameUnits(found, result.Units, unsaved, dir, applies) && knowsOwners
+	result.Unsaved = Unsaved{
+		Possible: len(unsaved) > 0 || searchErr != nil || listErr != nil || len(recorded) > 0,
+		Files:    unsaved, Recorded: len(recorded) > 0,
+	}
+	if !knowsOwners {
+		err = errors.Join(err, errors.New("a state couldn't be saved, or may not have been"))
 	}
 
 	notApplied := func(u Unit) bool { return u.Applied != Succeeded }
-	if err == nil && len(unsaved) == 0 && len(result.Units) > 0 && !slices.ContainsFunc(result.Units, notApplied) {
+	if err == nil && !result.Unsaved.Possible && len(result.Units) > 0 && !slices.ContainsFunc(result.Units, notApplied) {
 		result.Complete = true
 		return result, removeDownloads()
 	}
@@ -167,31 +196,83 @@ func ApplyAll(ctx context.Context, dir string, env []string, scratch string, mis
 
 var errScratch = errors.New("can't write to the scratch directory")
 
-// findUnsavedState returns the files under dir in which OpenTofu saved state that it couldn't save in the right place. It
-// ignores the downloads of other runs.
-func findUnsavedState(dir, downloads string) ([]string, error) {
-	var files []string
-	var problems error
+// UnsavedState returns the files under dir in which OpenTofu saved state that it couldn't save in the right place, whichever
+// run it was. If there is an error too, there can be more of them.
+func UnsavedState(dir string) ([]string, error) {
 	dir, err := filepath.Abs(dir)
 	if err != nil {
 		return nil, err
 	}
-	// WalkDir doesn't follow dir itself if it is a link.
-	dir, downloads = realPath(dir), realPath(downloads)
-	err = filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
-		switch {
-		case err != nil:
-			// Go on with the rest.
-			problems = errors.Join(problems, err)
-		case entry.IsDir() && path != downloads && filepath.Dir(path) == filepath.Dir(downloads) &&
-			strings.HasPrefix(entry.Name(), "gruntled-"):
-			return filepath.SkipDir
-		case !entry.IsDir() && entry.Name() == unsavedState:
-			files = append(files, path)
+	var files []string
+	var problems error
+	searched := make(map[string]bool)
+	var search func(dir string)
+	search = func(dir string) {
+		// WalkDir doesn't follow dir itself if it is a link.
+		dir = realPath(dir)
+		if searched[dir] {
+			return
 		}
-		return nil
-	})
-	return files, errors.Join(problems, err)
+		searched[dir] = true
+		err := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
+			switch {
+			case errors.Is(err, fs.ErrNotExist) && path != dir:
+				// Another run, such as a plan, has just deleted its own downloads.
+			case err != nil:
+				// Go on with the rest.
+				problems = errors.Join(problems, err)
+			case !entry.IsDir() && entry.Name() == unsavedState:
+				files = append(files, path)
+			case entry.Name() == cacheDir && entry.Type()&fs.ModeSymlink != 0:
+				// Terragrunt's cache can be on another volume.
+				search(path)
+			}
+			return nil
+		})
+		problems = errors.Join(problems, err)
+	}
+	search(dir)
+	slices.Sort(files)
+	return slices.Compact(files), problems
+}
+
+// whereStateIs says where to find a state that OpenTofu couldn't save. On a full disk, it leaves an empty or incomplete file
+// behind and prints the state instead.
+func whereStateIs(file string) string {
+	var state map[string]json.RawMessage
+	if text, err := os.ReadFile(file); err == nil && json.Unmarshal(text, &state) == nil && len(state) > 0 {
+		return "It is in " + file
+	}
+	return "The file " + file + " is empty or damaged, so the state isn't in it. OpenTofu has probably printed the state, so look " +
+		"in the log for it"
+}
+
+// blameBlocked marks every unit as failed that has a block, because nobody knows whether its state was saved. It returns false
+// if it doesn't know the unit of a block.
+func blameBlocked(found []foundUnit, units []Unit, blocks []block.Block, log io.Writer) bool {
+	all := true
+	for _, b := range blocks {
+		fmt.Fprintf(log, "A state may not have been saved. If OpenTofu printed it, it is also in one of these files: %q\n", b.Outputs())
+		i := -1
+		if f := slices.IndexFunc(found, func(u foundUnit) bool { return u.path == b.Unit }); f >= 0 && b.Unit != "" {
+			i = slices.IndexFunc(units, func(u Unit) bool { return u.Name == found[f].name })
+		}
+		if i < 0 {
+			all = false
+			continue
+		}
+		units[i].stateUnsaved("The state of this unit may not have been saved, because OpenTofu said so or didn't end normally. "+
+			"If it printed the state, that is in one of these files, and in the log:\n%s\n"+
+			"Compare the real resources with the state before the next apply, which could create resources a second time otherwise.\n",
+			strings.Join(b.Outputs(), "\n"))
+	}
+	return all
+}
+
+// stateUnsaved marks a unit as failed, and puts the reason before its other errors.
+func (u *Unit) stateUnsaved(format string, args ...any) {
+	u.Applied, u.Unsaved = Failed, true
+	u.ErrorText = fmt.Sprintf(format, args...) + u.ErrorText
 }
 
 // blameUnits marks every unit that has unsaved state as failed, whatever Terragrunt said. It returns false if it doesn't
@@ -217,9 +298,8 @@ func blameUnits(found []foundUnit, units []Unit, unsaved []string, dir, applies 
 			all = false
 			continue
 		}
-		units[i].Applied = Failed
-		units[i].ErrorText = fmt.Sprintf("OpenTofu couldn't save the state of this unit. It is in %s\n"+
-			"Recover it before the next apply, which could create resources a second time otherwise.\n%s", file, units[i].ErrorText)
+		units[i].stateUnsaved("OpenTofu couldn't save the state of this unit. %s\n"+
+			"Recover it before the next apply, which could create resources a second time otherwise.\n", whereStateIs(file))
 	}
 	return all
 }
@@ -435,15 +515,28 @@ var flock = syscall.Flock
 
 const pollInterval = 100 * time.Millisecond
 
-// saveLostOutput adds to the log what OpenTofu printed when something had killed Terragrunt or the stand-in.
-func saveLostOutput(applies string, log io.Writer) {
-	_ = filepath.WalkDir(applies, func(path string, entry fs.DirEntry, err error) error {
-		if err != nil || !strings.HasPrefix(entry.Name(), outputPrefix) {
-			return nil
+// saveLostOutput adds to the log what OpenTofu printed when something had killed Terragrunt or the stand-in. It deletes the
+// files that no block needs.
+func saveLostOutput(blocks Blocks, applies string, log io.Writer) {
+	outputs, err := block.Leftovers(blocks.State, blocks.RunID)
+	if err != nil {
+		fmt.Fprintln(log, err)
+		return
+	}
+	for _, output := range outputs {
+		if _, err := os.Lstat(filepath.Join(applies, filepath.Base(output.Outputs()[0])+forwardedSuffix)); err == nil {
+			continue
 		}
-		if text, err := readFile(path); err == nil && len(text) > 0 {
-			fmt.Fprintf(log, "Terragrunt or gruntled's part of an apply ended before OpenTofu did. OpenTofu printed all of this:\n%s\n", text)
+		complete := true
+		for _, file := range output.Outputs() {
+			text, err := readFile(file)
+			if err == nil && len(text) > 0 {
+				_, err = fmt.Fprintf(log, "Terragrunt or gruntled's part of an apply ended before OpenTofu did. OpenTofu printed all of this:\n%s\n", text)
+			}
+			complete = complete && err == nil
 		}
-		return nil
-	})
+		if _, err := os.Lstat(output.File()); complete && errors.Is(err, fs.ErrNotExist) {
+			_ = output.Remove()
+		}
+	}
 }

@@ -50,6 +50,8 @@ type record struct {
 	// LockIdentity is the name in the locks that an apply takes. Other runs take none.
 	LockIdentity string     `json:"lock_identity,omitempty"`
 	PostedAt     *time.Time `json:"posted_at,omitempty"`
+	// StateUnsaved is true if a state may not have been saved, see MarkUnsaved.
+	StateUnsaved bool `json:"state_unsaved,omitempty"`
 	// These are in summary.json too, but a run that fails early has none.
 	RemovedUnits []string          `json:"removed_units,omitempty"`
 	NotPlanned   result.NotPlanned `json:"not_planned,omitempty"`
@@ -178,6 +180,16 @@ func (r *Run) SetTitle(title string) {
 	r.record.Title = title
 	_ = r.saveJSON("run.json", r.record)
 }
+
+// SetAttempt records that the run is a later attempt of an apply. Like for a title, Finish tries again.
+func (r *Run) SetAttempt(n int) {
+	r.record.Attempt = n
+	_ = r.saveJSON("run.json", r.record)
+}
+
+// MarkUnsaved records that the run's files may be needed to recover a state, so Prune never deletes the run. Call it before
+// Finish, which saves it.
+func (r *Run) MarkUnsaved() { r.record.StateUnsaved = true }
 
 // Commit returns the short hash of the run's commit, or nothing if no commit matches.
 func (r *Run) Commit() string { return r.record.Commit }

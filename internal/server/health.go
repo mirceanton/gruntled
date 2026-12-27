@@ -3,7 +3,6 @@ package server
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -12,7 +11,6 @@ import (
 	"time"
 
 	"github.com/mirceanton/gruntled/internal/disk"
-	"github.com/mirceanton/gruntled/internal/git"
 	"github.com/mirceanton/gruntled/internal/reason"
 	"github.com/mirceanton/gruntled/internal/terragrunt"
 )
@@ -25,8 +23,12 @@ const (
 	planDir   = "plan"
 	// problemFile holds the details of the last problem, which are private.
 	problemFile = "last-problem.txt"
-	// unsavedDir holds state that a plan left behind. It is the only one that must not be deleted.
-	unsavedDir = "unsaved-state"
+	// planFile says which pull request the plan directory is for.
+	planFile = ".gruntled-plan"
+	// unsavedDir holds states that plans left behind, and asidePrefix starts the name of a checkout with a state that couldn't be
+	// moved there. They are the only ones that must not be deleted.
+	unsavedDir  = "unsaved-state"
+	asidePrefix = ".gruntled-unsaved-"
 )
 
 // errForeign means that the work directory holds something of someone else's that gruntled would delete.
@@ -45,7 +47,10 @@ func (c config) claim() error {
 		return err
 	}
 	claimed := filepath.Join(c.workDir, claimFile)
-	if _, err := os.Lstat(claimed); !errors.Is(err, fs.ErrNotExist) {
+	if info, err := os.Lstat(claimed); err == nil && info.IsDir() {
+		// The CLI keeps its blocks in a directory of this name, so this is a project.
+		return errForeign
+	} else if !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
 	for _, name := range []string{cloneDir, planDir, problemFile} {
@@ -58,17 +63,10 @@ func (c config) claim() error {
 	return os.WriteFile(claimed, []byte("gruntled created this directory's files and deletes them when it needs to.\n"), 0o600)
 }
 
-// unsavedState is the file that OpenTofu writes if it can't save a state. A plan saves none, but a hook can apply something.
-const unsavedState = "errored.tfstate"
-
-// maxUnsaved is how many bytes of unsaved state are kept. A pull request can write files with that name too, and nobody but
-// the operator deletes them.
-const maxUnsaved = 64 << 20
-
 // cleanUp deletes what earlier plans left behind, so that no pull request can use up the space of the others. Only the worker
 // may call it, while nothing is planned. If it takes too long, the next call goes on where it stopped.
 //
-// What it doesn't delete is in section 5 of docs/design.md: the cache, saved runs and unsaved state.
+// What it doesn't delete is in section 5 of docs/design.md: the cache, saved runs, blocks and unsaved states.
 func (s *server) cleanUp(ctx context.Context) error {
 	if s.config.claim() != nil {
 		// The server's check of itself says why. Nothing here may be deleted.
@@ -76,18 +74,13 @@ func (s *server) cleanUp(ctx context.Context) error {
 	}
 	limited, stop := context.WithTimeout(ctx, s.config.runTimeout)
 	defer stop()
-	// On a full volume, it couldn't be created when it is needed. If this fails, keepState reports it.
-	_ = os.MkdirAll(filepath.Join(s.config.workDir, unsavedDir), 0o700)
-	// The clone goes last, because keepState needs it.
-	err := errors.Join(
-		disk.RemoveAll(limited, filepath.Join(s.config.workDir, planDir), func(file string) error { return s.keepState(limited, file) }),
-		s.cleanScratch(limited))
-	if err == nil {
+	// This comes first, because moving a state can need a little space.
+	var err error
+	if free, freeErr := disk.Free(s.config.workDir); s.ranOut || freeErr == nil && free < disk.Low {
 		// It holds the commits of every pull request that was fetched, and only the branch has to be fetched again.
-		if free, freeErr := disk.Free(s.config.workDir); s.ranOut || freeErr == nil && free < disk.Low {
-			err = disk.RemoveAll(limited, s.clone(), nil)
-		}
+		err = disk.RemoveAll(limited, s.clone(), nil)
 	}
+	err = errors.Join(err, s.cleanScratch(limited), s.deleteCheckouts(limited))
 	switch {
 	case err == nil:
 		s.ranOut = false
@@ -109,57 +102,6 @@ func (s *server) freeSpace(ctx context.Context, space *spaceWatch) {
 	if err := s.cleanUp(ctx); err != nil && ctx.Err() == nil {
 		s.report("a volume ran out of space and stays full for now", err)
 	}
-}
-
-// keepState moves a file out of the last plan's checkout if it holds a state that isn't saved anywhere else.
-func (s *server) keepState(ctx context.Context, file string) error {
-	if filepath.Base(file) != unsavedState {
-		return nil
-	}
-	info, err := os.Lstat(file)
-	if err != nil || !info.Mode().IsRegular() {
-		return err
-	}
-	dir := filepath.Join(s.config.workDir, unsavedDir)
-	const lost = "a state that OpenTofu couldn't save was deleted"
-	if info.Size() > maxUnsaved {
-		s.report(lost, reason.Wrap("it is too large to keep", errors.New(file)))
-		return nil
-	}
-	hash, committed, err := git.Content(ctx, s.clone(), file)
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
-	if committed {
-		// It came with the pull request.
-		return nil
-	}
-	if err != nil {
-		// Without a clone, nobody can tell.
-		hash = time.Now().UTC().Format("20060102T150405.000000000Z")
-	}
-	others, err := os.ReadDir(dir)
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return err
-	}
-	size := info.Size()
-	for _, other := range others {
-		if info, err := other.Info(); err == nil {
-			// Even an empty file takes space.
-			size += max(info.Size(), 4096)
-		}
-	}
-	if size > maxUnsaved {
-		s.report(lost, reason.Wrap(unsavedDir+" in GRUNTLED_WORK_DIR is full. Save what is in there and delete it", errors.New(file)))
-		return nil
-	}
-	kept := filepath.Join(dir, hash+".tfstate")
-	if err := errors.Join(os.MkdirAll(dir, 0o700), os.Rename(file, kept)); err != nil {
-		return err
-	}
-	s.report("a plan left a state that OpenTofu couldn't save", reason.Wrap("a hook must have applied something. The state is in "+
-		unsavedDir+" in GRUNTLED_WORK_DIR", fmt.Errorf("%s was moved to %s", file, kept)))
-	return nil
 }
 
 // cleanScratch deletes what a killed server left in scratch, unless that is in memory. Others can use the same directory, so

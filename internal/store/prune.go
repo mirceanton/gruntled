@@ -68,6 +68,7 @@ const (
 // These are always kept:
 //   - the one that this server is running
 //   - the last run of each kind with each outcome. So everything stays that the UI and the metrics say about last runs.
+//   - any run whose files may be needed to recover a state, see Run.MarkUnsaved
 //   - any apply that never said how it ended. The CLI may be running it, and nothing tells that apart from a killed one.
 //   - any run that can't be read now or is from another version of gruntled, because it may be one of those
 //   - for each open pull request, its last run and the plan of its newest commit, without which the commit would be planned
@@ -160,7 +161,7 @@ func (h *History) expired(ctx context.Context, runs *Runs, keep Retention, open 
 			continue
 		}
 		digests[id.name] = digest
-		if digest.Outcome == IsRunning || own[id.name] {
+		if digest.Outcome == IsRunning || own[id.name] || digest.unsaved {
 			wanted[id.name] = true
 		}
 		// The UI goes by the ID, and the metrics by the age. Both are the same unless the clock was set back.

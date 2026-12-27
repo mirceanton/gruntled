@@ -7,11 +7,20 @@ import (
 	"crypto/sha256"
 	"encoding/xml"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
+	"strconv"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 const s3Endpoint = "http://rustfs:9000"
@@ -130,6 +139,207 @@ standalone  failed   -       -       -        -        -       -       -     -  
 
 Risk: high
 `, "TF_ENCRYPTION="+test.encryption)
+		})
+	}
+}
+
+// The storage goes away while database is being applied, so OpenTofu can neither save the state nor release its lock. The
+// recovery follows the steps in README.md.
+func TestStorageFailsDuringApply(t *testing.T) {
+	t.Parallel()
+	project := appliedProject(t)
+	target, err := url.Parse(s3Endpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var down atomic.Bool
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	storage := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if down.Load() {
+			panic(http.ErrAbortHandler)
+		}
+		proxy.ServeHTTP(w, r)
+	}))
+	t.Cleanup(storage.Close)
+	edit(t, filepath.Join(project, "backend.hcl"), s3Endpoint, storage.URL)
+	applyScenario(t, "slow-apply", project)
+	finish := filepath.Join(t.TempDir(), "finish")
+	edit(t, filepath.Join(project, "infrastructure/database/main.tf"), "while :;", "while ! [ -e "+finish+" ];")
+
+	run := newRun(t, "apply", project)
+	run.cmd.Env = append(run.cmd.Env, "GRUNTLED_RETRY_MAX_ATTEMPTS=3", "GRUNTLED_RETRY_INITIAL_BACKOFF=1s")
+	run.start(t)
+	waitForFile(t, filepath.Join(project, "infrastructure/database/slow-started"))
+	for _, unit := range []string{"network", "secrets", "standalone"} {
+		run.waitForApplied(t, unit)
+	}
+	down.Store(true)
+	if err := os.WriteFile(finish, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = run.cmd.Wait()
+	if exit := run.cmd.ProcessState.ExitCode(); exit != 1 {
+		t.Errorf("exit code %d, want 1", exit)
+	}
+	run.checkApplied(t, false)
+	run.checkSaved(t, "apply", "incomplete", "failed")
+	run.checkStatuses(t, map[string]string{"network": "applied", "database": "failed", "app/api": "blocked", "dns": "blocked"})
+	if got := run.attempts(t); len(got) != 1 {
+		t.Errorf("got attempts %q, want one", got)
+	}
+	files := recoveryFiles(t, project)
+	if len(files) != 1 {
+		t.Fatalf("got recovery files %q, want one", files)
+	}
+	run.checkError(t, "database", files[0])
+	if text := readFile(t, files[0]); !strings.Contains(text, `"encrypted_data"`) || strings.Contains(text, marker) {
+		t.Error("the recovery file isn't encrypted")
+	}
+
+	// It stays blocked, also when the storage works again.
+	checkBlocked(t, project)
+	down.Store(false)
+	checkBlocked(t, project)
+	unblock(t, project, 1)
+
+	database := filepath.Join(project, "infrastructure/database")
+	recovered := t.TempDir()
+	shell(t, database, `
+		cp "$file" "$dir/terraform.tfstate"
+		(cd "$dir" && TF_WORKSPACE= tofu state pull >recovered.tfstate)
+		terragrunt state pull >"$dir/stored.tfstate"
+		serial() { grep -oE '"serial": *[0-9]+' "$1" | grep -oE '[0-9]+'; }
+		lineage() { grep -oE '"lineage": *"[^"]*"' "$1"; }
+		[ "$(serial "$dir/recovered.tfstate")" -gt "$(serial "$dir/stored.tfstate")" ]
+		[ "$(lineage "$dir/recovered.tfstate")" = "$(lineage "$dir/stored.tfstate")" ]
+		! TG_NO_COLOR=true terragrunt state push "$dir/recovered.tfstate" 2>"$dir/error"
+		id=$(sed -nE 's/^ *ID: +([0-9a-f-]+)$/\1/p' "$dir/error" | head -n 1)
+		terragrunt force-unlock -force "$id"
+		terragrunt state push "$dir/recovered.tfstate"
+	`, "file="+files[0], "dir="+recovered)
+	unblock(t, project, 1)
+	if err := os.Remove(files[0]); err != nil {
+		t.Fatal(err)
+	}
+	unblock(t, project, 0)
+
+	// The resource that was created during the failure is known, so nothing is created a second time.
+	created := regexp.MustCompile(`"name":\s*"slow"`)
+	before := pullState(t, project, "database")
+	if !created.MatchString(before) || strings.Contains(before, `"tainted"`) {
+		t.Errorf("the recovered state lacks the new resource:\n%s", before)
+	}
+	again := apply(t, project, 0)
+	again.checkStatuses(t, map[string]string{"database": "applied  0 +0 +0", "dns": "applied"})
+	if after := pullState(t, project, "database"); after != before {
+		t.Errorf("the next apply changed the state, before:\n%s\nafter:\n%s", before, after)
+	}
+}
+
+// The first apply can't save the state of database, but it can still release the lock that the second one waits for. The second
+// one started when nothing was blocked, and still must not create the resource again.
+func TestUnsavedStateWhileAnotherApplyWaits(t *testing.T) {
+	t.Parallel()
+	project := appliedProject(t)
+	target, err := url.Parse(s3Endpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	storage := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/database/terraform.tfstate") {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		proxy.ServeHTTP(w, r)
+	}))
+	t.Cleanup(storage.Close)
+	edit(t, filepath.Join(project, "backend.hcl"), s3Endpoint, storage.URL)
+	applyScenario(t, "slow-apply", project)
+	finish, created := filepath.Join(t.TempDir(), "finish"), filepath.Join(t.TempDir(), "created")
+	edit(t, filepath.Join(project, "infrastructure/database/main.tf"), "while :;", "echo x >>"+created+"; while ! [ -e "+finish+" ];")
+
+	first := startSlowApply(t, project)
+	second := newRun(t, "apply", project)
+	second.start(t)
+	for deadline := time.Now().Add(patience); ; time.Sleep(100 * time.Millisecond) {
+		// Only the second one has to wait for a lock.
+		if exec.Command("grep", "-rq", "Acquiring state lock", filepath.Join(project, "infrastructure/.gruntled/blocked")).Run() == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the second apply never waited for the lock")
+		}
+	}
+	if err := os.WriteFile(finish, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = first.cmd.Wait()
+	_ = second.cmd.Wait()
+	if len(recoveryFiles(t, project)) != 1 {
+		t.Errorf("got recovery files %q, want one", recoveryFiles(t, project))
+	}
+	if got := readFile(t, created); got != "x\n" {
+		t.Errorf("the resource was created %d times", strings.Count(got, "x"))
+	}
+	for _, run := range []*planRun{first, second} {
+		if exit := run.cmd.ProcessState.ExitCode(); exit != 1 {
+			t.Errorf("exit code %d, want 1", exit)
+		}
+		run.checkStatuses(t, map[string]string{"database": "failed"})
+	}
+	second.checkError(t, "database", "gruntled refused to apply this")
+	checkBlocked(t, project)
+}
+
+// While one apply changes a unit, another one plans it. If the backend locks the state, that plan is made afterwards. If not, it
+// is outdated and must not be applied.
+func TestTwoAppliesOfAUnit(t *testing.T) {
+	t.Parallel()
+	for _, locks := range []bool{true, false} {
+		t.Run("locks: "+strconv.FormatBool(locks), func(t *testing.T) {
+			t.Parallel()
+			project := appliedProject(t)
+			if !locks {
+				edit(t, filepath.Join(project, "root.hcl"), "use_lockfile                = true", "use_lockfile                = false")
+			}
+			applyScenario(t, "slow-apply", project)
+			finish, created := filepath.Join(t.TempDir(), "finish"), filepath.Join(t.TempDir(), "created")
+			edit(t, filepath.Join(project, "infrastructure/database/main.tf"), "while :;", "setsid sleep 86400 </dev/null >/dev/null 2>&1 & echo x >>"+created+"; while ! [ -e "+finish+" ];")
+			first := startSlowApply(t, project)
+			second := newRun(t, "apply", project)
+			second.start(t)
+			if locks {
+				for deadline := time.Now().Add(patience); exec.Command("grep", "-rq", "Acquiring state lock",
+					filepath.Join(project, "infrastructure/.gruntled/blocked")).Run() != nil; time.Sleep(100 * time.Millisecond) {
+					if time.Now().After(deadline) {
+						t.Fatal("the second apply never waited for the lock")
+					}
+				}
+			} else {
+				_ = second.cmd.Wait()
+				second.checkStatuses(t, map[string]string{"database": "failed"})
+				second.checkError(t, "database", "another run is applying the same unit")
+			}
+			if err := os.WriteFile(finish, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_ = first.cmd.Wait()
+			if exit := first.cmd.ProcessState.ExitCode(); exit != 0 {
+				t.Errorf("the first apply exited with %d\n%s", exit, &first.stderr)
+			}
+			if locks {
+				_ = second.cmd.Wait()
+				if exit := second.cmd.ProcessState.ExitCode(); exit != 0 {
+					t.Errorf("the second apply exited with %d\n%s", exit, &second.stderr)
+				}
+			} else {
+				// This is what a retry does. The process that the first apply left behind must not keep the unit locked.
+				apply(t, project, 0)
+			}
+			if got := readFile(t, created); got != "x\n" {
+				t.Errorf("the resource was created %d times", strings.Count(got, "x"))
+			}
 		})
 	}
 }

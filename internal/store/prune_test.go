@@ -704,3 +704,34 @@ func TestRunThatCannotBeLookedUpExists(t *testing.T) {
 		t.Error("it counts as deleted")
 	}
 }
+
+// The log can be the only copy of a state, or say where that is. Nothing else about the run matters then.
+func TestRunsWithUnsavedStateAreKept(t *testing.T) {
+	root := t.TempDir()
+	unsaved := func(kind result.Kind, status Status, pr *PullRequest) string {
+		t.Helper()
+		at := start.Add(-300 * day)
+		run, err := Start(root, kind, "c15c54e", pr, at)
+		if err != nil {
+			t.Fatal(err)
+		}
+		run.MarkUnsaved()
+		if err := run.Finish(status, at.Add(time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		return run.ID
+	}
+	unsaved(result.KindApply, Failed, nil)
+	unsaved(result.KindApply, Interrupted, nil)
+	unsaved(result.KindPlan, Failed, commit(7, "a"))
+	damaged := unsaved(result.KindApply, Failed, nil)
+	if err := os.WriteFile(filepath.Join(root, "runs", damaged, "summary.json"), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// These are the last ones, so only their state keeps those above.
+	for _, status := range []Status{Failed, Interrupted, RunBlocked} {
+		old(t, root, result.KindApply, 1, nil, status)
+	}
+	old(t, root, result.KindPlan, 1, nil, Failed)
+	prune(t, root, nothingOpen, old(t, root, result.KindApply, 200, nil, Failed), old(t, root, result.KindApply, 200, nil, RunBlocked))
+}

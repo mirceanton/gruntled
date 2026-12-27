@@ -103,7 +103,8 @@ func TestOverviewWhenBlocked(t *testing.T) {
 	r.serverStatus(t, now, nil, "blocked", map[string]any{"since": at(25, 20, 52).UTC(), "units": []string{"mikrotik/switch-crs310"}})
 	inOrder(t, r.get(t, "/", 200), "Applies are blocked: state wasn’t saved",
 		"The apply yesterday at 20:52 changed mikrotik/switch-crs310 , but its state couldn’t be written to storage.",
-		"switch-crs310 : state not saved", "26 units not affected", "How to recover", "tofu state push errored.tfstate", "gruntled unblock",
+		"switch-crs310 : state not saved", "26 units not affected", "How to recover", "find /data/work -name errored.tfstate",
+		"/data/state/blocked/*.stderr", `cp "$file"`, `terragrunt state push "$dir/recovered.tfstate"`, `rm -r "$dir" "$file"`, "gruntled unblock",
 		"Open pull requests")
 }
 

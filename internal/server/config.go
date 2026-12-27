@@ -47,9 +47,9 @@ func configFromEnv(ctx context.Context) (config, error) {
 		branch:         setting("BRANCH", "main"),
 		metricsAddress: metricsAddress(),
 		secretsDir:     setting("SECRETS_DIR", "/secrets"),
-		workDir:        setting("WORK_DIR", "/data/work"),
+		workDir:        setting("WORK_DIR", run.ServerWork),
 		cacheDir:       setting("CACHE_DIR", "/data/cache"),
-		stateDir:       setting("STATE_DIR", "/data/state"),
+		stateDir:       setting("STATE_DIR", run.ServerState),
 	}
 	repo := setting("REPO", "")
 	c.github = forge.GitHubConfig{
@@ -94,6 +94,7 @@ func configFromEnv(ctx context.Context) (config, error) {
 	if c.run, err = run.ConfigFromEnv(filepath.Join(c.workDir, planDir)); err != nil {
 		return c, err
 	}
+	c.run.State, c.run.WorkDir = c.stateDir, c.workDir
 	c.infraSetting = setting("INFRA_PATHS", defaultInfraPaths)
 	c.infraPaths, err = parseInfraPaths(c.infraSetting, c.run.WorkingDir)
 	return c, err

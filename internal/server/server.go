@@ -568,6 +568,8 @@ func (s *server) do(ctx context.Context, item queue.Item) {
 	switch item.Kind {
 	case queue.Plan:
 		s.planCommit(ctx, item)
+		// A state that the plan left should soon be where it stays. If this fails, the next plan reports it.
+		_ = s.cleanUp(ctx)
 	default:
 		s.log.Error("the server can't do this kind of work yet", "kind", int(item.Kind))
 	}
@@ -583,13 +585,7 @@ func (s *server) planCommit(ctx context.Context, item queue.Item) {
 	}
 	var planErr error
 	if s.answers.attemptsOf(pr).exhausted() {
-		const why = "The last one never ended or couldn't be saved, for example because the server ran out of memory or space."
-		saveErr := s.giveUp(pr, why)
-		if saveErr != nil && s.cleanUp(ctx) == nil {
-			// What the last attempt left may have needed the space.
-			saveErr = s.giveUp(pr, why)
-		}
-		planErr = errors.Join(reason.New(fmt.Sprintf("gruntled gave up after %d attempts", result.MaxAttempts)), saveErr)
+		planErr = s.giveUpNow(ctx, pr)
 	} else {
 		s.log.Info("planning", about...)
 		planErr = s.plan(ctx, pr)
@@ -659,6 +655,10 @@ func (s *server) plan(ctx context.Context, pr store.PullRequest) error {
 		}
 		return errors.Join(err, compareErr)
 	}
+	if s.answers.attemptsOf(pr).exhausted() {
+		// The cleanup found a state that a crash had left.
+		return s.giveUpNow(ctx, pr)
+	}
 	if err := s.begin(pr); err != nil {
 		return err
 	}
@@ -713,6 +713,7 @@ func (s *server) plan(ctx context.Context, pr store.PullRequest) error {
 		}
 		config.RemovedUnits = removedUnits(config.WorkingDir, changes)
 	}
+	s.rememberPlan(pr)
 	// If the comparison failed, this normally fails too, and finds out why.
 	err = git.CheckOutMerged(limited, repo, config.Repo, s.config.branch, pr.Head)
 	var unusable *git.UnusableError
@@ -721,8 +722,11 @@ func (s *server) plan(ctx context.Context, pr store.PullRequest) error {
 		return errors.Join(ctx.Err(), err)
 	case errors.As(err, &unusable):
 		var why result.NotPlanned
-		if unusable.Conflict {
+		switch {
+		case unusable.Conflict:
 			why = result.MergeConflict
+		case unusable.State:
+			why = result.CommittedState
 		}
 		return errors.Join(reason.Wrap(unusable.Reason, err), s.saveFailed(pr, why, unusable.Details))
 	case limited.Err() != nil:
@@ -752,9 +756,24 @@ func (s *server) plan(ctx context.Context, pr store.PullRequest) error {
 		excused = problem != nil
 		return problem
 	}
+	config.LeftState = func() {
+		// On a full volume, this can only be saved once there is space again. The run needs that too.
+		if err := s.answers.leaveState(pr); err != nil || space.problem() != nil {
+			s.ranOut = true
+			_ = s.cleanUp(ctx)
+			s.recordAttempt(pr, s.answers.leaveState(pr))
+		}
+	}
 	s.backlog.start(pr)
 	_, err = run.Execute(limited, config, result.KindPlan)
 	switch {
+	case ctx.Err() == nil && s.answers.attemptsOf(pr).Unsaved:
+		err = reason.Wrap(leftState, err)
+		s.recordAttempt(pr, s.answers.failAttempt(pr, true))
+		if found, _, findErr := s.findPlan(pr); found == nil {
+			err = errors.Join(err, findErr, s.giveUpNow(ctx, pr))
+		}
+		return err
 	case err == nil || ctx.Err() != nil:
 	// Trying again would only take as long again, while everything else waits.
 	case errors.Is(err, run.ErrTimeLimit):

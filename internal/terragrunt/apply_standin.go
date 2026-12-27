@@ -1,6 +1,7 @@
 package terragrunt
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -18,15 +19,18 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/mirceanton/gruntled/internal/block"
+	"github.com/mirceanton/gruntled/internal/disk"
 	"github.com/mirceanton/gruntled/internal/process"
 )
 
 // This file holds the stand-in's part of an apply. apply.go has the other one.
 
-// applyContext is what the stand-in needs to know to run Terragrunt itself.
+// applyContext is what the stand-in needs to know to run Terragrunt itself, and to block other applies.
 type applyContext struct {
 	// Dir is the project's working directory. All paths are absolute.
 	Dir, Downloads, Terragrunt string
+	Blocks                     Blocks
 }
 
 const contextFile = "context.json"
@@ -67,7 +71,7 @@ func withoutHandedOver(env []string) []string {
 	return slices.DeleteFunc(slices.Clone(env), func(variable string) bool { return strings.HasPrefix(variable, handedOver) })
 }
 
-func saveApplyContext(scratch, dir, downloads string, cmd *exec.Cmd) error {
+func saveApplyContext(scratch, dir, downloads string, blocks Blocks, cmd *exec.Cmd) error {
 	dir, err := filepath.Abs(dir)
 	if err != nil {
 		return err
@@ -76,15 +80,25 @@ func saveApplyContext(scratch, dir, downloads string, cmd *exec.Cmd) error {
 	if err != nil {
 		return err
 	}
-	data, err := json.Marshal(applyContext{Dir: dir, Downloads: downloads, Terragrunt: terragrunt})
+	data, err := json.Marshal(applyContext{Dir: dir, Downloads: downloads, Terragrunt: terragrunt, Blocks: blocks})
 	if err != nil {
 		return err
 	}
 	return os.WriteFile(filepath.Join(scratch, contextFile), data, 0o600)
 }
 
-// runApply refuses an apply that isn't safe or can't be complete, runs OpenTofu and records how that ended. It then exits
-// like OpenTofu. It returns only if OpenTofu didn't run, or if its result couldn't be recorded.
+func readApplyContext(scratch string) (applyContext, error) {
+	var project applyContext
+	data, err := os.ReadFile(filepath.Join(scratch, contextFile))
+	if err == nil {
+		err = json.Unmarshal(data, &project)
+	}
+	return project, err
+}
+
+// runApply refuses an apply that isn't safe or can't be complete, runs OpenTofu and saves how that ended. It then exits like
+// OpenTofu. It returns only if OpenTofu didn't run, if it ran but wasn't allowed to change anything, or if it can't be saved how
+// it ended.
 func runApply(scratch, tofu string, args []string) error {
 	running, err := os.Open(filepath.Join(scratch, runningFile))
 	if errors.Is(err, fs.ErrNotExist) {
@@ -105,71 +119,138 @@ func runApply(scratch, tofu string, args []string) error {
 	if stopped() {
 		return errStopped
 	}
-
-	record := func(error) error { return nil }
+	project, err := readApplyContext(scratch)
+	if err != nil {
+		return err
+	}
+	saveResult := func(error) error { return nil }
 	applies := filepath.Join(scratch, appliesDir)
+	about := block.Block{RunID: project.Blocks.RunID, Dir: project.Dir}
 	// Without this argument it is a hook that applies something, which says nothing about the unit.
-	if last := len(args) - 1; last >= 0 && strings.HasPrefix(args[last], applies+string(filepath.Separator)) && filepath.Base(args[last]) == planFile {
+	last := len(args) - 1
+	isUnit := last >= 0 && strings.HasPrefix(args[last], applies+string(filepath.Separator)) && filepath.Base(args[last]) == planFile
+	if isUnit {
 		file := args[last]
 		args = args[:last]
-		record = func(problem error) error { return saveRecord(file+recordSuffix, problem) }
-		unit, err := filepath.Rel(applies, filepath.Dir(file))
+		saveResult = func(problem error) error { return saveRecord(file+recordSuffix, problem) }
+		about.Unit, err = filepath.Rel(applies, filepath.Dir(file))
 		if err == nil {
-			err = checkApply(scratch, unit, file, args, stopped)
+			err = checkApply(scratch, about.Unit, file, args, stopped)
 		}
 		if err == nil && stopped() {
 			err = errStopped
 		}
 		if err != nil {
-			return errors.Join(err, record(err))
+			return errors.Join(err, saveResult(err))
 		}
+		// The last value of an argument counts, also if TF_CLI_ARGS has it too. See approve.
+		args = append(args, "-auto-approve=false", "-input=true", "-json=false")
 	}
-	if err := record(errors.New("OpenTofu was started, but nobody knows how it ended")); err != nil {
+	if err := saveResult(errors.New("OpenTofu was started, but nobody knows how it ended")); err != nil {
 		return err
 	}
-
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
 	// Terragrunt may be gone before OpenTofu has saved its state, so writing to it must not be deadly either. Ignoring the
 	// signal would do the same here, but OpenTofu and everything it runs would inherit that.
 	signal.Notify(make(chan os.Signal, 1), syscall.SIGPIPE)
+	pending, err := block.Prepare(project.Blocks.State, about)
+	if err != nil {
+		err = fmt.Errorf("gruntled refused to apply this, because it couldn't record that a state may not be saved: %w", err)
+		return errors.Join(err, saveResult(err))
+	}
+	// OpenTofu shares these locks. So gruntled waits for it even without this process, and so do other applies of the unit.
+	shared := []*os.File{running}
+	if isUnit {
+		unit, err := lockUnit(project.Blocks.State, about.Unit)
+		if err != nil {
+			return errors.Join(err, saveResult(err), pending.Finish(true, false))
+		}
+		shared = append(shared, unit)
+	}
 	cmd := exec.Command(tofu, append([]string{"apply"}, args...)...)
 	cmd.Env = standInEnvironment()
-	cmd.Stdin = os.Stdin
 	// With pipes, OpenTofu would be killed by its next output if something killed only this process.
-	stdout, err := newOutput(applies, os.Stdout)
+	stdout, err := follow(pending.Stdout, os.Stdout)
 	if err != nil {
-		return errors.Join(err, record(err))
+		return errors.Join(err, saveResult(err))
 	}
-	stderr, err := newOutput(applies, os.Stderr)
+	stderr, err := follow(pending.Stderr, os.Stderr)
 	if err != nil {
-		return errors.Join(err, record(err))
+		return errors.Join(err, saveResult(err))
 	}
 	cmd.Stdout, cmd.Stderr = stdout.file, stderr.file
-	// This shares the lock, so gruntled waits for OpenTofu even without this process.
-	cmd.ExtraFiles = []*os.File{running}
+	cmd.ExtraFiles = shared
 	// Nothing but this process may interrupt it, because a second interrupt makes it stop without saving its state.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	var answer io.WriteCloser
+	if isUnit {
+		// OpenTofu's inputs come from Terragrunt. With input enabled, it would ask for those that are missing.
+		cmd.Env = append(cmd.Env, "TF_INPUT=0")
+		if answer, err = cmd.StdinPipe(); err != nil {
+			return errors.Join(err, saveResult(err))
+		}
+	} else {
+		// A hook may not ask, so there is no later point for this.
+		cmd.Stdin = os.Stdin
+		if err := errors.Join(mayStart(project, about, scratch, stopped), pending.Start()); err != nil {
+			return errors.Join(err, pending.Finish(true, false))
+		}
+	}
 	if err := cmd.Start(); err != nil {
-		return errors.Join(err, record(err))
+		return errors.Join(err, saveResult(err), pending.Finish(true, false))
 	}
 	exited := make(chan error, 1)
 	go func() { exited <- cmd.Wait() }()
 	interrupted := false
+	var refused error
+	// approve answers OpenTofu's question whether to apply its plan. That is the only point after it has locked the state, and
+	// before it changes anything. An earlier apply that held the lock may have failed to save its state in the meantime.
+	approve := func(answer io.WriteCloser) {
+		refused = mayStart(project, about, scratch, func() bool {
+			select {
+			case <-signals:
+				interrupted = true
+				_ = cmd.Process.Signal(syscall.SIGINT)
+			default:
+			}
+			return interrupted || stopped()
+		})
+		if refused == nil {
+			refused = pending.Start()
+		}
+		if refused == nil {
+			_, _ = io.WriteString(answer, "yes\n")
+		}
+		// OpenTofu gives up without an answer.
+		_ = answer.Close()
+	}
 	for {
 		select {
 		case <-exited: //nolint:errcheck // ProcessState says more.
 			process.KillGroup(cmd.Process.Pid)
-			stdout.finish()
-			stderr.finish()
-			var problem error
-			if !cmd.ProcessState.Success() {
+			saved := savedState(cmd.ProcessState, filepath.Dir(stdout.file.Name()), stdout.file.Name(), stderr.file.Name())
+			if !pending.Started() {
+				// It can't have changed anything yet, so output that can't be read is no reason to think so.
+				lost, _ := saysStateIsLost(stdout.file.Name(), stderr.file.Name())
+				saved = !lost
+			}
+			forwarded := stdout.finish() && stderr.finish()
+			if forwarded && !saved {
+				// Otherwise gruntled adds the output to its log, see saveLostOutput.
+				_ = os.WriteFile(filepath.Join(applies, filepath.Base(stdout.file.Name())+forwardedSuffix), nil, 0o600)
+			}
+			problem := refused
+			if problem == nil && !cmd.ProcessState.Success() {
 				problem = fmt.Errorf("OpenTofu's apply failed: %s", cmd.ProcessState)
 			}
-			err := record(problem)
-			// OpenTofu can leave a process behind that shares the lock too. This unlocks it for all of them.
-			_ = flock(int(running.Fd()), syscall.LOCK_UN)
-			if err != nil {
+			err := errors.Join(saveResult(problem), pending.Finish(saved, !forwarded))
+			// OpenTofu can leave a process behind that shares the locks too. This unlocks them for all of them. The one that gruntled
+			// waits for comes last.
+			for _, file := range slices.Backward(shared) {
+				_ = flock(int(file.Fd()), syscall.LOCK_UN)
+			}
+			if err := errors.Join(refused, err); err != nil {
 				return err
 			}
 			if !cmd.ProcessState.Exited() {
@@ -188,8 +269,152 @@ func runApply(scratch, tofu string, args []string) error {
 				_ = cmd.Process.Signal(syscall.SIGINT)
 				interrupted = true
 			}
+			if answer == nil {
+				continue
+			}
+			free, err := disk.Free(filepath.Dir(stdout.file.Name()))
+			asks, askErr := asksForApproval(stdout.file.Name())
+			switch {
+			case interrupted:
+				_ = answer.Close()
+				answer = nil
+			case askErr != nil:
+				// Nobody would ever answer, and OpenTofu would hold the lock of the state for as long.
+				refused = fmt.Errorf("gruntled refused to apply this, because it can't read what OpenTofu prints: %w", askErr)
+				_ = answer.Close()
+				answer = nil
+			case asks:
+				approve(answer)
+				answer = nil
+			case err == nil && free < disk.Low:
+				// The question may be missing from the output, and then nobody would ever answer it.
+				refused = errNoSpace
+				_ = answer.Close()
+				answer = nil
+			}
 		}
 	}
+}
+
+// question is what OpenTofu prints before it waits for an answer.
+const question = "Only 'yes' will be accepted to approve."
+
+// asksForApproval reports whether OpenTofu waits for an answer. A plan can contain the same text. Then the answer comes a
+// moment too early, but the state is already locked by then.
+func asksForApproval(output string) (bool, error) {
+	text, err := os.ReadFile(output)
+	_, rest, found := bytes.Cut(text, []byte(question))
+	return found && bytes.Contains(rest, []byte("Enter a value:")), err
+}
+
+// lockUnit returns an error if another run is applying the unit and the state's own lock doesn't keep the two apart. The plan
+// would be made while the other one changes things, and applying it could create resources twice. Otherwise it returns a file
+// that keeps others away. It runs in the directory that OpenTofu runs in.
+func lockUnit(state, unit string) (*os.File, error) {
+	dir, err := os.Getwd()
+	if err != nil {
+		return nil, err
+	}
+	file, err := block.LockUnit(state, unit, locksState(dir))
+	if errors.Is(err, block.ErrInUse) {
+		return nil, errors.New("gruntled refused to apply this, because another run is applying the same unit and the backend of one of them " +
+			"isn't known to lock the state. So the plan could be outdated before it is applied. The next attempt makes a new one. If this " +
+			"goes on although nothing else is being applied, a process that a killed apply left behind is still running. Stop that first")
+	}
+	if err != nil {
+		return nil, fmt.Errorf("gruntled refused to apply this, because it can't tell whether another run is applying the same unit: %w", err)
+	}
+	return file, nil
+}
+
+// locksState reports whether a unit's backend is known to lock the state. dir is where OpenTofu runs.
+func locksState(dir string) bool {
+	backend, err := readBackend(dir)
+	if err != nil {
+		return false
+	}
+	switch backend.Type {
+	case "local", "azurerm", "gcs", "kubernetes", "pg":
+		return true
+	case "s3":
+		var config struct {
+			Lockfile bool   `json:"use_lockfile"`
+			Table    string `json:"dynamodb_table"`
+		}
+		return json.Unmarshal(backend.Config, &config) == nil && (config.Lockfile || config.Table != "")
+	default:
+		return false
+	}
+}
+
+// reserve is how much space must be left to start an apply. An unsaved state and what OpenTofu prints must fit in it.
+const reserve = 16 << 20
+
+var errNoSpace = errors.New("gruntled refused to apply this, because there is too little space to keep a state that can't be saved")
+
+// mayStart returns an error if nothing must be applied now, because an earlier apply may not have saved its state or because
+// this one's could be lost. If the same unit is still being applied by another run, it waits for the end of that.
+func mayStart(project applyContext, about block.Block, scratch string, stopped func() bool) error {
+	dir, err := os.Getwd()
+	if err != nil {
+		return err
+	}
+	for _, dir := range []string{dir, scratch, project.Blocks.State} {
+		if free, err := disk.Free(dir); err != nil || free < reserve {
+			return errNoSpace
+		}
+	}
+	for ; ; time.Sleep(pollInterval) {
+		blocks, err := block.List(project.Blocks.State)
+		if err != nil {
+			return fmt.Errorf("gruntled refused to apply this, because it can't tell whether applies are blocked: %w", err)
+		}
+		wait := false
+		for _, other := range blocks {
+			if !other.Running {
+				return errors.New("gruntled refused to apply this, because another apply may not have saved its state a moment ago")
+			}
+			// OpenTofu releases the lock before gruntled knows whether it could save the state.
+			wait = wait || about.Unit != "" && other.Unit == about.Unit
+		}
+		if !wait {
+			break
+		}
+		if stopped() {
+			return errors.New("gruntled is stopping, so it starts no more applies")
+		}
+	}
+	files, err := UnsavedState(project.Dir)
+	if len(files) > 0 {
+		return fmt.Errorf("gruntled refused to apply this: an earlier apply couldn't save its state, which is in %s", strings.Join(files, ", "))
+	}
+	if err != nil {
+		return fmt.Errorf("gruntled refused to apply this, because it can't tell whether an earlier apply saved its state: %w", err)
+	}
+	return nil
+}
+
+// savedState reports whether an apply is known to have saved its state. An apply that failed usually has, and then it exits
+// with 1 and says nothing about its state. On a full disk, what it said may be missing. output is what it printed, in dir.
+func savedState(process *os.ProcessState, dir string, output ...string) bool {
+	if process.Success() {
+		return true
+	}
+	if free, err := disk.Free(dir); process.ExitCode() != 1 || err != nil || free < disk.Low {
+		return false
+	}
+	lost, err := saysStateIsLost(output...)
+	return !lost && err == nil
+}
+
+// saysStateIsLost returns an error if there can be more output than it could read.
+func saysStateIsLost(output ...string) (lost bool, problems error) {
+	for _, file := range output {
+		text, err := os.ReadFile(file)
+		problems = errors.Join(problems, err)
+		lost = lost || block.SaysLost(text)
+	}
+	return lost, problems
 }
 
 // printed is a file that OpenTofu prints to. What is in there is forwarded to Terragrunt.
@@ -200,13 +425,10 @@ type printed struct {
 	lost bool
 }
 
-const outputPrefix = "output-"
+// forwardedSuffix makes the name of a file in scratch that says that an output was forwarded.
+const forwardedSuffix = ".forwarded"
 
-func newOutput(applies string, to io.Writer) (*printed, error) {
-	file, err := os.CreateTemp(applies, outputPrefix)
-	if err != nil {
-		return nil, err
-	}
+func follow(file *os.File, to io.Writer) (*printed, error) {
 	reader, err := os.Open(file.Name())
 	return &printed{file: file, reader: reader, to: to}, err
 }
@@ -218,12 +440,10 @@ func (o *printed) forward() {
 	}
 }
 
-// finish forwards the rest and deletes the file, unless Terragrunt is gone. saveLostOutput needs it then.
-func (o *printed) finish() {
+// finish forwards the rest and reports whether Terragrunt took everything.
+func (o *printed) finish() bool {
 	o.forward()
-	if !o.lost {
-		_ = os.Remove(o.file.Name())
-	}
+	return !o.lost
 }
 
 // checkApply returns an error if a unit must not be applied. It runs in the directory that OpenTofu runs in, and saves that
@@ -258,7 +478,7 @@ func checkApply(scratch, unit, file string, args []string, stopped func() bool) 
 }
 
 // unsavedState is the file in which OpenTofu keeps state that it couldn't save.
-const unsavedState = "errored.tfstate"
+const unsavedState = block.StateFile
 
 // checkApplyArguments returns an error unless a tofu apply command locks the state and is known to apply the whole unit
 // without a saved plan. env is used like in command.
@@ -281,24 +501,11 @@ func checkStateLocation(dir string) error {
 		}
 		return filepath.Join(dir, path)
 	}
-	data := os.Getenv("TF_DATA_DIR")
-	if data == "" {
-		data = ".terraform"
-	}
-	text, err := os.ReadFile(filepath.Join(absolute(data), "terraform.tfstate"))
-	if err != nil {
+	backend, err := readBackend(dir)
+	if err != nil || backend.Type == "" {
 		return inCache
 	}
-	var saved struct {
-		Backend struct {
-			Type   string
-			Config json.RawMessage
-		}
-	}
-	if err := json.Unmarshal(text, &saved); err != nil || saved.Backend.Type == "" {
-		return inCache
-	}
-	switch saved.Backend.Type {
+	switch backend.Type {
 	case "inmem":
 		return inCache
 	case "local":
@@ -309,13 +516,13 @@ func checkStateLocation(dir string) error {
 		Path      string
 		Workspace string `json:"workspace_dir"`
 	}
-	if err := json.Unmarshal(saved.Backend.Config, &config); err != nil {
+	if err := json.Unmarshal(backend.Config, &config); err != nil {
 		return inCache
 	}
 	// A hook can select a workspace too, and then OpenTofu keeps its name in this file.
 	workspace := os.Getenv("TF_WORKSPACE")
 	if workspace == "" {
-		text, err := os.ReadFile(filepath.Join(absolute(data), "environment"))
+		text, err := os.ReadFile(filepath.Join(dataDir(dir), "environment"))
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return inCache
 		}
@@ -330,6 +537,33 @@ func checkStateLocation(dir string) error {
 		return inCache
 	}
 	return nil
+}
+
+// backend is what OpenTofu saved about the place where a unit's state is stored.
+type backend struct {
+	Type   string
+	Config json.RawMessage
+}
+
+func readBackend(dir string) (backend, error) {
+	var saved struct{ Backend backend }
+	text, err := os.ReadFile(filepath.Join(dataDir(dir), "terraform.tfstate"))
+	if err == nil {
+		err = json.Unmarshal(text, &saved)
+	}
+	return saved.Backend, err
+}
+
+// dataDir returns the directory in which OpenTofu keeps what it needs to run in dir.
+func dataDir(dir string) string {
+	data := os.Getenv("TF_DATA_DIR")
+	if data == "" {
+		data = ".terraform"
+	}
+	if filepath.IsAbs(data) {
+		return data
+	}
+	return filepath.Join(dir, data)
 }
 
 func inCacheDir(path string) bool {

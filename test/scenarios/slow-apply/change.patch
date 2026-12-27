@@ -11,10 +11,10 @@ index 03fd757..d99d72f 100644
 +  type = string
 +}
 +
-+# Creates the file when it starts, so a test knows when to interrupt it.
++# Creates the file when it starts, so a test knows when to interrupt it. It never ends by itself.
 +resource "terraform_data" "slow" {
 +  provisioner "local-exec" {
-+    command = "touch '${var.started_file}' && sleep 60"
++    command = "touch '${var.started_file}' && while :; do sleep 0.1; done"
 +  }
 +}
 diff --git a/infrastructure/database/terragrunt.hcl b/infrastructure/database/terragrunt.hcl

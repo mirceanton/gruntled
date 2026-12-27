@@ -83,9 +83,9 @@ func (s *server) metrics() ([]byte, error) {
 			sample(&last, "gruntled_last_run_timestamp_seconds", unix(at), "kind", string(of.kind),
 				"result", strings.ReplaceAll(strings.ToLower(string(outcome)), " ", "_"))
 		}
-		// A run that was cut short says nothing about units.
+		// A run that was cut short or never started says nothing about units.
 		newest := slices.IndexFunc(runs, func(run store.Digest) bool {
-			return !slices.Contains([]store.Outcome{store.IsRunning, store.WasInterrupted, store.NotFinished}, run.Outcome)
+			return !slices.Contains([]store.Outcome{store.IsRunning, store.WasInterrupted, store.NotFinished, store.WasBlocked}, run.Outcome)
 		})
 		if newest < 0 {
 			continue

@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+
+	"github.com/mirceanton/gruntled/internal/block"
 )
 
 // maxLog is how many bytes of the log of a plan or drift check are kept. Tests lower it.
@@ -16,11 +18,14 @@ type shortLog struct {
 	start, end []byte
 	// written counts everything that didn't fit into start.
 	written int64
+	// lost searches everything, because a text that says that a state is lost can be in the part that is cut.
+	lost block.LostFinder
 }
 
 func (l *shortLog) Write(data []byte) (int, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	_, _ = l.lost.Write(data)
 	size, half := len(data), maxLog/2
 	first := min(size, half-len(l.start))
 	l.start = append(l.start, data[:first]...)

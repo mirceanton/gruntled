@@ -349,7 +349,7 @@ func TestSyntaxError(t *testing.T) {
 	}
 }
 
-// Without a log there is nothing to point to.
+// Only the private log says where scratch is.
 func TestUnusableScratch(t *testing.T) {
 	t.Parallel()
 	run := newPlan(t, t.TempDir())
@@ -361,11 +361,14 @@ func TestUnusableScratch(t *testing.T) {
 	if exit := run.run(t); exit != 1 {
 		t.Errorf("exit code %d, want 1", exit)
 	}
-	if got := run.stderr.String(); !strings.Contains(got, "not a directory") || strings.Contains(got, "log") {
+	if got := run.stderr.String(); got != "gruntled: GRUNTLED_SCRATCH_DIR can't be used: not a directory (details are in the private log of run "+filepath.Base(run.dir(t))+")\n" {
 		t.Errorf("got %q", got)
 	}
-	if got := run.files(t); !slices.Equal(got, []string{"run.json"}) || run.status(t) != "failed" {
+	if got := run.files(t); !slices.Equal(got, []string{"private/log.txt", "run.json"}) || run.status(t) != "failed" {
 		t.Errorf("got files %q and status %q", got, run.status(t))
+	}
+	if log := readFile(t, filepath.Join(run.dir(t), "private/log.txt")); !strings.Contains(log, file) {
+		t.Errorf("the log doesn't name the directory:\n%s", log)
 	}
 }
 
@@ -472,7 +475,7 @@ func TestInterruptedWhileReadingResults(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 			run := newPlan(t, appliedProject(t))
-			run.cmd.Env = append(run.cmd.Env, replaceCommand(t, test.tool, test.when, "touch $(echo "+run.scratch+"/*/json)/started; exec sleep 60"))
+			run.cmd.Env = append(run.cmd.Env, replaceCommand(t, test.tool, test.when, "touch $(echo "+run.scratch+"/*/json)/started; exec sleep 600"))
 			interrupt(t, run, syscall.SIGTERM, "json/started")
 		})
 	}
@@ -495,15 +498,12 @@ func TestInterruptedWhileIgnoringSignals(t *testing.T) {
 // interrupt starts a plan, sends it a signal twice once file is in its scratch directory, and checks what is left.
 func interrupt(t *testing.T, run *planRun, signal syscall.Signal, file string) {
 	t.Helper()
-	if err := run.cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	for deadline := time.Now().Add(time.Minute); ; time.Sleep(20 * time.Millisecond) {
+	run.start(t)
+	for deadline := time.Now().Add(patience); ; time.Sleep(20 * time.Millisecond) {
 		if found, _ := filepath.Glob(filepath.Join(run.scratch, "*", file)); len(found) > 0 {
 			break
 		}
 		if time.Now().After(deadline) {
-			_ = run.cmd.Process.Kill()
 			t.Fatalf("%s didn't appear", file)
 		}
 	}

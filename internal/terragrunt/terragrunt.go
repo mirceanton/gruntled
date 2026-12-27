@@ -40,6 +40,8 @@ type Unit struct {
 	Applied Result
 	// Lock is set if the unit wasn't applied because someone else holds the lock of its state.
 	Lock *Lock
+	// Unsaved is true if the state of the unit wasn't saved after an apply, or may not have been.
+	Unsaved bool
 }
 
 // Versions holds the versions of the tools used.
@@ -118,6 +120,10 @@ func ToolVersions(ctx context.Context, dir string, env []string, log io.Writer) 
 	return Versions{Terragrunt: terragrunt, OpenTofu: tofu}, errors.Join(terragruntErr, tofuErr)
 }
 
+// ErrUnsavedByHook means that a plan left a state that couldn't be saved, or may have. A plan saves none itself, but a hook in it can
+// apply something. If the state is in the downloads, they stay.
+var ErrUnsavedByHook = errors.New("a hook may have left a state that couldn't be saved")
+
 // PlanAll plans every unit under dir and returns them sorted by name. A unit that fails to plan is not an error.
 //
 // It leaves saved plans and plan JSON in scratch. Plan JSON holds sensitive values in plain text, so the caller must
@@ -132,7 +138,9 @@ func PlanAll(ctx context.Context, dir string, env []string, scratch string, miss
 	}
 	tofu, err := createStandIn(scratch)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrStandIn, err)
+		// It names files in scratch.
+		fmt.Fprintln(log, err)
+		return nil, ErrStandIn
 	}
 	downloads, err := createDownloadDir(dir, "gruntled-")
 	if err != nil {
@@ -140,6 +148,11 @@ func PlanAll(ctx context.Context, dir string, env []string, scratch string, miss
 		return nil, errors.New("can't create a directory for downloads in the working directory")
 	}
 	defer func() {
+		if files, searchErr := UnsavedState(downloads); len(files) > 0 || searchErr != nil {
+			fmt.Fprintln(log, "A state couldn't be saved, or the search for it failed:", files, searchErr)
+			err = errors.Join(err, ErrUnsavedByHook)
+			return
+		}
 		if removeErr := removeDownloadDir(downloads); removeErr != nil {
 			fmt.Fprintln(log, removeErr)
 			err = errors.Join(err, errors.New("can't delete the downloaded sources in the working directory"))
@@ -289,8 +302,11 @@ func createDownloadDir(dir, prefix string) (string, error) {
 func removeDownloadDir(path string) error {
 	// It must go after a cancelled run too.
 	err := disk.RemoveAll(context.Background(), path, nil)
-	// This fails if the directory wasn't there only for gruntled.
-	_ = os.Remove(filepath.Dir(path))
+	// This fails if the directory wasn't there only for gruntled. A link to another place never was.
+	parent := filepath.Dir(path)
+	if info, statErr := os.Lstat(parent); statErr == nil && info.IsDir() {
+		_ = os.Remove(parent)
+	}
 	return err
 }
 

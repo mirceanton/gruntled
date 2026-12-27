@@ -125,8 +125,8 @@ esac
 		t.Fatal(err)
 	}
 	// Nobody knows which unit the state belongs to, so it is the run's problem.
-	if err == nil || !strings.Contains(err.Error(), "a state couldn't be saved") || len(outcome.Unsaved) != 1 {
-		t.Errorf("got error %v and unsaved states %q", err, outcome.Unsaved)
+	if err == nil || !strings.Contains(err.Error(), "a state couldn't be saved") || len(outcome.Unsaved.Files) != 1 {
+		t.Errorf("got error %v and unsaved states %q", err, outcome.Unsaved.Files)
 	}
 	if outcome.Status != store.Failed || len(outcome.Units) != 1 {
 		t.Errorf("got status %s and units %v, want one unit that failed", outcome.Status, outcome.Units)
@@ -247,6 +247,38 @@ esac
 	summary, err := os.ReadFile(filepath.Join(outcome.Dir, "summary.json"))
 	if err != nil || !strings.Contains(string(summary), `"result": "complete"`) {
 		t.Errorf("got summary %s and error %v", summary, err)
+	}
+}
+
+// These errors are printed in public, so they name the setting instead of its path.
+func TestUnusableDirectories(t *testing.T) {
+	for _, setting := range []string{resultsSetting, scratchSetting} {
+		for _, kind := range []result.Kind{result.KindPlan, result.KindApply} {
+			p := newProject(t, succeed)
+			private := filepath.Join(t.TempDir(), "private")
+			if err := os.WriteFile(private, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if setting == resultsSetting {
+				p.config.Results = filepath.Join(private, "results")
+			} else {
+				p.config.Scratch = filepath.Join(private, "scratch")
+			}
+			_, err := Execute(t.Context(), p.config, kind)
+			if err == nil || !strings.HasPrefix(err.Error(), setting+" can't be used: not a directory") || strings.Contains(err.Error(), private) {
+				t.Errorf("%s: got error %v", setting, err)
+			}
+			if setting == resultsSetting {
+				continue
+			}
+			logs, err := filepath.Glob(filepath.Join(p.config.Results, "runs", "*", "private", "log.txt"))
+			if err != nil || len(logs) != 1 {
+				t.Fatalf("got logs %q and error %v", logs, err)
+			}
+			if text, err := os.ReadFile(logs[0]); err != nil || !strings.Contains(string(text), private) {
+				t.Errorf("the private log doesn't name the directory: %v\n%s", err, text)
+			}
+		}
 	}
 }
 

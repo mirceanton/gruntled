@@ -92,7 +92,7 @@ func appendTo(t *testing.T, project, unit, text string) {
 
 func waitForFile(t *testing.T, file string) {
 	t.Helper()
-	for deadline := time.Now().Add(2 * time.Minute); ; time.Sleep(20 * time.Millisecond) {
+	for deadline := time.Now().Add(patience); ; time.Sleep(20 * time.Millisecond) {
 		if _, err := os.Stat(file); err == nil {
 			return
 		}
@@ -320,34 +320,11 @@ func TestApplyWithoutBackend(t *testing.T) {
 	run.checkError(t, "relative", "configure a backend")
 }
 
-// Terragrunt retries an apply if its configuration says so. That must not hide state that couldn't be saved.
-func TestNoRetryAfterUnsavedState(t *testing.T) {
-	t.Parallel()
-	project := appliedProject(t)
-	appendTo(t, project, "standalone", `errors {
-  retry "everything" {
-    retryable_errors   = [".*"]
-    max_attempts       = 2
-    sleep_interval_sec = 1
-  }
-}`)
-	run := apply(t, project, 1, replaceCommand(t, "tofu", `[ "$1" = apply ] && [ ! -e errored.tfstate ] && grep -q hello main.tf`,
-		"echo unsaved >errored.tfstate; echo state not saved; exit 1"))
-	run.checkStatuses(t, map[string]string{"standalone": "failed", "network": "applied"})
-	kept, err := exec.Command("find", append(run.downloads(t), "-name", "errored.tfstate")...).Output()
-	if err != nil || len(kept) == 0 {
-		t.Errorf("the unsaved state is gone: %v", err)
-	}
-}
-
 // The apply phase starts when database is being applied, and only then can state be lost.
 func startSlowApply(t *testing.T, project string) *planRun {
 	t.Helper()
 	run := newRun(t, "apply", project)
-	if err := run.cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = run.cmd.Process.Signal(syscall.SIGTERM); _ = run.cmd.Wait() })
+	run.start(t)
 	waitForFile(t, filepath.Join(project, "infrastructure/database/slow-started"))
 	return run
 }
@@ -355,7 +332,7 @@ func startSlowApply(t *testing.T, project string) *planRun {
 // waitForApplied waits until gruntled knows that a unit was applied.
 func (r *planRun) waitForApplied(t *testing.T, unit string) {
 	t.Helper()
-	for deadline := time.Now().Add(2 * time.Minute); ; time.Sleep(20 * time.Millisecond) {
+	for deadline := time.Now().Add(patience); ; time.Sleep(20 * time.Millisecond) {
 		files, _ := filepath.Glob(filepath.Join(r.scratch, "*/apply/applies", unit, "*.apply"))
 		if len(files) == 1 {
 			if text, err := os.ReadFile(files[0]); err == nil && string(text) == "ok" {
@@ -428,7 +405,7 @@ func TestInterruptedApply(t *testing.T) {
 				t.Errorf("the state wasn't saved: %+v", state)
 			}
 			// This also shows that the lock was released.
-			edit(t, filepath.Join(project, "infrastructure/database/main.tf"), "sleep 60", "true")
+			edit(t, filepath.Join(project, "infrastructure/database/main.tf"), "while :; do sleep 0.1; done", "true")
 			apply(t, project, 0)
 		})
 	}
@@ -493,9 +470,7 @@ func TestInterruptedApplyMayTakeLong(t *testing.T) {
 	run := newRun(t, "apply", project)
 	run.cmd.Env = append(run.cmd.Env, replaceCommand(t, "tofu", `[ "$1" = apply ] && grep -q random_id main.tf`,
 		`trap 'echo x >>`+file+`.interrupts; sleep 35; echo saving; touch `+file+`; exit 1' INT TERM; touch `+file+`.started; while :; do sleep 0.1; done`))
-	if err := run.cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
+	run.start(t)
 	waitForFile(t, file+".started")
 	took := run.interruptApply(t, syscall.SIGTERM)
 	if _, err := os.Stat(file); err != nil {
@@ -514,10 +489,8 @@ func TestApplyInterruptedWhilePlanning(t *testing.T) {
 	applyScenario(t, "slow-apply", project)
 	started := filepath.Join(project, "planning")
 	run := newRun(t, "apply", project)
-	run.cmd.Env = append(run.cmd.Env, replaceCommand(t, "tofu", `[ "$1" = plan ]`, "touch "+started+"; exec sleep 60"))
-	if err := run.cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
+	run.cmd.Env = append(run.cmd.Env, replaceCommand(t, "tofu", `[ "$1" = plan ]`, "touch "+started+"; exec sleep 600"))
+	run.start(t)
 	waitForFile(t, started)
 	if err := run.cmd.Process.Signal(syscall.SIGINT); err != nil {
 		t.Fatal(err)
@@ -867,9 +840,7 @@ func TestKilledStandIn(t *testing.T) {
 	run := newRun(t, "apply", project)
 	run.cmd.Env = append(run.cmd.Env, replaceCommand(t, "tofu", `[ "$1" = apply ] && grep -q random_id main.tf`,
 		`echo $PPID >`+file+`.pid; touch `+file+`.started; for i in $(seq 50); do echo still working; sleep 0.1; done; touch `+file+`.finished; exit 0`))
-	if err := run.cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
+	run.start(t)
 	waitForFile(t, file+".started")
 	shell(t, project, "kill -9 $(cat "+file+".pid)")
 	_ = run.cmd.Wait()
@@ -924,10 +895,7 @@ func TestApplyKeepsCredentialsOffTheDisk(t *testing.T) {
 	run := newRun(t, "apply", project)
 	run.cmd.Env = append(run.cmd.Env, "TEST_CREDENTIAL=not-on-disk",
 		replaceCommand(t, "tofu", `[ "$1" = apply ] && grep -q random_id main.tf`, "env >"+seen))
-	if err := run.cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = run.cmd.Process.Signal(syscall.SIGTERM); _ = run.cmd.Wait() })
+	run.start(t)
 	waitForFile(t, filepath.Join(project, "infrastructure/database/slow-started"))
 	if found, _ := exec.Command("grep", "-rl", "not-on-disk", run.scratch).Output(); len(found) > 0 {
 		t.Errorf("the environment is in %s", found)

@@ -14,5 +14,5 @@ start_rustfs &
 docker build --quiet --tag "${prefix}level2" --target level2 "$root" >/dev/null
 wait $!
 
-docker run --init --name "${prefix}level2" --network "${prefix}network" "${s3_credentials[@]}" \
+docker run --init --name "${prefix}level2" --network "${prefix}network" --tmpfs /small:size=64m "${s3_credentials[@]}" \
   "${prefix}level2" -test.v "$@"

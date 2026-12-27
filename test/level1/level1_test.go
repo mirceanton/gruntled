@@ -7,6 +7,7 @@ package level1
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,7 +18,9 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 // base is a copy of the project that has been applied.
@@ -490,12 +493,35 @@ func newPlan(t *testing.T, project string, args ...string) *planRun {
 func newRun(t *testing.T, command, project string, args ...string) *planRun {
 	t.Helper()
 	run := &planRun{results: t.TempDir(), scratch: t.TempDir(), oldDownloads: listDownloads(t, project)}
-	run.cmd = exec.Command("gruntled", append([]string{command}, args...)...)
+	// Something that waits forever must fail the test instead of hanging it.
+	limited, stop := context.WithTimeout(context.Background(), patience)
+	t.Cleanup(stop)
+	run.cmd = exec.CommandContext(limited, "gruntled", append([]string{command}, args...)...)
+	run.cmd.WaitDelay = time.Minute
 	run.cmd.Dir = project
-	// CI is unset, because safe output must not depend on it.
-	run.cmd.Env = append(os.Environ(), "CI=", "GRUNTLED_RESULTS_DIR="+run.results, "GRUNTLED_SCRATCH_DIR="+run.scratch)
+	// CI is unset, because safe output must not depend on it. Tests of retries allow more attempts.
+	run.cmd.Env = append(os.Environ(), "CI=", "GRUNTLED_RETRY_MAX_ATTEMPTS=1", "GRUNTLED_RESULTS_DIR="+run.results, "GRUNTLED_SCRATCH_DIR="+run.scratch)
 	run.cmd.Stdout, run.cmd.Stderr = &run.stdout, &run.stderr
 	return run
+}
+
+// patience is how long a test waits for something that must happen. It only matters if that doesn't happen, so it is long
+// enough for a busy machine.
+const patience = 15 * time.Minute
+
+// start starts gruntled for a test that does something in the meantime. If the test fails before the end of the run, that is
+// stopped, because it would still write to directories that the test deletes.
+func (r *planRun) start(t *testing.T) {
+	t.Helper()
+	if err := r.cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if r.cmd.ProcessState == nil {
+			_ = r.cmd.Process.Signal(syscall.SIGTERM)
+			_ = r.cmd.Wait()
+		}
+	})
 }
 
 func (r *planRun) run(t *testing.T) (exit int) {

@@ -9,11 +9,15 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/mirceanton/gruntled/internal/block"
+	"github.com/mirceanton/gruntled/internal/disk"
 )
 
 func TestCheckApplyArguments(t *testing.T) {
@@ -215,7 +219,7 @@ func TestApplyErrorsArePrivate(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = log.Close() }()
-	applied, err := ApplyAll(t.Context(), t.TempDir(), nil, scratch, nil, []Unit{{Name: "a"}}, log)
+	applied, err := ApplyAll(t.Context(), t.TempDir(), nil, scratch, Blocks{State: t.TempDir()}, nil, []Unit{{Name: "a"}}, log)
 	if err == nil || strings.Contains(err.Error(), "private-scratch") || applied.Started {
 		t.Errorf("got error %v and %+v", err, applied)
 	}
@@ -250,8 +254,8 @@ func TestMayUseMocks(t *testing.T) {
 }
 
 // The search must not end at a link or at a directory that can't be read, because it would miss state that is about to be
-// deleted. The downloads of other runs aren't its business.
-func TestFindUnsavedState(t *testing.T) {
+// deleted. The downloads of other runs count too, because gruntled could have been killed right after them.
+func TestUnsavedState(t *testing.T) {
 	dir := t.TempDir()
 	unreadable := filepath.Join(dir, "a")
 	downloads := filepath.Join(cacheDir, "gruntled-apply-1")
@@ -268,17 +272,134 @@ func TestFindUnsavedState(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(unreadable, 0o700) })
-	files, err := findUnsavedState(link, filepath.Join(link, downloads))
+	files, err := UnsavedState(link)
 	if err == nil && os.Getuid() != 0 {
 		t.Error("got no error about the directory that can't be read")
 	}
-	for _, name := range []string{"b", downloads} {
+	for _, name := range []string{"b", downloads, filepath.Join(cacheDir, "gruntled-apply-2")} {
 		if want := filepath.Join(realPath(dir), name, unsavedState); !slices.Contains(files, want) {
 			t.Errorf("%s is missing from %q", want, files)
 		}
 	}
-	if slices.ContainsFunc(files, func(file string) bool { return strings.Contains(file, "gruntled-apply-2") }) {
-		t.Errorf("got a file of another run: %q", files)
+	if _, err := UnsavedState(filepath.Join(dir, "missing")); err == nil {
+		t.Error("got no error about a missing directory")
+	}
+}
+
+// Terragrunt's cache can be a link to another volume. The state in it counts, and the link isn't gruntled's to delete.
+func TestLinkedCache(t *testing.T) {
+	dir, elsewhere := t.TempDir(), t.TempDir()
+	link := filepath.Join(dir, cacheDir)
+	if err := os.Symlink(elsewhere, link); err != nil {
+		t.Fatal(err)
+	}
+	// This must not go on forever.
+	if err := os.Symlink(dir, filepath.Join(elsewhere, cacheDir)); err != nil {
+		t.Fatal(err)
+	}
+	downloads, err := createDownloadDir(dir, "gruntled-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(downloads, unsavedState), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if files, err := UnsavedState(dir); err != nil || len(files) != 1 {
+		t.Errorf("got files %q and error %v, want one", files, err)
+	}
+	if err := errors.Join(removeDownloadDir(downloads), os.Remove(filepath.Join(elsewhere, cacheDir))); err != nil {
+		t.Error(err)
+	}
+	if downloads, err = createDownloadDir(dir, "gruntled-"); err != nil {
+		t.Fatal(err)
+	}
+	if err := removeDownloadDir(downloads); err != nil {
+		t.Error(err)
+	}
+	if _, err := os.Lstat(link); err != nil {
+		t.Errorf("the link is gone: %v", err)
+	}
+}
+
+// On a full disk, OpenTofu leaves an empty file or a part of one behind, and prints the state.
+func TestWhereStateIs(t *testing.T) {
+	file := filepath.Join(t.TempDir(), unsavedState)
+	for text, inFile := range map[string]bool{
+		`{"version": 4, "serial": 1}`: true, `{"encrypted_data": "abc"}`: true,
+		"": false, "{}": false, `{"version": 4, "ser`: false,
+	} {
+		if err := os.WriteFile(file, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got := whereStateIs(file); !strings.Contains(got, file) || strings.Contains(got, "in the log") == inFile {
+			t.Errorf("%q: got %q", text, got)
+		}
+	}
+}
+
+// These are the last checks before OpenTofu changes anything.
+func TestMayStart(t *testing.T) {
+	free := disk.Free
+	t.Cleanup(func() { disk.Free = free })
+	disk.Free = func(string) (uint64, error) { return reserve, nil }
+	never := func() bool { return false }
+	unit := block.Block{RunID: "b", Unit: "dns", Dir: "/repo"}
+	setUp := func(t *testing.T) applyContext {
+		return applyContext{Dir: t.TempDir(), Blocks: Blocks{State: t.TempDir(), RunID: "b"}}
+	}
+	check := func(t *testing.T, project applyContext, about block.Block, want string) {
+		t.Helper()
+		if err := mayStart(project, about, t.TempDir(), never); want == "" && err != nil || want != "" && (err == nil || !strings.Contains(err.Error(), want)) {
+			t.Errorf("got error %v, want %q", err, want)
+		}
+	}
+
+	t.Run("nothing in the way", func(t *testing.T) { check(t, setUp(t), unit, "") })
+	t.Run("blocked", func(t *testing.T) {
+		project := setUp(t)
+		if err := block.Add(project.Blocks.State, block.Block{Dir: "/repo"}); err != nil {
+			t.Fatal(err)
+		}
+		check(t, project, unit, "may not have saved its state")
+	})
+	t.Run("unsaved state", func(t *testing.T) {
+		project := setUp(t)
+		if err := os.WriteFile(filepath.Join(project.Dir, unsavedState), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		check(t, project, unit, "couldn't save its state")
+	})
+	t.Run("too little space", func(t *testing.T) {
+		disk.Free = func(string) (uint64, error) { return reserve - 1, nil }
+		defer func() { disk.Free = func(string) (uint64, error) { return reserve, nil } }()
+		check(t, setUp(t), unit, "too little space")
+	})
+	for _, saved := range []bool{true, false} {
+		t.Run("the same unit in another run, saved: "+strconv.FormatBool(saved), func(t *testing.T) {
+			project := setUp(t)
+			other, err := block.Prepare(project.Blocks.State, block.Block{RunID: "a", Unit: "dns", Dir: t.TempDir()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := other.Start(); err != nil {
+				t.Fatal(err)
+			}
+			// Another unit can't have the same state.
+			check(t, project, block.Block{Unit: "network"}, "")
+			if err := mayStart(project, unit, t.TempDir(), func() bool { return true }); err == nil {
+				t.Error("it didn't wait")
+			}
+			finished := make(chan error, 1)
+			time.AfterFunc(50*time.Millisecond, func() { finished <- other.Finish(saved, false) })
+			want := "may not have saved its state"
+			if saved {
+				want = ""
+			}
+			check(t, project, unit, want)
+			if err := <-finished; err != nil {
+				t.Error(err)
+			}
+		})
 	}
 }
 
@@ -369,8 +490,82 @@ func TestApplyWithLargeEnvironment(t *testing.T) {
 	for _, name := range []string{"A", "B", "C", "D", "E"} {
 		env = append(env, name+"="+strings.Repeat("x", 131_060))
 	}
-	applied, err := ApplyAll(t.Context(), t.TempDir(), env, t.TempDir(), nil, []Unit{{Name: "a"}}, log)
+	applied, err := ApplyAll(t.Context(), t.TempDir(), env, t.TempDir(), Blocks{State: t.TempDir()}, nil, []Unit{{Name: "a"}}, log)
 	if applied.Started || err == nil || !strings.Contains(err.Error(), "the environment is too large") {
 		t.Errorf("got %+v and error %v", applied, err)
+	}
+}
+
+// Whatever isn't known to be fine counts as a state that may be lost.
+func TestSavedState(t *testing.T) {
+	free := disk.Free
+	t.Cleanup(func() { disk.Free = free })
+	for _, test := range []struct {
+		name, script string
+		full, want   bool
+	}{
+		{"success", "exit 0", true, true},
+		{"failure", "echo 'Error: a resource failed'; exit 1", false, true},
+		{"failure on a full disk", "exit 1", true, false},
+		{"state not saved", "echo 'Error: Failed to save state'; exit 1", false, false},
+		{"state not saved, JSON", `echo '{"@message":"Error: Failed to persist state to backend"}'; exit 1`, false, false},
+		{"interrupted twice", "echo 'Two interrupts received. Exiting immediately.'; exit 1", false, false},
+		{"crash", "exit 11", false, false},
+		{"killed", "kill -9 $$", false, false},
+	} {
+		disk.Free = func(string) (uint64, error) {
+			if test.full {
+				return 0, nil
+			}
+			return disk.Low, nil
+		}
+		file := filepath.Join(t.TempDir(), "output")
+		cmd := exec.Command("sh", "-c", test.script)
+		text, _ := cmd.Output()
+		if err := os.WriteFile(file, text, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got := savedState(cmd.ProcessState, filepath.Dir(file), file); got != test.want {
+			t.Errorf("%s: got %t", test.name, got)
+		}
+	}
+	if savedState(func() *os.ProcessState { cmd := exec.Command("false"); _ = cmd.Run(); return cmd.ProcessState }(), t.TempDir(), "missing") {
+		t.Error("it believes output that it can't read")
+	}
+}
+
+// Two applies of a unit wait for each other only if both backends lock the state. Otherwise the second plan could be outdated.
+func TestUnitOfAnotherRun(t *testing.T) {
+	for config, locks := range map[string]bool{
+		`{"type": "s3", "config": {"use_lockfile": true, "dynamodb_table": null}}`:  true,
+		`{"type": "s3", "config": {"use_lockfile": null, "dynamodb_table": "a"}}`:   true,
+		`{"type": "s3", "config": {"use_lockfile": null, "dynamodb_table": null}}`:  false,
+		`{"type": "s3", "config": {"use_lockfile": false, "dynamodb_table": null}}`: false,
+		`{"type": "local", "config": {}}`:                                           true,
+		`{"type": "http", "config": {}}`:                                            false,
+		`{}`:                                                                        false,
+	} {
+		dir, state := t.TempDir(), t.TempDir()
+		if err := errors.Join(os.Mkdir(filepath.Join(dir, ".terraform"), 0o700), os.Mkdir(filepath.Join(state, "blocked"), 0o700),
+			os.WriteFile(filepath.Join(dir, ".terraform", "terraform.tfstate"), []byte(`{"backend": `+config+`}`), 0o600)); err != nil {
+			t.Fatal(err)
+		}
+		t.Chdir(dir)
+		first, err := lockUnit(state, "dns")
+		if err != nil {
+			t.Fatal(err)
+		}
+		second, err := lockUnit(state, "dns")
+		if locks && err != nil || !locks && (err == nil || !strings.Contains(err.Error(), "another run is applying the same unit")) {
+			t.Errorf("%s: got error %v", config, err)
+		}
+		_ = second.Close()
+		_ = first.Close()
+	}
+}
+
+func TestOutputThatCannotBeRead(t *testing.T) {
+	if asks, err := asksForApproval(filepath.Join(t.TempDir(), "missing")); asks || err == nil {
+		t.Errorf("got %t and error %v", asks, err)
 	}
 }

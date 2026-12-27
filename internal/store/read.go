@@ -42,8 +42,8 @@ func (o Outcome) Successful() bool {
 	return slices.Contains([]Outcome{Planned, Applied, Clean, Drifted}, o)
 }
 
-// runBlocked is the status of an apply that didn't start. Nothing in this package saves one yet.
-const runBlocked Status = "blocked"
+// RunBlocked is the status of an apply that didn't start, because an earlier one couldn't save a state.
+const RunBlocked Status = "blocked"
 
 // SavedRun is a run as its files describe it. Everything in it except the ID is untrusted text.
 type SavedRun struct {
@@ -73,8 +73,10 @@ type SavedRun struct {
 
 	// undecided is Problem if the run may be fine although it can't be used now, or by this version.
 	undecided string
-	outcome   Outcome
-	dir       string
+	// unsaved is true if a state may not have been saved, even if there is a Problem with the rest.
+	unsaved bool
+	outcome Outcome
+	dir     string
 }
 
 // Outcome returns what may be said about the run.
@@ -287,6 +289,7 @@ func (r *SavedRun) readRecord(now time.Time) (Status, error) {
 	if err := readJSON(r.dir, "run.json", &saved); err != nil {
 		return "", err
 	}
+	r.unsaved = saved.StateUnsaved
 	if saved.Kind != result.KindPlan && saved.Kind != result.KindDrift && saved.Kind != result.KindApply {
 		return "", undecided("run.json has a kind of run that this version of gruntled doesn't know")
 	}
@@ -312,7 +315,7 @@ func (r *SavedRun) readRecord(now time.Time) (Status, error) {
 		r.outcome = DidFail
 	case Interrupted:
 		r.outcome = WasInterrupted
-	case runBlocked:
+	case RunBlocked:
 		r.outcome = WasBlocked
 	case Succeeded:
 	default:
@@ -324,7 +327,7 @@ func (r *SavedRun) readRecord(now time.Time) (Status, error) {
 	r.RemovedUnits = saved.RemovedUnits
 	switch {
 	case saved.NotPlanned == "":
-	case saved.NotPlanned != result.MergeConflict && saved.NotPlanned != result.GaveUp:
+	case !slices.Contains([]result.NotPlanned{result.MergeConflict, result.CommittedState, result.UnsavedState, result.GaveUp}, saved.NotPlanned):
 		return "", undecided("run.json has a reason for not planning that this version of gruntled doesn't know")
 	case saved.Status != Failed || r.Kind != result.KindPlan || r.PR == 0:
 		return "", errors.New("run.json contradicts itself")

@@ -33,6 +33,8 @@ type Digest struct {
 
 	// undecided says why the run may be fine although it can't be used now. It is empty for any other.
 	undecided string
+	// unsaved is true if someone may need the run to recover a state.
+	unsaved bool
 	// unended is true if the run never said how it ended, whatever Outcome makes of that.
 	unended bool
 }
@@ -146,7 +148,7 @@ func (h *History) digest(runs *Runs, id runID) (Digest, error) {
 	if err != nil {
 		return Digest{}, err
 	}
-	digest, read := Digest{ID: id.name, Outcome: run.outcome, undecided: run.undecided, unended: run.outcome == IsRunning}, now
+	digest, read := Digest{ID: id.name, Outcome: run.outcome, undecided: run.undecided, unsaved: run.unsaved, unended: run.outcome == IsRunning}, now
 	at := run.StartedAt
 	if run.EndedAt != nil {
 		// The clock may have been set back in between.

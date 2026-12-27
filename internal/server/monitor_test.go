@@ -18,6 +18,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/mirceanton/gruntled/internal/block"
 	"github.com/mirceanton/gruntled/internal/clock"
 	"github.com/mirceanton/gruntled/internal/disk"
 	"github.com/mirceanton/gruntled/internal/forge"
@@ -799,6 +800,58 @@ func TestOldRunsAreDeletedOnlyWhenPullRequestsAreKnown(t *testing.T) {
 			t.Errorf("got %v, without %s", got, closed)
 		}
 	})
+}
+
+// The server doesn't apply yet. Once it does, an apply that a block kept from starting must not hide the one before it.
+func TestBlockedAppliesInTheMetrics(t *testing.T) {
+	before := monitored
+	t.Cleanup(func() { monitored = before })
+	monitored = append(slices.Clone(monitored), monitoredKind{result.KindApply,
+		[]store.Outcome{store.Applied, store.DidFail, store.WasBlocked, store.Unknown}, []result.Status{result.Applied, result.Failed}})
+	simulate(t, func(t *testing.T, s *simulation) {
+		attempt := func(number int, status store.Status) time.Time {
+			t.Helper()
+			run, err := store.Start(s.config.run.Results, result.KindApply, "c15c54e", nil, time.Now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			run.SetAttempt(number)
+			time.Sleep(time.Duration(number) * time.Minute)
+			if status == store.Failed {
+				run.MarkUnsaved()
+				unit := []result.Unit{{Name: "secret-unit", Status: result.Failed}}
+				err = run.SaveResults(nil, result.Summarise(run.ID, result.KindApply, 0, "c15c54e", terragrunt.Versions{}, unit))
+			}
+			if err := errors.Join(err, run.Finish(status, time.Now())); err != nil {
+				t.Fatal(err)
+			}
+			return time.Now()
+		}
+		attempt(1, store.Failed)
+		failed := attempt(2, store.Failed)
+		blocked := attempt(3, store.RunBlocked)
+		last := func(outcome string) string {
+			return fmt.Sprintf(`gruntled_last_run_timestamp_seconds{kind="apply",result=%q}`, outcome)
+		}
+		s.expectSeries(t, map[string]string{
+			last("applied"): "0", last("failed"): seconds(failed), last("blocked"): seconds(blocked), last("unknown"): "0",
+			`gruntled_run_duration_seconds{kind="apply"}`: "120", `gruntled_units{kind="apply",status="failed"}`: "1",
+		})
+	})
+}
+
+// The CLI keeps its blocks in a directory with the name of the file that says that gruntled created the rest.
+func TestWorkDirectoryWithBlocks(t *testing.T) {
+	c := config{workDir: t.TempDir()}
+	if err := block.Add(filepath.Join(c.workDir, block.OwnDir), block.Block{Dir: c.workDir}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.claim(); !errors.Is(err, errForeign) {
+		t.Errorf("got error %v, want one about someone else's files", err)
+	}
+	if blocks, err := block.List(filepath.Join(c.workDir, block.OwnDir)); err != nil || len(blocks) != 1 {
+		t.Errorf("got blocks %+v and error %v", blocks, err)
+	}
 }
 
 // GitHub must not link to a run that is gone.
