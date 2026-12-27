@@ -298,6 +298,17 @@ func firstError(run *store.SavedRun) *code {
 }
 
 func (v *view) blocked(b store.Blocked) statusCard {
+	const rest = "Pull requests are still planned. Nothing will be applied until the state is recovered."
+	if len(b.Units) == 0 {
+		// It can come from a hook, also in a pull request's plan. So nobody knows which units aren't affected either.
+		card := statusCard{Tone: "bad", Icon: "octagon-x", Title: "Applies are blocked: a state may not be saved"}
+		card.Text = "It isn’t known which unit it belongs to, or since when. " + rest
+		if !b.Since.IsZero() {
+			card.Text = "Something that ran " + v.moment(b.Since).sentence() + " may have changed resources without saving their state. " +
+				"It isn’t known which unit it was. " + rest
+		}
+		return card
+	}
 	marked := make(map[string]bool)
 	var shown []string
 	for _, unit := range b.Units {
@@ -318,10 +329,9 @@ func (v *view) blocked(b store.Blocked) statusCard {
 	slices.Sort(units)
 	return statusCard{
 		Tone: "bad", Icon: "octagon-x", Title: "Applies are blocked: state wasn’t saved",
-		Text: "The apply " + v.moment(b.Since).sentence() + " changed", Code: cmp.Or(join(shown), "a unit"),
-		TextAfter: ", but its state couldn’t be written to storage. Pull requests are still planned. " +
-			"Nothing will be applied until the state is recovered.",
-		Map: newUnitMap(units, marked, "bad", "octagon-x", "state not saved", "not affected"),
+		Text: "The apply " + v.moment(b.Since).sentence() + " changed", Code: join(shown),
+		TextAfter: ", but its state couldn’t be written to storage. " + rest,
+		Map:       newUnitMap(units, marked, "bad", "octagon-x", "state not saved", "not affected"),
 	}
 }
 

@@ -19,10 +19,18 @@ import (
 // The metrics are numbers with labels from the lists in this file, and never a name, a title or a text. When
 // something isn't known, they say the worse of what it could be, or nothing.
 
-// monitored holds the kinds of run that this server does, with the outcomes that each can have. Applies and drift checks
-// belong here as soon as the server does them, see section 11 of docs/design.md.
+// monitored holds the kinds of run that every server does, with the outcomes that each can have.
 var monitored = []monitoredKind{
 	{result.KindPlan, []store.Outcome{store.Planned, store.DidFail, store.WasInterrupted, store.NotFinished, store.Unknown},
+		[]result.Status{result.NoChanges, result.Changes, result.Failed, result.Blocked, result.Unknown}},
+}
+
+// monitoredApplies holds the others, which a server does only if it applies the branch. For any other, zeros would look as if all
+// were well.
+var monitoredApplies = []monitoredKind{
+	{result.KindApply, []store.Outcome{store.Applied, store.DidFail, store.WasInterrupted, store.WasBlocked, store.NotFinished, store.Unknown},
+		[]result.Status{result.Applied, result.Failed, result.Blocked, result.Unknown}},
+	{result.KindDrift, []store.Outcome{store.Clean, store.Drifted, store.DidFail, store.WasInterrupted, store.NotFinished, store.Unknown},
 		[]result.Status{result.NoChanges, result.Changes, result.Failed, result.Blocked, result.Unknown}},
 }
 
@@ -42,7 +50,13 @@ func (s *server) metrics() ([]byte, error) {
 	var out bytes.Buffer
 	metric(&out, "gruntled_last_successful_poll_timestamp_seconds", "When GitHub last listed the pull requests, or 0 if it never did.")
 	sample(&out, "gruntled_last_successful_poll_timestamp_seconds", unix(s.monitor.lastPoll()))
-	metric(&out, "gruntled_queue_length", "Commits that wait for a plan to start. Missing until GitHub has listed the pull requests.")
+	metric(&out, "gruntled_apply_blocked", "Whether applies are blocked because a state may not be saved. Also 1 if nobody knows.")
+	blocked := 0.0
+	if s.blockedApplies() != nil {
+		blocked = 1
+	}
+	sample(&out, "gruntled_apply_blocked", blocked)
+	metric(&out, "gruntled_queue_length", "Commits that wait for a run to start. Missing until GitHub has listed the pull requests.")
 	if length, known := s.backlog.len(); known {
 		sample(&out, "gruntled_queue_length", float64(length))
 	}
@@ -57,7 +71,11 @@ func (s *server) metrics() ([]byte, error) {
 
 	var last, duration, units bytes.Buffer
 	clock := s.monitor.clock
-	for _, of := range monitored {
+	kinds := monitored
+	if s.applies != nil {
+		kinds = slices.Concat(kinds, monitoredApplies)
+	}
+	for _, of := range kinds {
 		runs, err := s.history.Of(of.kind)
 		if err != nil {
 			return nil, err

@@ -1,4 +1,4 @@
-// Package server watches a repo on GitHub and plans its pull requests.
+// Package server watches a repo on GitHub, plans its pull requests and applies its main branch.
 package server
 
 import (
@@ -35,6 +35,8 @@ type server struct {
 	queue  *queue.Queue
 	// answers remembers which answers were posted, as far as no run does.
 	answers *answers
+	// applies remembers what was applied. It is nil if the server doesn't apply anything.
+	applies *applies
 	// compares holds the commits that were compared while the server can't plan anything, because that is worth doing only
 	// once.
 	compares *retries
@@ -78,13 +80,15 @@ const (
 	commentPart part = "comment"
 )
 
-// posting is a part of a pull request's answer that has to be posted.
+// posting is a part of a pull request's answer that has to be posted, or the check of an apply.
 type posting struct {
 	pr   pullRequest
 	part part
+	// apply is nil for a pull request.
+	apply *store.Run
 }
 
-// Run plans pull requests until ctx is cancelled. Its configuration comes from the environment. What it writes to log
+// Run plans pull requests, and applies the branch if that is turned on, until ctx is cancelled. Its configuration comes from the environment. What it writes to log
 // can be public, so for an error that is only the reason, and the details go to a file in the work directory.
 //
 // These go on at once, so that none has to wait for another: polling, which can cancel a plan that is outdated at any time, the
@@ -111,6 +115,9 @@ func Run(ctx context.Context, log io.Writer) error {
 	}
 	s := newServer(config, forge.NewGitHub(config.github), slog.New(slog.NewTextHandler(log, nil)))
 	s.log.Info("watching pull requests", "repo", config.github.Repo, "branch", config.branch, "interval", config.pollInterval)
+	if config.applyOnPush {
+		s.log.Warn("applying on push is on. The server can't yet finish an apply before it stops, or recover from a crash during one")
+	}
 	stopServing := s.serve(listener)
 	defer stopServing()
 	s.run(ctx)
@@ -127,6 +134,9 @@ func newServer(config config, github forge.Forge, log *slog.Logger) *server {
 		wake:     make(chan struct{}, 1), unposted: make(chan []posting, 1),
 		polled: make(chan store.OpenPullRequests, 1), monitor: newMonitor(config.pollInterval, config.run.Results, clock),
 		history: store.NewHistory(config.run.Results, clock),
+	}
+	if config.applyOnPush {
+		s.applies = newApplies(config.stateDir, config.retry, config.pollInterval)
 	}
 	var err error
 	if s.answers, err = loadAnswers(config.stateDir, config.pollInterval); err != nil {
@@ -214,15 +224,20 @@ func (s *server) poll(ctx context.Context) (available bool) {
 		return !errors.Is(err, forge.ErrUnavailable)
 	}
 	s.monitor.pollWorked()
+	blocked := s.blockedApplies()
+	// Plans that are older than the last apply don't count, so this comes before anything about pull requests.
+	waiting, unposted, problems := s.pollBranch(ctx, blocked != nil)
 	// This comes before the plans are queued, because they take their titles from it.
-	s.saveStatus(open)
+	s.saveStatus(open, blocked)
 	toAnswer := s.toAnswer(open)
 	isCurrent := func(commit store.PullRequest) bool {
 		return slices.ContainsFunc(toAnswer, func(pr pullRequest) bool { return pr.PullRequest == commit })
 	}
 	s.compares.keep(isCurrent)
 	for _, posts := range s.posts {
-		posts.keep(isCurrent)
+		posts.keep(func(commit store.PullRequest) bool {
+			return isCurrent(commit) || slices.ContainsFunc(unposted, func(p posting) bool { return p.pr.PullRequest == commit })
+		})
 	}
 	numbers := make(map[int]bool)
 	for _, pr := range toAnswer {
@@ -235,9 +250,6 @@ func (s *server) poll(ctx context.Context) (available bool) {
 	crashed := func(pr pullRequest) bool { return s.answers.crashed(pr.PullRequest) }
 	toAnswer = append(slices.DeleteFunc(slices.Clone(toAnswer), crashed),
 		slices.DeleteFunc(toAnswer, func(pr pullRequest) bool { return !crashed(pr) })...)
-	var unposted []posting
-	var waiting []store.PullRequest
-	var problems []problem
 	for _, pr := range toAnswer {
 		found, due, err := s.find(pr)
 		// One that was given up gets no other plan, even if that couldn't be saved yet.
@@ -251,7 +263,7 @@ func (s *server) poll(ctx context.Context) (available bool) {
 		case found != nil:
 			for _, part := range []part{checkPart, commentPart} {
 				if !s.posted(pr, found, part) && s.posts[part].due(pr.PullRequest) {
-					unposted = append(unposted, posting{pr, part})
+					unposted = append(unposted, posting{pr: pr, part: part})
 				}
 			}
 		case due:
@@ -338,12 +350,13 @@ func (s *server) skipped(pr pullRequest) result.NotPlanned {
 
 // unchanged reports whether a commit is known to change no infrastructure files.
 func (s *server) unchanged(pr store.PullRequest) bool {
-	return s.config.infraSetting != "" && s.answers.about(pr.Number).Unchanged == unchanged{pr.Head, s.config.comparison()}
+	known := s.answers.about(pr.Number).Unchanged
+	return s.config.infraSetting != "" && known.Head == pr.Head && known.Settings == s.config.comparison() && !s.applies.outdates(known.AppliedRun)
 }
 
 // saveStatus saves what a poll found, because the private UI has no access to GitHub.
-func (s *server) saveStatus(open []pullRequest) {
-	status := store.ServerStatus{Repo: s.config.github.Repo, Branch: s.config.branch, PolledAt: time.Now(),
+func (s *server) saveStatus(open []pullRequest, blocked *store.Blocked) {
+	status := store.ServerStatus{Repo: s.config.github.Repo, Branch: s.config.branch, PolledAt: time.Now(), Blocked: blocked,
 		// Rounded up, so that a short interval doesn't look like an unknown one.
 		PollInterval:  int64(math.Ceil(s.config.pollInterval.Seconds())),
 		RetainApplies: int64(math.Ceil(s.config.retention.Applies.Seconds())), RetainRuns: int64(math.Ceil(s.config.retention.Others.Seconds()))}
@@ -379,11 +392,14 @@ func (s *server) postResults(ctx context.Context) {
 			return
 		case unposted := <-s.unposted:
 			// An answer that failed before may take long to fail again, so the others go first. Anyone can open many pull
-			// requests from forks, so those go last.
+			// requests from forks, so those go last. An apply is about what has already happened, so it goes before anything new.
 			waited := func(p posting) time.Duration { return s.posts[p.part].waited(p.pr.PullRequest) }
 			isFork := func(p posting) int {
-				if p.pr.fork {
+				switch {
+				case p.pr.fork:
 					return 1
+				case p.apply != nil:
+					return -1
 				}
 				return 0
 			}
@@ -411,7 +427,7 @@ func (s *server) tryPost(ctx context.Context, next posting) bool {
 	}
 	// Posting the one before can have taken long, so the pull request may have changed since the last list. What is said
 	// about a fork stays true, and there can be many of them, so no list is spent on those.
-	if !pr.fork {
+	if !pr.fork && next.apply == nil {
 		open, err := s.list(ctx)
 		if err != nil {
 			return false
@@ -422,16 +438,21 @@ func (s *server) tryPost(ctx context.Context, next posting) bool {
 			return true
 		}
 	}
-	err := s.post(ctx, next)
+	about, err := []any{"pr", pr.Number, "commit", pr.Head}, error(nil)
+	if next.apply != nil {
+		about, err = about[2:], s.postApply(ctx, next.apply)
+	} else {
+		err = s.post(ctx, next)
+	}
 	switch {
 	case ctx.Err() != nil:
 		return false
 	case err != nil:
 		posts.postpone(pr.PullRequest)
-		s.report("could not post the "+string(next.part), err, "pr", pr.Number, "commit", pr.Head)
+		s.report("could not post the "+string(next.part), err, about...)
 		// Without a list before each one, nothing else would notice that GitHub is gone. The others come first anyway, so this
 		// holds up only other forks.
-		return !pr.fork || !errors.Is(err, forge.ErrUnavailable)
+		return !pr.fork && next.apply == nil || !errors.Is(err, forge.ErrUnavailable)
 	default:
 		posts.forget(pr.PullRequest)
 	}
@@ -482,10 +503,17 @@ func (s *server) findPlan(pr store.PullRequest) (found *answer, due bool, err er
 	switch {
 	case err != nil:
 		return nil, false, reason.Wrap("the saved runs can't be read", err)
-	case run != nil:
+	case run != nil && !s.outdated(run):
 		return &answer{run: run}, false, nil
 	}
 	return nil, s.answers.due(pr), nil
+}
+
+// outdated reports whether a plan has to be made again, because something was applied since. That isn't so for a commit that may
+// never be planned again.
+func (s *server) outdated(plan *store.Run) bool {
+	why := plan.NotPlanned()
+	return why != result.GaveUp && why != result.UnsavedState && s.applies.outdates(plan.AppliedRun())
 }
 
 // posted reports whether GitHub has a part of an answer, or doesn't need it.
@@ -565,14 +593,19 @@ func (s *server) remember(number int, change func(*record)) {
 
 // do does what the queue says is next.
 func (s *server) do(ctx context.Context, item queue.Item) {
-	switch item.Kind {
-	case queue.Plan:
+	switch {
+	case item.Kind == queue.Plan:
 		s.planCommit(ctx, item)
-		// A state that the plan left should soon be where it stays. If this fails, the next plan reports it.
-		_ = s.cleanUp(ctx)
+	case item.Kind == queue.Apply && s.applies != nil:
+		s.applyCommit(ctx, item)
+	case item.Kind == queue.Drift && s.applies != nil:
+		s.checkFirstDrift(ctx, item)
 	default:
-		s.log.Error("the server can't do this kind of work yet", "kind", int(item.Kind))
+		s.log.Error("the server can't do this kind of work", "kind", int(item.Kind))
+		return
 	}
+	// A state that a run left should soon be where it stays. If this fails, the next run reports it.
+	_ = s.cleanUp(ctx)
 }
 
 // planCommit makes one attempt to plan a pull request's commit.
@@ -637,6 +670,7 @@ func (s *server) planCommit(ctx context.Context, item queue.Item) {
 func (s *server) plan(ctx context.Context, pr store.PullRequest) error {
 	config := s.config.run
 	config.PullRequest, config.Title, config.Started = &pr, s.title(pr.Number), s.history.SetRunning
+	config.AppliedRun = s.applies.lastRun()
 	// This comes before the attempt, so that no pull request pays for what another one left.
 	err := s.cleanUp(ctx)
 	if err == nil {
@@ -835,7 +869,7 @@ func (s *server) planNothing(ctx context.Context, pr store.PullRequest) (answere
 // saveFailed saves a failed run for a commit that couldn't be planned at all. why is public, and details are private.
 func (s *server) saveFailed(pr store.PullRequest, why result.NotPlanned, details string) error {
 	config := s.config.run
-	config.PullRequest, config.Title = &pr, s.title(pr.Number)
+	config.PullRequest, config.Title, config.AppliedRun = &pr, s.title(pr.Number), s.applies.lastRun()
 	return run.Fail(context.Background(), config, result.KindPlan, why, details)
 }
 
@@ -849,7 +883,7 @@ func (s *server) compare(ctx context.Context, pr store.PullRequest) (*git.Change
 	if err != nil || changesInfrastructure(ctx, s.config.infraPaths, changes) {
 		return changes, err
 	}
-	s.remember(pr.Number, func(known *record) { known.Unchanged = unchanged{pr.Head, s.config.comparison()} })
+	s.remember(pr.Number, func(known *record) { known.Unchanged = unchanged{pr.Head, s.config.comparison(), s.applies.lastRun()} })
 	return nil, nil
 }
 

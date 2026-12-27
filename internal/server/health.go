@@ -21,9 +21,10 @@ const (
 	claimFile = ".gruntled"
 	cloneDir  = "repo.git"
 	planDir   = "plan"
+	applyDir  = "apply"
 	// problemFile holds the details of the last problem, which are private.
 	problemFile = "last-problem.txt"
-	// planFile says which pull request the plan directory is for.
+	// planFile says which pull request the plan directory is for, or driftOwner.
 	planFile = ".gruntled-plan"
 	// unsavedDir holds states that plans left behind, and asidePrefix starts the name of a checkout with a state that couldn't be
 	// moved there. They are the only ones that must not be deleted.
@@ -32,7 +33,7 @@ const (
 )
 
 // errForeign means that the work directory holds something of someone else's that gruntled would delete.
-var errForeign = errors.New("GRUNTLED_WORK_DIR already has a repo.git, plan or last-problem.txt that gruntled didn't create. " +
+var errForeign = errors.New("GRUNTLED_WORK_DIR already has a repo.git, plan, apply or last-problem.txt that gruntled didn't create. " +
 	"Use an empty directory, because gruntled deletes these")
 
 // claiming keeps a claim from taking the files of another one, which goes on at the same time, for someone else's.
@@ -53,7 +54,7 @@ func (c config) claim() error {
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	for _, name := range []string{cloneDir, planDir, problemFile} {
+	for _, name := range []string{cloneDir, planDir, applyDir, problemFile} {
 		if _, err := os.Lstat(filepath.Join(c.workDir, name)); err == nil {
 			return errForeign
 		} else if !errors.Is(err, fs.ErrNotExist) {
@@ -63,7 +64,7 @@ func (c config) claim() error {
 	return os.WriteFile(claimed, []byte("gruntled created this directory's files and deletes them when it needs to.\n"), 0o600)
 }
 
-// cleanUp deletes what earlier plans left behind, so that no pull request can use up the space of the others. Only the worker
+// cleanUp deletes what earlier runs left behind, so that no pull request can use up the space of the others. Only the worker
 // may call it, while nothing is planned. If it takes too long, the next call goes on where it stopped.
 //
 // What it doesn't delete is in section 5 of docs/design.md: the cache, saved runs, blocks and unsaved states.
@@ -81,6 +82,13 @@ func (s *server) cleanUp(ctx context.Context) error {
 		err = disk.RemoveAll(limited, s.clone(), nil)
 	}
 	err = errors.Join(err, s.cleanScratch(limited), s.deleteCheckouts(limited))
+	switch applyErr := s.deleteApply(limited); {
+	case errors.Is(applyErr, errUnsavedApply):
+		// Something killed the server before it could record this.
+		s.blockApplies(true)
+	case !errors.Is(applyErr, errApplyNeeded):
+		err = errors.Join(err, applyErr)
+	}
 	switch {
 	case err == nil:
 		s.ranOut = false
@@ -105,9 +113,11 @@ func (s *server) freeSpace(ctx context.Context, space *spaceWatch) {
 }
 
 // cleanScratch deletes what a killed server left in scratch, unless that is in memory. Others can use the same directory, so
-// it deletes only what belongs to one of this server's plans.
+// it deletes only what belongs to one of this server's runs, and nothing of an apply, whose log can have the only copy of a state.
 func (s *server) cleanScratch(ctx context.Context) error {
 	left, err := filepath.Glob(filepath.Join(s.config.run.Scratch, "*-plan-pr*"))
+	checks, _ := filepath.Glob(filepath.Join(s.config.run.Scratch, "*-drift*"))
+	left = append(left, checks...)
 	for _, dir := range left {
 		if _, statErr := os.Lstat(filepath.Join(s.config.run.Results, "runs", filepath.Base(dir), "run.json")); statErr == nil {
 			err = errors.Join(err, disk.RemoveAll(ctx, dir, nil))

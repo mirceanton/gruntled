@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/url"
 	"os"
 	"os/exec"
 	"path"
@@ -56,19 +57,19 @@ var (
 	ErrDamaged = errors.New("the clone was damaged")
 )
 
-// Fetch updates a branch of the bare repo in dir from url, and adds a commit to it. It creates the repo if needed. header
+// Fetch updates a branch of the bare repo in dir from remoteURL, and adds a commit to it. It creates the repo if needed. header
 // is sent with every HTTP request, and stays out of the repo and the process list.
 //
 // dir must be used for nothing else, because Fetch removes what a git that was killed left behind, and replaces the repo
 // if it is damaged.
-func Fetch(ctx context.Context, dir, url, header, branch, commit string) error {
-	return fetch(ctx, dir, url, header, branch, commit)
+func Fetch(ctx context.Context, dir, remoteURL, header, branch, commit string) error {
+	return fetch(ctx, dir, remoteURL, header, branch, commit)
 }
 
 // FetchBranch is Fetch for the branch alone. It succeeds only if the remote could send something just now, even if the
 // branch hasn't changed. So after a Fetch that failed, it says whether that can be because of the commit.
-func FetchBranch(ctx context.Context, dir, url, header, branch string) error {
-	if err := fetch(ctx, dir, url, header, branch); err != nil {
+func FetchBranch(ctx context.Context, dir, remoteURL, header, branch string) error {
+	if err := fetch(ctx, dir, remoteURL, header, branch); err != nil {
 		return err
 	}
 	// Nothing is downloaded for a branch that is up to date. An empty repo has to download at least one commit.
@@ -79,19 +80,19 @@ func FetchBranch(ctx context.Context, dir, url, header, branch string) error {
 	_, err := run(ctx, "", "init", "--quiet", "--bare", empty)
 	if err == nil {
 		err = remote(ctx, empty, header, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--depth=1", "--filter=tree:0",
-			url, "refs/heads/"+branch)
+			remoteURL, "refs/heads/"+branch)
 	}
 	return errors.Join(err, os.RemoveAll(empty))
 }
 
 // fetch fetches a branch, and commits if there are any.
-func fetch(ctx context.Context, dir, url, header, branch string, commits ...string) error {
+func fetch(ctx context.Context, dir, remoteURL, header, branch string, commits ...string) error {
 	if err := prepare(ctx, dir); err != nil {
 		return err
 	}
 	// Housekeeping must not go on in the background, where the next command would remove its lock files.
 	err := remote(ctx, dir, header, append([]string{"-c", "gc.autoDetach=false", "-c", "maintenance.autoDetach=false",
-		"fetch", "--quiet", "--no-tags", "--no-write-fetch-head", url,
+		"fetch", "--quiet", "--no-tags", "--no-write-fetch-head", remoteURL,
 		"+refs/heads/" + branch + ":refs/heads/" + branch}, commits...)...)
 	switch {
 	case err == nil || ctx.Err() != nil || errors.Is(err, ErrSlow):
@@ -341,6 +342,41 @@ func checkOutMerged(ctx context.Context, dir, checkout, branch, commit string) e
 		return err
 	}
 	_, err = run(ctx, dir, "worktree", "add", "--quiet", "--detach", checkout, merged)
+	return err
+}
+
+// Head returns the full hash of the newest commit of a branch in the bare repo in dir.
+func Head(ctx context.Context, dir, branch string) (string, error) {
+	return run(ctx, dir, "rev-parse", "--verify", "--quiet", "refs/heads/"+branch)
+}
+
+// CheckOut checks a commit of the bare repo in dir out in checkout, which must not exist. The result is a repo of its own, so it
+// goes on working if dir is deleted. The error is an UnusableError if the commit contains an unsaved state.
+func CheckOut(ctx context.Context, dir, checkout, commit string) error {
+	err := checkOut(ctx, dir, checkout, commit)
+	var exit *exec.ExitError
+	if err != nil && ctx.Err() == nil && errors.As(err, &exit) && !process.Killed(err) && damaged(ctx, dir) {
+		return errors.Join(fmt.Errorf("%w: %w", ErrDamaged, err), os.RemoveAll(dir))
+	}
+	return err
+}
+
+func checkOut(ctx context.Context, dir, checkout, commit string) error {
+	if err := refuseStates(ctx, dir, commit); err != nil {
+		return err
+	}
+	dir, err := filepath.Abs(dir)
+	if err != nil {
+		return err
+	}
+	if _, err := run(ctx, "", "init", "--quiet", checkout); err != nil {
+		return err
+	}
+	from := url.URL{Scheme: "file", Path: dir}
+	if _, err := run(ctx, checkout, "fetch", "--quiet", "--no-tags", "--depth=1", from.String(), commit); err != nil {
+		return err
+	}
+	_, err = run(ctx, checkout, "checkout", "--quiet", "--detach", "FETCH_HEAD")
 	return err
 }
 

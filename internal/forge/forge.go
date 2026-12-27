@@ -17,12 +17,15 @@ var ErrUnavailable = errors.New("GitHub is unavailable")
 type Forge interface {
 	// ListPullRequests returns the open pull requests.
 	ListPullRequests(ctx context.Context) ([]PullRequest, error)
+	// BranchHead returns the full hash of a branch's newest commit.
+	BranchHead(ctx context.Context, branch string) (commit string, err error)
 	// Fetch updates a branch of the bare repo in dir and adds a commit to it. It creates the repo if needed.
 	Fetch(ctx context.Context, dir, branch, commit string) error
 	// FetchBranch is Fetch without a commit. After a Fetch that failed, an error means that the commit isn't the reason.
 	FetchBranch(ctx context.Context, dir, branch string) error
 	// SetCheck posts a result on a commit, or updates it if it was posted before. A check that only says that a fork isn't
-	// planned never joins another one, which it would hide. Then posted is false.
+	// planned never joins another one, which it would hide. Then posted is false. A commit has only one check for all applies,
+	// which shows the last attempt.
 	SetCheck(ctx context.Context, commit string, summary result.PublicSummary) (posted bool, err error)
 	// UpsertComment makes the only comment on the summary's pull request show it. If nothing had to be planned, it doesn't
 	// create a comment, but still replaces the result of an earlier commit. posted is false if there is no comment.

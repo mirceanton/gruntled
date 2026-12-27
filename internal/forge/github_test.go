@@ -45,3 +45,21 @@ func TestConcurrentUseSignsInOnce(t *testing.T) {
 		t.Errorf("a refused token was used again: %v", err)
 	}
 }
+
+func TestBranchHead(t *testing.T) {
+	hub := github.Start(t, "127.0.0.1:0")
+	key := filepath.Join(t.TempDir(), "key.pem")
+	hub.NewKey(t, key)
+	hub.Push(t)
+	hub.Checkout(t, "release/v1")
+	commit := hub.Push(t)
+	g := forge.NewGitHub(forge.GitHubConfig{
+		Repo: github.Repo, APIURL: hub.URL, GitURL: hub.GitURL, AppID: github.AppID, KeyFile: key,
+	})
+	if got, err := g.BranchHead(t.Context(), "release/v1"); err != nil || got != commit {
+		t.Errorf("got %s, %v, want %s", got, err, commit)
+	}
+	if got, err := g.BranchHead(t.Context(), "missing"); err == nil || got != "" {
+		t.Errorf("got %q, %v for a branch that doesn't exist", got, err)
+	}
+}

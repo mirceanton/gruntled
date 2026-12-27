@@ -10,12 +10,15 @@ import (
 	"html"
 	"io"
 	"net/http"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -762,6 +765,154 @@ func onlyRun(t *testing.T, pr, file string) string {
 		t.Fatalf("got runs %v, want one", found)
 	}
 	return filepath.Join(found[0], file)
+}
+
+// TestApplies plays GitHub for a server that applies main. test/level3.sh runs gruntled unblock in its container.
+func TestApplies(t *testing.T) {
+	hub := serveSecrets(t)
+	target, err := url.Parse(s3Endpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var down atomic.Bool
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	storage := &http.Server{Addr: ":9100", ReadHeaderTimeout: time.Minute, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if down.Load() {
+			panic(http.ErrAbortHandler)
+		}
+		proxy.ServeHTTP(w, r)
+	})}
+	go func() { _ = storage.ListenAndServe() }()
+	t.Cleanup(func() { _ = storage.Close() })
+	signal := func(name string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join("/data", name), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	expect := func(commit, conclusion, title string, texts ...string) {
+		t.Helper()
+		waitFor(t, title+" on "+commit, func() bool { checks := hub.Checks(commit); return len(checks) == 1 && checks[0].Output.Title == title })
+		check := hub.Checks(commit)[0]
+		if check.Name != "gruntled apply" || check.Conclusion != conclusion {
+			t.Errorf("got %+v", check)
+		}
+		for _, text := range texts {
+			if !strings.Contains(check.Output.Summary, text) {
+				t.Errorf("%q is missing from:\n%s", text, check.Output.Summary)
+			}
+		}
+	}
+
+	t.Log("a first start")
+	waitFor(t, "the server", func() bool {
+		response, err := http.Get("http://runner:8081/metrics")
+		if err == nil {
+			_ = response.Body.Close()
+		}
+		return err == nil
+	})
+	waitFor(t, "a clean drift check", func() bool {
+		return strings.Contains(metrics(t, "runner"), `gruntled_units{kind="drift",status="no_changes"} 7`)
+	})
+	if found := runs(t, "apply"); len(found) > 0 {
+		t.Errorf("the first start applied something: %v", found)
+	}
+	hub.Checkout(t, "waiting")
+	touch(t, hub)
+	open := hub.Push(t)
+	hub.SetPullRequest(1, open)
+	waitFor(t, "a plan", func() bool { return len(hub.Checks(open)) == 1 })
+
+	t.Log("a push to main")
+	hub.Checkout(t, "main")
+	applyScenario(t, "create", hub.Work)
+	created := hub.Push(t)
+	expect(created, "success", "Applied to 7 units", "| `database` | applied | 1 | 0 | 0 | 0 |", "6 units had no changes.")
+	if state := pullState(t, hub.Work, "database"); !strings.Contains(state, `"replica"`) {
+		t.Errorf("nothing was applied:\n%s", state)
+	}
+	waitFor(t, "a new plan of the open pull request", func() bool { return len(hub.Checks(open)) == 2 })
+	expectUI(t, public+"/", "The last apply succeeded")
+
+	t.Log("a push that changes no infrastructure")
+	if err := os.WriteFile(filepath.Join(hub.Work, "NOTES.md"), []byte("notes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	hub.Push(t)
+
+	t.Log("a state that can't be saved")
+	edit(t, filepath.Join(hub.Work, "backend.hcl"), s3Endpoint, "http://github:9100")
+	const checkout = "/data/work/apply"
+	edit(t, filepath.Join(hub.Work, "infrastructure/database/main.tf"), `resource "terraform_data" "replica" {`, `resource "terraform_data" "slow" {
+  provisioner "local-exec" {
+    command = "touch `+checkout+`/infrastructure/database/slow-started && while ! [ -e /data/finish ]; do sleep 0.1; done"
+  }
+}
+
+resource "terraform_data" "replica" {`)
+	lost := hub.Push(t)
+	waitFor(t, "the slow apply", func() bool { return exists(checkout + "/infrastructure/database/slow-started") })
+	if found := runs(t, "apply"); len(found) != 2 {
+		t.Errorf("got applies %v, want two", found)
+	}
+	down.Store(true)
+	signal("finish")
+	expect(lost, "failure", "Not every unit was applied", "| `database` | failed | 1 | 0 | 0 | 0 |")
+	down.Store(false)
+	files := recoveryFiles(t, checkout)
+	if len(files) != 1 {
+		t.Fatalf("got recovery files %q, want one", files)
+	}
+	waitFor(t, "the metric", func() bool { return strings.Contains(metrics(t, "runner"), "gruntled_apply_blocked 1\n") })
+	waitFor(t, "the card", func() bool {
+		_, page := openUI(t, http.MethodGet, public+"/")
+		return strings.Contains(page, "Applies are blocked")
+	})
+	expectUI(t, public+"/", "Applies are blocked: state wasn’t saved", "database", "How to recover")
+
+	t.Log("while applies are blocked")
+	touch(t, hub)
+	next := hub.Push(t)
+	expect(next, "failure", "Applies are blocked")
+	hub.Checkout(t, "another")
+	touch(t, hub)
+	another := hub.Push(t)
+	hub.SetPullRequest(2, another)
+	waitFor(t, "a plan", func() bool { return len(hub.Checks(another)) == 1 })
+	if !exists(files[0]) {
+		t.Fatal("the unsaved state is gone")
+	}
+
+	t.Log("the recovery")
+	signal("unrecovered")
+	recovered := t.TempDir()
+	shell(t, checkout+"/infrastructure/database", `
+		cp "$file" "$dir/terraform.tfstate"
+		(cd "$dir" && TF_WORKSPACE= tofu state pull >recovered.tfstate)
+		! TG_NO_COLOR=true terragrunt state push "$dir/recovered.tfstate" 2>"$dir/error"
+		id=$(sed -nE 's/^ *ID: +([0-9a-f-]+)$/\1/p' "$dir/error" | head -n 1)
+		terragrunt force-unlock -force "$id"
+		terragrunt state push "$dir/recovered.tfstate"
+		rm "$file"
+	`, "file="+files[0], "dir="+recovered)
+	before := pullState(t, checkout, "database")
+	signal("recovered")
+	expect(next, "success", "Applied to 7 units", "7 units had no changes.")
+	// The checkout of an apply that is resolved is deleted. Terragrunt has used this one with another address of the storage.
+	hub.Checkout(t, "main")
+	shell(t, hub.Work, "find . -name .terragrunt-cache -prune -exec rm -r {} + ; find . -name .terraform -prune -exec rm -r {} +")
+	if after := pullState(t, hub.Work, "database"); !strings.Contains(before, `"slow"`) || after != before {
+		t.Errorf("the next apply changed the recovered state, before:\n%s\nafter:\n%s", before, after)
+	}
+	waitFor(t, "the end of the block", func() bool { return strings.Contains(metrics(t, "runner"), "gruntled_apply_blocked 0\n") })
+	// One for each of the two commits that were applied, one that lost its state and one that was blocked.
+	if found := runs(t, "apply"); len(found) != 4 {
+		t.Errorf("got applies %v, want 4", found)
+	}
+	if strings.Contains(hub.Received(), marker) || strings.Contains(hub.Received(), "terraform_data") {
+		t.Error("GitHub got something private")
+	}
 }
 
 // TestAttempts plays GitHub for a server that test/level3.sh kills during each attempt to plan the first pull request. The

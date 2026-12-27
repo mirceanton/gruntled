@@ -23,6 +23,7 @@ import (
 	"github.com/mirceanton/gruntled/internal/disk"
 	"github.com/mirceanton/gruntled/internal/forge"
 	"github.com/mirceanton/gruntled/internal/result"
+	"github.com/mirceanton/gruntled/internal/run"
 	"github.com/mirceanton/gruntled/internal/store"
 	"github.com/mirceanton/gruntled/internal/terragrunt"
 )
@@ -115,13 +116,13 @@ func TestMetricsBeforeAnythingHappened(t *testing.T) {
 		s.expectSeries(t, map[string]string{
 			// Never is so long ago that alerts see it.
 			lastPoll: "0", lastRun("planned"): "0", lastRun("failed"): "0", lastRun("unknown"): "0",
-			"gruntled_queue_length": "", duration: "", units("failed"): "",
+			"gruntled_queue_length": "", "gruntled_apply_blocked": "0", duration: "", units("failed"): "",
 			`gruntled_volume_full{volume="results"}`: "0", `gruntled_volume_full{volume="work"}`: "0",
 			`gruntled_volume_full{volume="cache"}`: "0", `gruntled_volume_full{volume="scratch"}`: "0",
 		})
 		for name := range s.scrape(t) {
-			// Zeros would look as if everything were fine, although nothing does any of this yet.
-			if strings.Contains(name, "drift") || strings.Contains(name, "apply") {
+			// Zeros would look as if everything were fine, although this server does none of it.
+			if strings.Contains(name, "drift") || strings.Contains(name, `"apply"`) {
 				t.Errorf("there is a metric for a feature that doesn't exist: %s", name)
 			}
 		}
@@ -266,7 +267,7 @@ func TestCommitsThatAreDoneDoNotWait(t *testing.T) {
 		}
 		s.open[1].Base = "other"
 		unchangedPR, gaveUp, unsaved := commit(3), commit(4), commit(5)
-		s.remember(unchangedPR.Number, func(known *record) { known.Unchanged = unchanged{unchangedPR.Head, s.config.comparison()} })
+		s.remember(unchangedPR.Number, func(known *record) { known.Unchanged = unchanged{unchangedPR.Head, s.config.comparison(), ""} })
 		if err := s.giveUp(gaveUp, "test"); err != nil {
 			t.Fatal(err)
 		}
@@ -802,13 +803,10 @@ func TestOldRunsAreDeletedOnlyWhenPullRequestsAreKnown(t *testing.T) {
 	})
 }
 
-// The server doesn't apply yet. Once it does, an apply that a block kept from starting must not hide the one before it.
+// An apply that a block kept from starting must not hide the one before it.
 func TestBlockedAppliesInTheMetrics(t *testing.T) {
-	before := monitored
-	t.Cleanup(func() { monitored = before })
-	monitored = append(slices.Clone(monitored), monitoredKind{result.KindApply,
-		[]store.Outcome{store.Applied, store.DidFail, store.WasBlocked, store.Unknown}, []result.Status{result.Applied, result.Failed}})
 	simulate(t, func(t *testing.T, s *simulation) {
+		s.applies = newApplies(s.config.stateDir, run.Retry{Attempts: 1, First: time.Minute, Longest: time.Minute}, time.Minute)
 		attempt := func(number int, status store.Status) time.Time {
 			t.Helper()
 			run, err := store.Start(s.config.run.Results, result.KindApply, "c15c54e", nil, time.Now())

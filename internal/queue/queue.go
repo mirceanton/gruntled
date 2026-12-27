@@ -113,7 +113,8 @@ func (q *Queue) KeepPlans(keep func(Item) bool) {
 
 // Run does the queued work until ctx is cancelled. That also cancels what is running, and Run returns once it is gone.
 //
-// This is true for an apply too, although it should be allowed to finish. So queue no applies before issue #16 changes that.
+// This is true for an apply too, although it should be allowed to finish, which is up to issue #16. It stops without losing a state
+// if it gets the time for that.
 //
 // Call Run only once, because each call does one item at a time.
 func (q *Queue) Run(ctx context.Context) {

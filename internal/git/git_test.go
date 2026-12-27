@@ -235,6 +235,49 @@ func TestLinksThatCannotBeFollowed(t *testing.T) {
 }
 
 // A few objects describe more files than anything could hold, or targets that are long together.
+// The checkout must go on working without the clone, because someone may need it to recover a state.
+func TestCheckOutIsARepoOfItsOwn(t *testing.T) {
+	bare, _, _ := bareRepo(t)
+	dir := filepath.Join(t.TempDir(), "a clone with 100% odd#name?")
+	if err := os.Rename(bare, dir); err != nil {
+		t.Fatal(err)
+	}
+	bare = dir
+	run := func(input string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", bare, "-c", "user.name=test", "-c", "user.email=test@example.invalid"}, args...)...)
+		cmd.Stdin = strings.NewReader(input)
+		output, err := cmd.Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.TrimSpace(string(output))
+	}
+	object := run("content", "hash-object", "-w", "--stdin")
+	first := run("", "commit-tree", "-m", "first", run("100644 blob "+object+"\tfile\n", "mktree"))
+	second := run("", "commit-tree", "-p", first, "-m", "second", run("100644 blob "+object+"\terrored.tfstate\n100644 blob "+object+"\tnew\n", "mktree"))
+
+	changes, err := Compare(t.Context(), bare, first, second)
+	if want := []ChangedFile{{Path: "errored.tfstate"}, {Path: "file", Deleted: true}, {Path: "new"}}; err != nil || !slices.Equal(changes.Files, want) {
+		t.Errorf("got %+v, %v", changes, err)
+	}
+	checkout := filepath.Join(t.TempDir(), "apply")
+	var unusable *UnusableError
+	if err := CheckOut(t.Context(), bare, checkout, second); !errors.As(err, &unusable) || !unusable.State {
+		t.Errorf("got error %v for a commit with a state", err)
+	}
+	if err := CheckOut(t.Context(), bare, checkout, first); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(bare); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(checkout, "file"))
+	if err != nil || string(data) != "content" || Commit(t.Context(), checkout) != first[:7] {
+		t.Errorf("got %q, %v at commit %q", data, err, Commit(t.Context(), checkout))
+	}
+}
+
 func TestTooManyFiles(t *testing.T) {
 	old := outputLimit
 	outputLimit = 1 << 20

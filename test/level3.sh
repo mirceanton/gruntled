@@ -8,7 +8,7 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 # shellcheck source=test/common.sh
 source "$root/test/common.sh"
-remove_on_exit runner second bound-first bound-second ui level3 crashing crashes rustfs network network2 secrets secrets2 data data2 downloads killed network3 secrets3 data3 filled small network4 secrets4 data4 tight tiny network5 secrets5 data5 image
+remove_on_exit runner second bound-first bound-second ui level3 crashing crashes rustfs network network2 secrets secrets2 data data2 downloads killed network3 secrets3 data3 filled small network4 secrets4 data4 tight tiny network5 secrets5 data5 applies applying applying-ui network6 secrets6 data6 image
 
 start_rustfs &
 docker build --quiet --tag "${prefix}image" "$root" >/dev/null
@@ -212,6 +212,33 @@ docker volume create --opt type=tmpfs --opt device=tmpfs --opt o=size=64m "${pre
 start_tests tight 5 SmallVolume
 start_runner tiny 5 --memory 2g --memory-swap 2g --env GRUNTLED_POLL_INTERVAL=200ms
 expect_tests tight tiny
+
+# Applies: a first start, a push, a state that can't be saved, and everything after that until it is recovered.
+docker network create "${prefix}network6" >/dev/null
+docker network connect --alias rustfs "${prefix}network6" "${prefix}rustfs"
+start_tests applies 6 Applies
+start_runner applying 6 --memory 2g --memory-swap 2g --env GRUNTLED_APPLY_ON_PUSH=true
+docker run --detach --name "${prefix}applying-ui" --memory 512m --network "${prefix}network6" --network-alias ui --read-only --cap-drop ALL \
+  --mount "type=volume,source=${prefix}data6,target=/data/results,volume-subpath=results,readonly" \
+  --env GRUNTLED_PUBLIC_URL=https://gruntled.example.invalid "${prefix}image" ui >/dev/null
+wait_for_file applies /data/unrecovered
+if output=$(docker exec "${prefix}applying" gruntled unblock 2>&1) || [[ $output != *"there is still a file with an unsaved state"* ]]; then
+  echo "FAIL: unblock ignored the unsaved state of an apply: $output" >&2
+  exit 1
+fi
+wait_for_file applies /data/recovered
+if ! output=$(docker exec "${prefix}applying" gruntled unblock 2>&1) || [[ $output != *"Applies can start again."* ]]; then
+  echo "FAIL: unblock didn't clear the block of an apply: $output" >&2
+  exit 1
+fi
+expect_tests applies applying
+log=$(docker logs "${prefix}applying" 2>&1)
+for private in FAKE-SENSITIVE-MARKER terraform_data random_ gruntled-test-fake-secret errored.tfstate; do
+  if [[ $log == *"$private"* ]]; then
+    echo "FAIL: the log of a server that applies contains '$private'" >&2
+    exit 1
+  fi
+done
 
 # A server that is killed must not keep the next one from starting.
 docker start "${prefix}runner" >/dev/null

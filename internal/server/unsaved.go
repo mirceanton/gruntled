@@ -45,16 +45,29 @@ const (
 // rememberPlan saves whose commit is checked out next. It is only for readers and the limits, so it may fail, but it must not
 // leave the name of another pull request.
 func (s *server) rememberPlan(pr store.PullRequest) {
-	file := filepath.Join(s.config.workDir, planFile)
-	_ = os.Remove(file)
-	_ = os.WriteFile(file, []byte(strconv.Itoa(pr.Number)), 0o600)
+	s.rememberCheckout(strconv.Itoa(pr.Number))
 }
 
-// lastPlan returns the number of the pull request that the checkout is for, or 0 if nobody knows.
-func (s *server) lastPlan() int {
+// driftOwner is what a drift check has instead of the number of a pull request.
+const driftOwner = "drift"
+
+func (s *server) rememberCheckout(owner string) {
+	file := filepath.Join(s.config.workDir, planFile)
+	_ = os.Remove(file)
+	_ = os.WriteFile(file, []byte(owner), 0o600)
+}
+
+// lastPlan returns the number of the pull request that the checkout is for, or 0 if it is for none or nobody knows. owner
+// is a name for it.
+func (s *server) lastPlan() (number int, owner string) {
 	text, _ := os.ReadFile(filepath.Join(s.config.workDir, planFile))
-	number, _ := strconv.Atoi(string(text))
-	return number
+	if string(text) == driftOwner {
+		return 0, driftOwner
+	}
+	if number, _ = strconv.Atoi(string(text)); number == 0 {
+		return 0, "unknown"
+	}
+	return number, fmt.Sprintf("pr-%d", number)
 }
 
 // freeName returns a path for a checkout that is set aside.
@@ -89,10 +102,8 @@ func (s *server) deleteCheckouts(ctx context.Context) error {
 		}
 		stuck = stuck || kept.stuck
 	}
-	plan := &states{server: s, owner: "unknown"}
-	if plan.number = s.lastPlan(); plan.number != 0 {
-		plan.owner = fmt.Sprintf("pr-%d", plan.number)
-	}
+	plan := &states{server: s}
+	plan.number, plan.owner = s.lastPlan()
 	dontRepeat := func() {
 		// If the server crashed during that plan, nothing else says that it must not be repeated.
 		if pr, crashed := s.answers.crashedCommit(plan.number); crashed {

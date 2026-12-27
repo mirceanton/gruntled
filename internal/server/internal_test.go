@@ -22,7 +22,7 @@ import (
 	"github.com/mirceanton/gruntled/internal/store"
 )
 
-// Nothing queues these yet. If something did by mistake, they must not run as a plan.
+// If something queued these by mistake, they must not run as a plan. A server that doesn't apply has no use for the first two either.
 func TestUnknownKindsAreRefused(t *testing.T) {
 	for _, kind := range []queue.Kind{queue.Apply, queue.Drift, 99} {
 		var log bytes.Buffer
@@ -162,6 +162,10 @@ func (s *simulation) ListPullRequests(context.Context) ([]forge.PullRequest, err
 		}
 	}
 	return slices.Clone(s.open), nil
+}
+
+func (s *simulation) BranchHead(context.Context, string) (string, error) {
+	return "", errors.New("not in this simulation")
 }
 
 func (s *simulation) FetchBranch(context.Context, string, string) error {
@@ -387,7 +391,7 @@ func TestUnchangedDependsOnEverySetting(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := &server{config: base, answers: known}
-	s.remember(1, func(known *record) { known.Unchanged = unchanged{"a", base.comparison()} })
+	s.remember(1, func(known *record) { known.Unchanged = unchanged{"a", base.comparison(), ""} })
 	if !s.unchanged(pr) {
 		t.Error("the answer was forgotten")
 	}

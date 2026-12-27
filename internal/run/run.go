@@ -37,6 +37,11 @@ type Config struct {
 	serverWork string
 	// commit is what is checked out in Repo, or nil if that isn't known yet.
 	commit *string
+	// Commit is the full hash of what is checked out in Repo, if the caller knows it. It is for the server's runs that aren't for a
+	// pull request.
+	Commit string
+	// AppliedRun is the ID of the last successful apply. Plans record it, because the next apply makes them outdated.
+	AppliedRun string
 	// Attempt counts the attempts of an apply. 0 means the first.
 	Attempt int
 	// PullRequest is what the checkout holds, merged into the branch it targets. It is nil outside the server.
@@ -74,6 +79,8 @@ func start(ctx context.Context, config *Config, kind result.Kind) (*store.Run, e
 	if config.PullRequest != nil {
 		// The checkout is a merge that exists nowhere else, so its own commit would mean nothing to anyone.
 		commit = config.PullRequest.Head[:7]
+	} else if config.Commit != "" {
+		commit = config.Commit[:7]
 	} else if config.commit != nil {
 		commit = *config.commit
 	} else {
@@ -87,6 +94,9 @@ func start(ctx context.Context, config *Config, kind result.Kind) (*store.Run, e
 	}
 	if err == nil {
 		saved.SetRemovedUnits(config.RemovedUnits)
+		if config.Commit != "" || config.AppliedRun != "" {
+			saved.SetApplied(config.Commit, config.AppliedRun)
+		}
 		if config.Title != "" {
 			saved.SetTitle(config.Title)
 		}

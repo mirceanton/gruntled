@@ -306,6 +306,14 @@ Nothing in the UI can change anything. The pages also work without JavaScript.
   `:8081` in the image. Nothing private is served there, but there is no login either, so don't publish the port. The
   [design](docs/design.md#metrics) lists the metrics.
 - `--health-cmd "gruntled health serve"` lets Docker check it. It is healthy as long as it keeps polling, even without GitHub.
+- `GRUNTLED_APPLY_ON_PUSH=true` makes it apply when the branch changes. **Leave it off for now:** the server can't yet let an apply
+  finish before it stops, or release the locks of one that was killed.
+  - At its first start, or if its volume was lost, it applies nothing and checks for drift. From then on it applies each push that
+    changes infrastructure files, and shows the result as the check `gruntled apply` on the commit. Then it plans the open pull requests again.
+  - A failed apply is tried again, as described [above](#applying). A newer push replaces it.
+  - After a state that may not have been saved, nothing is applied until you have
+    [recovered it](#recovering-a-state) in the server's container and run `gruntled unblock` there. The commit that lost the state
+    isn't applied again, only the next one. The UI shows the block, and the metric `gruntled_apply_blocked` is 1.
 - `GRUNTLED_RETAIN_APPLIES` (`90d`) and `GRUNTLED_RETAIN_RUNS` (`30d`) say how long applies and other runs are kept. The last run of
   each kind with each result always stays, and so does that of each open pull request. So does an apply that never said how it
   ended, because someone may be running it with `gruntled apply`.

@@ -28,7 +28,7 @@ type ServerStatus struct {
 	// RetainApplies and RetainRuns are how many seconds applies and other runs are kept. They are 0 if that isn't known.
 	RetainApplies int64 `json:"retain_applies,omitempty"`
 	RetainRuns    int64 `json:"retain_runs,omitempty"`
-	// Blocked is set while applies are blocked, and NextDriftCheck while one is scheduled. The server does neither yet.
+	// Blocked is set while applies are blocked, and NextDriftCheck while one is scheduled, which the server can't do yet.
 	Blocked        *Blocked   `json:"blocked,omitempty"`
 	NextDriftCheck *time.Time `json:"next_drift_check,omitempty"`
 }

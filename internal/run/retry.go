@@ -44,8 +44,8 @@ func RetryFromEnv() (Retry, error) {
 	return retry, nil
 }
 
-// wait returns how long to wait after an attempt that failed. attempt counts from 1.
-func (r Retry) wait(attempt int) time.Duration {
+// Wait returns how long to wait after an attempt that failed. attempt counts from 1.
+func (r Retry) Wait(attempt int) time.Duration {
 	wait := min(r.First, r.Longest)
 	for ; attempt > 1 && wait < r.Longest; attempt-- {
 		if wait > r.Longest/2 {
@@ -78,8 +78,8 @@ func Apply(ctx context.Context, config Config, retry Retry, done func(Attempt)) 
 		config.Attempt = attempt.Number
 		attempt.Outcome, attempt.Err = Execute(ctx, config, result.KindApply)
 		attempt.Wait = 0
-		if attempt.Number < retry.Attempts && ctx.Err() == nil && mayBeTemporary(attempt.Outcome, attempt.Err) {
-			attempt.Wait = retry.wait(attempt.Number)
+		if attempt.Number < retry.Attempts && ctx.Err() == nil && MayBeTemporary(attempt.Outcome, attempt.Err) {
+			attempt.Wait = retry.Wait(attempt.Number)
 		}
 		done(attempt)
 		if attempt.Wait == 0 {
@@ -93,8 +93,8 @@ func Apply(ctx context.Context, config Config, retry Retry, done func(Attempt)) 
 	}
 }
 
-// mayBeTemporary reports whether an apply is worth repeating, and safe to repeat.
-func mayBeTemporary(outcome *Outcome, err error) bool {
+// MayBeTemporary reports whether an apply is worth repeating, and safe to repeat.
+func MayBeTemporary(outcome *Outcome, err error) bool {
 	switch {
 	case errors.Is(err, ErrBlocked) || errors.Is(err, terragrunt.ErrUnsavedByHook):
 		return false

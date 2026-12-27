@@ -1,6 +1,7 @@
 package run
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -8,8 +9,11 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"time"
 
 	"github.com/mirceanton/gruntled/internal/block"
+	"github.com/mirceanton/gruntled/internal/result"
+	"github.com/mirceanton/gruntled/internal/store"
 	"github.com/mirceanton/gruntled/internal/terragrunt"
 )
 
@@ -91,6 +95,46 @@ func checkBlock(config Config, dir, runID string, log io.Writer) error {
 		return errors.New("can't delete what an apply that was killed left in the state directory")
 	}
 	return nil
+}
+
+// Blocked records a run with the status blocked if an apply can't start, and reports whether it did. It neither plans nor applies
+// anything, and doesn't need Repo. After an error, nobody knows whether an apply may start.
+func Blocked(ctx context.Context, config Config) (blocked bool, err error) {
+	if free, err := mayStart(config); free || err != nil {
+		return false, err
+	}
+	saved, err := start(ctx, &config, result.KindApply)
+	if err != nil {
+		return false, err
+	}
+	var log shortLog
+	switch err := checkBlock(config, filepath.Join(config.Repo, config.WorkingDir), saved.ID, &log); {
+	case err == nil:
+		// Someone has just run gruntled unblock.
+		return false, unusable(resultsSetting, saved.Discard())
+	case !errors.Is(err, ErrBlocked):
+		return false, errors.Join(err, unusable(resultsSetting, saved.Discard()))
+	case errors.Is(err, errFoundUnsaved):
+		saved.MarkUnsaved()
+	}
+	fmt.Fprintln(&log, ErrBlocked)
+	return true, unusable(resultsSetting, errors.Join(saved.SaveLog(log.text()), saved.Finish(store.RunBlocked, time.Now())))
+}
+
+// mayStart is checkBlock for a server, without anything that needs a run.
+func mayStart(config Config) (bool, error) {
+	blocks, err := block.List(config.State)
+	if err != nil || slices.ContainsFunc(blocks, func(b block.Block) bool { return !b.Running }) {
+		return false, nil
+	}
+	files, err := terragrunt.UnsavedState(config.WorkDir)
+	if len(files) > 0 {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("GRUNTLED_WORK_DIR can't be searched for unsaved states: %w", err)
+	}
+	return true, nil
 }
 
 // addBlock keeps applies from starting until Unblock is called. dir is where Terragrunt ran. log is private.

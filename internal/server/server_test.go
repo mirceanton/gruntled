@@ -1982,6 +1982,9 @@ func TestInvalidConfiguration(t *testing.T) {
 		"GRUNTLED_RUN_TIMEOUT":    "30",
 		"GRUNTLED_BRANCH":         "not a branch",
 		"GRUNTLED_RETAIN_APPLIES": "d", "GRUNTLED_RETAIN_RUNS": "0d",
+		// Anything else could mean either.
+		"GRUNTLED_APPLY_ON_PUSH":      "yes",
+		"GRUNTLED_RETRY_MAX_ATTEMPTS": "0",
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Setenv(name, value)
