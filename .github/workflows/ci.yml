@@ -56,8 +56,8 @@ jobs:
   level3:
     name: Level 3 tests
     runs-on: ubuntu-24.04
-    # They need up to 14 minutes, and a test that waits for nothing needs 5 more until it prints why.
-    timeout-minutes: 20
+    # They need about 15 minutes, and a test that waits for nothing needs 5 more until it prints why.
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
