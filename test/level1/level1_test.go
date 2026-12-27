@@ -86,6 +86,32 @@ func TestToolVersions(t *testing.T) {
 	}
 }
 
+// 1Password's provider needs glibc, which Alpine doesn't have. Without gcompat in the image, it can't even start.
+func TestProviderForGlibc(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	config := `terraform {
+  required_providers {
+    onepassword = {
+      source  = "1Password/onepassword"
+      version = "3.5.0"
+    }
+  }
+}
+`
+	if err := os.WriteFile(filepath.Join(dir, "main.tf"), []byte(config), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, arguments := range [][]string{{"init", "-no-color"}, {"providers", "schema", "-json"}} {
+		var stderr bytes.Buffer
+		tofu := exec.Command("tofu", arguments...)
+		tofu.Dir, tofu.Stderr = dir, &stderr
+		if err := tofu.Run(); err != nil {
+			t.Fatalf("tofu %s: %v\n%s", arguments[0], err, &stderr)
+		}
+	}
+}
+
 // GRUNTLED_VERSION is the version the image was built with, if it is a release.
 func TestVersion(t *testing.T) {
 	t.Parallel()
