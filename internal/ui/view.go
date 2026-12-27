@@ -28,9 +28,11 @@ const (
 type page struct {
 	Title               string
 	RepoOwner, RepoName string
-	Nav                 []navLink
-	Now, NowTone        string
-	Body                any
+	// RepoURL is empty if the repo's name isn't one that GitHub could have.
+	RepoURL      string
+	Nav          []navLink
+	Now, NowTone string
+	Body         any
 }
 
 type navLink struct {
@@ -117,6 +119,9 @@ func (v *view) page(title, current string, body any) page {
 	if v.server != nil {
 		if owner, name, found := strings.Cut(oneLine(v.server.Repo), "/"); found {
 			p.RepoOwner, p.RepoName = owner, name
+		}
+		if store.IsRepo(v.server.Repo) {
+			p.RepoURL = "https://github.com/" + v.server.Repo
 		}
 	}
 	p.Now, p.NowTone = v.activity()
