@@ -149,13 +149,19 @@ the results. If an init container or a volume subpath is used for the mount, `/d
 The server deletes old runs after each poll, once their period in section 10 is over. The period counts from the start of the run,
 and a run is gone for readers all at once. Deleting needs no free space, so it also works on a full volume. These always stay:
 
-- The last run of each kind that is over, and a newer one that is still running.
+- The last run of each kind with each outcome, such as the last apply that failed and the last one that was applied. So the one that
+  is running stays, a damaged run never replaces a good one, and no metric about last runs changes because of a deletion.
 - For each open PR, its last run and the plan of its newest commit. Without that plan, the commit would be planned again. It is
   also the only one that can still have to be posted, so nothing unposted gets lost while its PR is open.
 - Every run of a PR while GitHub can't list the open ones. Other runs are still deleted then.
 - Every run of an open PR if one that could be the plan of its newest commit can't be read.
 
-Links are never followed out of the results directory. If `runs` itself is such a link, nothing is deleted and the log says so.
+A PR counts as closed here only once 3 lists in a row lack it, and a server that has just started waits for 3 lists too. GitHub sends
+long lists in pages, and a PR that closes between two of them can shift another one out of the list.
+
+Links are never followed out of the results directory. If `runs` itself is such a link, nothing is deleted, and the log says so after
+the first poll. Files that can't be deleted are tried again after every poll. The log names each of these problems once, and again only
+after it has changed or gone away. The same goes for a damaged plan that keeps a PR from being planned.
 The CLI never deletes finished runs.
 
 The server stops with an error if the work directory has a `repo.git`, `plan` or `last-problem.txt`, but no `.gruntled`,
@@ -871,15 +877,21 @@ The server answers `/metrics` in Prometheus' text format, and `/healthz`. All me
 The server doesn't apply or check for drift yet. So `gruntled_drift_state`, `gruntled_apply_blocked` and the kinds `apply` and `drift`
 are left out until it does, because zeros would look as if all were well.
 
-- `result` is `planned`, `failed`, `interrupted`, `not_finished` or `unknown` for a plan, as in the UI. The time is when the last
-  saved run with that result ended.
+- `result` is `planned`, `failed`, `interrupted`, `not_finished` or `unknown` for a plan. The time is when the last saved run with that
+  result ended, or started if its end isn't known.
 - Duration and units are those of the last run that is over, apart from interrupted ones. `status` is a unit status from section 6.
 - `volume` is `work`, `cache`, `scratch` or `results`. A volume counts as full below the 1 MiB from section 5, and also if it can't be asked.
-- The queue length doesn't include what is running.
+- The queue length is the number of commits that wait for a plan to start. Each counts once, also while its download is under way, while it
+  waits for another attempt, and while the server can't plan anything. It is missing until GitHub has listed the PRs. Applies and drift
+  checks have to be added to it once they exist.
 - The times and units come from the results directory, so a restart changes none of them. A time is 0 if there is none, which is long
-  enough ago to raise an alert, and never in the future.
-- If a run's files can't be used, its result is `unknown`, and the duration and units are missing instead of those of an older run.
+  enough ago to raise an alert.
+- A time that is more than 5 minutes in the future doesn't count, or an alert on its age couldn't fire until the clock gets there. The
+  last poll stays as long ago as it was if the clock is set back. A run whose own times are in the future is `unknown`, from when the server noticed it.
+- If any of a run's files can't be used, its result is `unknown`, even if it says that it failed. The duration and units are missing then,
+  instead of those of an older run. Such a run is read again after 5 minutes at the earliest, and any other only once.
   If the runs can't be read at all, `/metrics` answers 503, so the metrics disappear.
+- Requests at the same time share one answer. If that takes more than 10 seconds, for example because a volume hangs, they get 503 too.
 
 `/healthz` on the server answers 200 as long as it keeps polling, whether or not GitHub answers. It answers 503 if no poll has
 started for the longest wait between polls plus 20 minutes. GitHub being unavailable, a full volume and failed runs don't change it, because a

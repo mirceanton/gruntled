@@ -3,14 +3,17 @@ package store
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
+	"strings"
 	"time"
 
+	"github.com/mirceanton/gruntled/internal/reason"
 	"github.com/mirceanton/gruntled/internal/result"
 )
 
-// Retention says how long runs are kept after they started. A period of 0 means forever.
+// Retention says how long runs are kept after they started.
 type Retention struct{ Applies, Others time.Duration }
 
 func (r Retention) of(kind result.Kind) time.Duration {
@@ -23,82 +26,109 @@ func (r Retention) of(kind result.Kind) time.Duration {
 // OpenPullRequests is what GitHub said about open pull requests. The zero value says that nobody knows.
 type OpenPullRequests struct {
 	Known bool
-	// Commits holds the newest commit of each one, also of those that are never planned.
+	// Commits holds the newest commit of each one, also of those that are never planned. One that changed recently can be
+	// there twice.
 	Commits []PullRequest
 }
 
-// Prune deletes the runs under root whose period is over, and returns how many. Readers find a run whole or not at all.
+// Prune deletes the runs whose period is over, and returns how many. Readers find a run whole or not at all.
 //
 // These are always kept:
-//   - the last run of each kind that is over, and any newer one that is still running
+//   - the last run of each kind with each outcome. So one that is running stays, and so does everything that the UI and the
+//     metrics say about last runs.
 //   - for each open pull request, its last run and the plan of its newest commit, without which the commit would be planned
 //     again. That is also the only plan that can still have to be posted.
 //   - every run of a pull request, if nobody knows which ones are open
 //
-// It needs no free space, and never deletes anything behind a link. After an error, it still deletes what it can.
-func Prune(ctx context.Context, root string, keep Retention, open OpenPullRequests, now func() time.Time) (deleted int, err error) {
-	dir, err := os.OpenRoot(root)
+// It needs no free space, and never deletes anything behind a link. After an error, it still deletes what it can. What it
+// can't delete is an error each time.
+func (h *History) Prune(ctx context.Context, keep Retention, open OpenPullRequests) (deleted int, err error) {
+	if keep.Applies <= 0 || keep.Others <= 0 {
+		return 0, errors.New("a period is missing")
+	}
+	root, err := os.OpenRoot(h.root)
 	if errors.Is(err, fs.ErrNotExist) {
 		return 0, nil
 	}
 	if err != nil {
-		return 0, err
+		return 0, reason.Wrap("GRUNTLED_RESULTS_DIR can't be read", err)
 	}
-	defer func() { err = errors.Join(err, dir.Close()) }()
-	deleteLeftovers(dir)
-	runs, err := OpenRuns(root, now)
+	defer func() { err = errors.Join(err, root.Close()) }()
+	// This fails if it is a link out of the results directory.
+	if _, err := root.Stat("runs"); errors.Is(err, fs.ErrNotExist) {
+		return 0, nil
+	} else if err != nil {
+		return 0, reason.Wrap("runs in GRUNTLED_RESULTS_DIR can't be used, or links to another place", err)
+	}
+	var problems []error
+	if err := deleteLeftovers(root); err != nil {
+		problems = append(problems, reason.Wrap("some files in GRUNTLED_RESULTS_DIR can't be deleted", err))
+	}
+	runs, err := h.open()
 	if err != nil {
-		return 0, err
+		return 0, reason.Wrap("GRUNTLED_RESULTS_DIR can't be read", err)
 	}
-	wanted, problems := runs.wanted(open)
+	wanted, unreadable := h.wanted(runs, open)
+	problems = append(problems, unreadable...)
 	for _, id := range runs.ids {
-		period := keep.of(id.kind)
 		if ctx.Err() != nil {
 			break
 		}
-		if period <= 0 || now().Sub(id.startedAt) <= period || wanted[id.name] || id.pr != 0 && !open.Known {
+		if h.now().Sub(id.startedAt) <= keep.of(id.kind) || wanted[id.name] || id.pr != 0 && !open.Known {
 			continue
 		}
 		// A new directory would need space, so this can't do the same as Discard.
 		temporary := "runs/" + temporaryPrefix + id.name
-		if err := dir.Rename("runs/"+id.name, temporary); err != nil {
-			problems = append(problems, err)
+		err := root.Rename("runs/"+id.name, temporary)
+		if err == nil {
+			err = removeAll(root, temporary)
+		}
+		if err != nil {
+			problems = append(problems, reason.Wrap("some files in GRUNTLED_RESULTS_DIR can't be deleted", err))
 			continue
 		}
 		deleted++
-		problems = append(problems, dir.RemoveAll(temporary))
 	}
 	return deleted, errors.Join(problems...)
 }
 
 // wanted returns the IDs of the runs that must stay, however old they are.
-func (r *Runs) wanted(open OpenPullRequests) (wanted map[string]bool, problems []error) {
+func (h *History) wanted(runs *Runs, open OpenPullRequests) (wanted map[string]bool, problems []error) {
+	type group struct {
+		kind    result.Kind
+		outcome Outcome
+	}
 	wanted = make(map[string]bool)
-	over := make(map[result.Kind]bool)
-	latest := make(map[int]string)
+	found := make(map[group]bool)
 	ofPR := make(map[int][]string)
-	for _, id := range r.ids {
+	for _, id := range runs.ids {
 		if id.pr != 0 {
 			ofPR[id.pr] = append(ofPR[id.pr], id.name)
-			if latest[id.pr] == "" {
-				latest[id.pr] = id.name
-			}
 		}
-		if over[id.kind] {
+		digest, err := h.digest(runs, id)
+		if errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
-		wanted[id.name] = true
-		// One that can't be read doesn't count as the last, so an older one is kept too.
-		run, err := r.get(id)
-		over[id.kind] = err == nil && run.outcome != IsRunning
+		if err != nil {
+			wanted[id.name] = true
+			problems = append(problems, reason.Wrap("a saved run can't be read, so it isn't deleted", err))
+			continue
+		}
+		if g := (group{id.kind, digest.Outcome}); !found[g] {
+			found[g], wanted[id.name] = true, true
+		}
 	}
 	for _, pr := range open.Commits {
-		wanted[latest[pr.Number]] = true
-		plan, err := FindPlan(r.root, pr)
+		names := ofPR[pr.Number]
+		if len(names) == 0 {
+			continue
+		}
+		wanted[names[0]] = true
+		plan, err := FindPlan(h.root, pr)
 		switch {
 		case err != nil:
-			problems = append(problems, err)
-			for _, name := range ofPR[pr.Number] {
+			problems = append(problems, reason.Wrap("a saved plan is damaged, so no run of its pull request is deleted", err))
+			for _, name := range names {
 				wanted[name] = true
 			}
 		case plan != nil:
@@ -108,13 +138,46 @@ func (r *Runs) wanted(open OpenPullRequests) (wanted map[string]bool, problems [
 	return wanted, problems
 }
 
-// deleteLeftovers deletes what a killed process left behind. Another process could still use anything newer.
-func deleteLeftovers(root *os.Root) {
-	leftovers, _ := fs.Glob(root.FS(), "runs/"+temporaryPrefix+"*")
-	for _, name := range leftovers {
-		if info, err := root.Lstat(name); err == nil && time.Since(info.ModTime()) > time.Hour {
-			// The next run tries again.
-			_ = root.RemoveAll(name)
+// deleteLeftovers deletes what a killed process left behind, and what couldn't be deleted before. Another process could still
+// use anything else that is new.
+func deleteLeftovers(root *os.Root) error {
+	entries, err := fs.ReadDir(root.FS(), "runs")
+	if err != nil {
+		return err
+	}
+	var problems []error
+	for _, entry := range entries {
+		rest, temporary := strings.CutPrefix(entry.Name(), temporaryPrefix)
+		if !temporary {
+			continue
+		}
+		name := "runs/" + entry.Name()
+		// Only Prune uses IDs for these names. Its files are of no use to anyone.
+		if _, pruned := parseID(rest); !pruned {
+			if info, err := root.Lstat(name); err != nil || time.Since(info.ModTime()) <= time.Hour {
+				continue
+			}
+		}
+		if err := removeAll(root, name); err != nil {
+			problems = append(problems, err)
 		}
 	}
+	return errors.Join(problems...)
+}
+
+// removeAll is like disk.RemoveAll, which also deletes what is in read-only directories, but never leaves root.
+func removeAll(root *os.Root, name string) error {
+	if root.RemoveAll(name) == nil {
+		return nil
+	}
+	_ = fs.WalkDir(root.FS(), name, func(path string, entry fs.DirEntry, _ error) error {
+		if entry != nil && entry.IsDir() {
+			_ = root.Chmod(path, 0o700)
+		}
+		return nil
+	})
+	if err := root.RemoveAll(name); err != nil {
+		return fmt.Errorf("%s: %w", name, err)
+	}
+	return nil
 }

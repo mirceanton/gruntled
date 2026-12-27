@@ -417,7 +417,7 @@ func TestFullResults(t *testing.T) {
 	waitFor(t, "a refused plan", func() bool { return strings.Contains(read(), "GRUNTLED_RESULTS_DIR is full") })
 	waitFor(t, "the old run to go", func() bool { return !exists(expired) })
 	if text := metrics(t, "127.0.0.1"); !strings.Contains(text, `gruntled_volume_full{volume="results"} 1`) ||
-		!strings.Contains(text, `gruntled_volume_full{volume="work"} 0`) {
+		!strings.Contains(text, `gruntled_volume_full{volume="work"} 0`) || !strings.Contains(text, "gruntled_queue_length 1\n") {
 		t.Errorf("got metrics\n%s", text)
 	}
 	// A restart wouldn't make any room.
@@ -434,7 +434,8 @@ func TestFullResults(t *testing.T) {
 	if check := hub.Checks(commit)[0]; check.Conclusion != "success" {
 		t.Errorf("got check %+v", check)
 	}
-	if text := metrics(t, "127.0.0.1"); !strings.Contains(text, `gruntled_volume_full{volume="results"} 0`) {
+	if text := metrics(t, "127.0.0.1"); !strings.Contains(text, `gruntled_volume_full{volume="results"} 0`) ||
+		!strings.Contains(text, "gruntled_queue_length 0\n") {
 		t.Errorf("got metrics\n%s", text)
 	}
 }

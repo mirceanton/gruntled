@@ -73,7 +73,8 @@ func Start(root string, kind result.Kind, commit string, pr *PullRequest, now ti
 		base += fmt.Sprintf("-pr%d", pr.Number)
 	}
 	if dir, err := os.OpenRoot(root); err == nil {
-		deleteLeftovers(dir)
+		// They are no reason not to start. Prune says when they can't be deleted.
+		_ = deleteLeftovers(dir)
 		_ = dir.Close()
 	}
 	temporary, err := os.MkdirTemp(runs, temporaryPrefix)
@@ -114,8 +115,8 @@ func (r *Run) Finish(status Status, now time.Time) error {
 // FindPlan returns the newest finished plan of a pull request's commit, or nil if there is none. A plan that was
 // interrupted didn't finish.
 func FindPlan(root string, pr PullRequest) (*Run, error) {
-	// The names start with the time, so the last match is the newest.
-	dirs, err := filepath.Glob(filepath.Join(root, "runs", fmt.Sprintf("*-plan-pr%d*", pr.Number)))
+	// The names start with the time, so the last match is the newest. Others belong to runs that are being created or deleted.
+	dirs, err := filepath.Glob(filepath.Join(root, "runs", fmt.Sprintf("[0-9]*-plan-pr%d*", pr.Number)))
 	if err != nil {
 		return nil, err
 	}

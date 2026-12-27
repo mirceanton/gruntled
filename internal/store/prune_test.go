@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/mirceanton/gruntled/internal/result"
+	"github.com/mirceanton/gruntled/internal/terragrunt"
 )
 
 const day = 24 * time.Hour
@@ -34,11 +35,14 @@ func old(t *testing.T, root string, kind result.Kind, days int, pr *PullRequest,
 	return run.ID
 }
 
+// history is that of a server which has just started.
+func history(root string) *History { return NewHistory(root, func() time.Time { return start }) }
+
 // prune deletes old runs and checks which ones that were.
 func prune(t *testing.T, root string, open OpenPullRequests, want ...string) {
 	t.Helper()
 	before := names(t, root)
-	deleted, err := Prune(t.Context(), root, retention, open, func() time.Time { return start })
+	deleted, err := history(root).Prune(t.Context(), retention, open)
 	if err != nil {
 		t.Error(err)
 	}
@@ -78,13 +82,15 @@ func TestAppliesAndOtherRunsHaveTheirOwnPeriods(t *testing.T) {
 	old(t, root, result.KindApply, 89, nil, Succeeded)
 	old(t, root, result.KindDrift, 29, nil, Succeeded)
 	old(t, root, result.KindPlan, 29, nil, Failed)
+	// Not finished, and the last one of those.
+	old(t, root, result.KindPlan, 33, nil, Running)
 	prune(t, root, nothingOpen)
 	prune(t, root, nothingOpen,
 		old(t, root, result.KindApply, 91, nil, Succeeded),
 		old(t, root, result.KindDrift, 31, nil, Succeeded),
 		old(t, root, result.KindPlan, 31, nil, Failed),
 		old(t, root, result.KindPlan, 32, commit(7, "a"), Succeeded),
-		old(t, root, result.KindPlan, 33, nil, Running))
+		old(t, root, result.KindPlan, 34, nil, Running))
 }
 
 // The UI and the metrics need these, however long ago they were.
@@ -134,21 +140,124 @@ func TestPullRequestWithDamagedRunLosesNothing(t *testing.T) {
 		t.Fatal(err)
 	}
 	open := OpenPullRequests{Known: true, Commits: []PullRequest{*commit(1, "a")}}
-	if deleted, err := Prune(t.Context(), root, retention, open, func() time.Time { return start }); deleted != 0 || err == nil {
+	if deleted, err := history(root).Prune(t.Context(), retention, open); deleted != 0 || err == nil {
 		t.Errorf("deleted %d, error %v", deleted, err)
 	}
 }
 
-func TestNoPeriodMeansForever(t *testing.T) {
+func TestMissingPeriodDeletesNothing(t *testing.T) {
 	root := t.TempDir()
-	old(t, root, result.KindPlan, 0, nil, Succeeded)
-	old(t, root, result.KindPlan, 9000, nil, Succeeded)
-	if deleted, err := Prune(t.Context(), root, Retention{}, nothingOpen, func() time.Time { return start }); deleted != 0 || err != nil {
-		t.Errorf("deleted %d, %v", deleted, err)
+	old(t, root, result.KindPlan, 0, nil, Failed)
+	old(t, root, result.KindPlan, 9000, nil, Failed)
+	for _, retention := range []Retention{{Applies: day}, {Others: day}} {
+		if deleted, err := history(root).Prune(t.Context(), retention, nothingOpen); deleted != 0 || err == nil {
+			t.Errorf("deleted %d, error %v", deleted, err)
+		}
+	}
+}
+
+// good saves an old run that can be used in every way.
+func good(t *testing.T, root string, kind result.Kind, days int, units ...result.Status) string {
+	t.Helper()
+	id := old(t, root, kind, days, nil, Succeeded)
+	run := &Run{ID: id, Dir: filepath.Join(root, "runs", id)}
+	var classified []result.Unit
+	for _, status := range units {
+		classified = append(classified, result.Unit{Name: string(status), Status: status})
+	}
+	if err := run.SaveResults(nil, result.Summarise(id, kind, 0, "c15c54e", terragrunt.Versions{}, classified)); err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+// The UI and the metrics say when each of these was, and an alert must not clear because one is deleted.
+func TestLastRunWithEachOutcomeIsKept(t *testing.T) {
+	root := t.TempDir()
+	expired := good(t, root, result.KindApply, 300, result.Applied)
+	good(t, root, result.KindApply, 200, result.Applied)
+	failed := old(t, root, result.KindApply, 150, nil, Failed)
+	old(t, root, result.KindApply, 140, nil, Failed)
+	interrupted := old(t, root, result.KindApply, 130, nil, Interrupted)
+	old(t, root, result.KindApply, 120, nil, Interrupted)
+	// Neither is any use as the last one.
+	damaged := old(t, root, result.KindApply, 110, nil, Failed)
+	last := old(t, root, result.KindApply, 100, nil, Failed)
+	for _, id := range []string{damaged, last} {
+		if err := os.WriteFile(filepath.Join(root, "runs", id, "run.json"), []byte("{"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	prune(t, root, nothingOpen, expired, failed, interrupted, damaged)
+}
+
+// The period is over, so the files must go, or somebody must be told each time.
+func TestFilesThatAreHardToDelete(t *testing.T) {
+	root := t.TempDir()
+	old(t, root, result.KindPlan, 0, nil, Failed)
+	expired := old(t, root, result.KindPlan, 40, nil, Failed)
+	private := filepath.Join(root, "runs", expired, "private", "plans")
+	if err := errors.Join(os.MkdirAll(private, 0o700), os.WriteFile(filepath.Join(private, "a.txt"), nil, 0o600),
+		os.Chmod(private, 0o500), os.Chmod(filepath.Dir(private), 0)); err != nil {
+		t.Fatal(err)
+	}
+	prune(t, root, nothingOpen, expired)
+	if left := names(t, root); len(left) != 1 {
+		t.Errorf("left: %v", left)
+	}
+}
+
+func TestFailedDeletionIsReportedUntilItWorks(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can delete anything")
+	}
+	root := t.TempDir()
+	old(t, root, result.KindPlan, 0, nil, Failed)
+	// This run was renamed, but deleting it failed just now.
+	expired := old(t, root, result.KindPlan, 40, nil, Failed)
+	runs := filepath.Join(root, "runs")
+	if err := errors.Join(os.Rename(filepath.Join(runs, expired), filepath.Join(runs, temporaryPrefix+expired)), os.Chmod(runs, 0o500)); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(runs, 0o700) })
+	h := history(root)
+	for range 2 {
+		if deleted, err := h.Prune(t.Context(), retention, nothingOpen); deleted != 0 || err == nil {
+			t.Errorf("deleted %d, error %v", deleted, err)
+		}
+	}
+	if err := os.Chmod(runs, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.Prune(t.Context(), retention, nothingOpen); err != nil || len(names(t, root)) != 1 {
+		t.Errorf("left %v, error %v", names(t, root), err)
+	}
+}
+
+// What is left of a run isn't the plan of a commit.
+func TestHalfDeletedPlanIsNotFound(t *testing.T) {
+	root := t.TempDir()
+	id := old(t, root, result.KindPlan, 40, commit(1, "a"), Succeeded)
+	if found, err := FindPlan(root, *commit(1, "a")); err != nil || found == nil {
+		t.Fatalf("got %v, %v", found, err)
+	}
+	if err := os.Rename(filepath.Join(root, "runs", id), filepath.Join(root, "runs", temporaryPrefix+id)); err != nil {
+		t.Fatal(err)
+	}
+	if found, err := FindPlan(root, *commit(1, "a")); err != nil || found != nil {
+		t.Errorf("got %v, %v", found, err)
 	}
 }
 
 func TestPruneStaysInTheResults(t *testing.T) {
+	empty := t.TempDir()
+	if err := os.Symlink(t.TempDir(), filepath.Join(empty, "runs")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := history(empty).Prune(t.Context(), retention, nothingOpen); err == nil {
+		t.Error("nothing says that the runs are behind a link")
+	}
+
 	outside := t.TempDir()
 	expired := old(t, outside, result.KindPlan, 90, nil, Succeeded)
 	old(t, outside, result.KindPlan, 0, nil, Succeeded)
@@ -170,7 +279,7 @@ func TestPruneStaysInTheResults(t *testing.T) {
 	if err := os.Symlink(filepath.Join(outside, "runs"), filepath.Join(linked, "runs")); err != nil {
 		t.Fatal(err)
 	}
-	if deleted, err := Prune(t.Context(), linked, retention, nothingOpen, func() time.Time { return start }); deleted != 0 || err == nil {
+	if deleted, err := history(linked).Prune(t.Context(), retention, nothingOpen); deleted != 0 || err == nil {
 		t.Errorf("deleted %d runs behind a link, error %v", deleted, err)
 	}
 	if _, err := os.Stat(filepath.Join(victim, "run.json")); err != nil {
@@ -179,7 +288,7 @@ func TestPruneStaysInTheResults(t *testing.T) {
 }
 
 func TestPruneWithoutRuns(t *testing.T) {
-	if deleted, err := Prune(t.Context(), t.TempDir(), retention, nothingOpen, time.Now); deleted != 0 || err != nil {
+	if deleted, err := history(t.TempDir()).Prune(t.Context(), retention, nothingOpen); deleted != 0 || err != nil {
 		t.Errorf("deleted %d, %v", deleted, err)
 	}
 }
@@ -201,7 +310,7 @@ func TestPruneDeletesLeftovers(t *testing.T) {
 // A reader finds a run with everything in it, or not at all.
 func TestPrunedRunsDisappearWhole(t *testing.T) {
 	root := t.TempDir()
-	old(t, root, result.KindPlan, 0, nil, Succeeded)
+	old(t, root, result.KindPlan, 0, nil, Failed)
 	for days := range 50 {
 		id := old(t, root, result.KindPlan, 40+days, nil, Failed)
 		for _, name := range []string{"log", "a", "b", "c"} {
@@ -213,7 +322,7 @@ func TestPrunedRunsDisappearWhole(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		if deleted, err := Prune(t.Context(), root, retention, nothingOpen, func() time.Time { return start }); deleted != 50 || err != nil {
+		if deleted, err := history(root).Prune(t.Context(), retention, nothingOpen); deleted != 50 || err != nil {
 			t.Errorf("deleted %d, %v", deleted, err)
 		}
 	}()

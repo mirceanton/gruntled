@@ -139,7 +139,7 @@ Nothing in the UI can change anything. The pages also work without JavaScript.
   [design](docs/design.md#metrics) lists the metrics.
 - `--health-cmd "gruntled health serve"` lets Docker check it. It is healthy as long as it keeps polling, even without GitHub.
 - `GRUNTLED_RETAIN_APPLIES` (`90d`) and `GRUNTLED_RETAIN_RUNS` (`30d`) say how long applies and other runs are kept. The last run of
-  each kind and of each open pull request always stays.
+  each kind with each result always stays, and so does that of each open pull request.
 
 ## Development
 

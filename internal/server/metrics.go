@@ -16,83 +16,36 @@ import (
 	"github.com/mirceanton/gruntled/internal/store"
 )
 
-// The metrics are numbers with labels from the lists in this file, and never a name, a title or a text. When something isn't known, they say the worse of what it could be, or nothing.
+// The metrics are numbers with labels from the lists in this file, and never a name, a title or a text. When
+// something isn't known, they say the worse of what it could be, or nothing.
 
 // monitored holds the kinds of run that this server does, with the outcomes that each can have. Applies and drift checks
 // belong here as soon as the server does them, see section 11 of docs/design.md.
-var monitored = []struct {
-	kind     result.Kind
-	outcomes []store.Outcome
-	statuses []result.Status
-}{
+var monitored = []monitoredKind{
 	{result.KindPlan, []store.Outcome{store.Planned, store.DidFail, store.WasInterrupted, store.NotFinished, store.Unknown},
 		[]result.Status{result.NoChanges, result.Changes, result.Failed, result.Blocked, result.Unknown}},
 }
 
-// finishedRun is what the metrics need to know about a run that is over.
-type finishedRun struct {
-	outcome store.Outcome
-	// at is when it ended, or when it started if nobody knows when it ended.
-	at time.Time
-	// took is nil if that isn't known.
-	took *time.Duration
-	// units has the number of units for each status. It is nil if they aren't known.
-	units map[result.Status]int
+type monitoredKind struct {
+	kind     result.Kind
+	outcomes []store.Outcome
+	statuses []result.Status
 }
 
-func summarise(run *store.SavedRun, outcomes []store.Outcome) finishedRun {
-	finished := finishedRun{outcome: run.Outcome(), at: run.StartedAt}
-	if !slices.Contains(outcomes, finished.outcome) {
-		finished.outcome = store.Unknown
-	}
-	if run.EndedAt != nil {
-		// The clock may have been set back in between.
-		took := max(0, run.EndedAt.Sub(run.StartedAt))
-		finished.at, finished.took = *run.EndedAt, &took
-	}
-	if run.Problem == "" && len(run.Units) > 0 {
-		finished.units = make(map[result.Status]int)
-		for _, unit := range run.Units {
-			finished.units[unit.Status]++
-		}
-	}
-	return finished
-}
-
-// finished returns the runs of a kind that are over, newest first. m.scraping must be held.
-func (m *monitor) finished(runs *store.Runs, kind result.Kind, outcomes []store.Outcome) (finished []finishedRun, err error) {
-	for _, id := range runs.IDs(kind) {
-		known, found := m.runs[id]
-		if !found {
-			run, err := runs.Get(id)
-			if errors.Is(err, fs.ErrNotExist) {
-				continue
-			}
-			if err != nil {
-				return nil, err
-			}
-			if run.Outcome() == store.IsRunning {
-				continue
-			}
-			known = summarise(run, outcomes)
-			// The others can still change, for example when a damaged file is replaced.
-			if known.outcome != store.Unknown && known.outcome != store.NotFinished {
-				m.runs[id] = known
-			}
-		}
-		finished = append(finished, known)
-	}
-	return finished, nil
+// has reports whether an outcome has a series of its own, or needs none because the run isn't over.
+func (k monitoredKind) has(outcome store.Outcome) bool {
+	return outcome == store.IsRunning || slices.Contains(k.outcomes, outcome)
 }
 
 // metrics returns everything in Prometheus' text format, or an error if the saved runs can't be read.
 func (s *server) metrics() ([]byte, error) {
 	var out bytes.Buffer
-	lastPoll := s.monitor.lastPoll()
 	metric(&out, "gruntled_last_successful_poll_timestamp_seconds", "When GitHub last listed the pull requests, or 0 if it never did.")
-	sample(&out, "gruntled_last_successful_poll_timestamp_seconds", unix(lastPoll))
-	metric(&out, "gruntled_queue_length", "How much work waits for its turn.")
-	sample(&out, "gruntled_queue_length", float64(s.queue.Len()))
+	sample(&out, "gruntled_last_successful_poll_timestamp_seconds", unix(s.monitor.lastPoll()))
+	metric(&out, "gruntled_queue_length", "Commits that wait for a plan to start. Missing until GitHub has listed the pull requests.")
+	if length, known := s.backlog.len(); known {
+		sample(&out, "gruntled_queue_length", float64(length))
+	}
 	metric(&out, "gruntled_volume_full", "Whether a volume is full, so that no run starts. Also 1 if nobody knows.")
 	for _, volume := range s.config.volumes() {
 		full := 0.0
@@ -101,73 +54,49 @@ func (s *server) metrics() ([]byte, error) {
 		}
 		sample(&out, "gruntled_volume_full", full, "volume", volume.label())
 	}
-	err := s.monitor.writeRuns(&out, s.config.run.Results)
-	return out.Bytes(), err
-}
 
-func (m *monitor) writeRuns(out *bytes.Buffer, results string) error {
-	runs, err := store.OpenRuns(results, time.Now)
-	if errors.Is(err, fs.ErrNotExist) {
-		// The first poll creates the directory.
-		runs, err = &store.Runs{}, nil
-	}
-	if err != nil {
-		return err
-	}
-	m.scraping.Lock()
-	defer m.scraping.Unlock()
 	var last, duration, units bytes.Buffer
-	listed := make(map[string]bool)
+	now, _ := s.monitor.clock()
 	for _, of := range monitored {
-		for _, id := range runs.IDs(of.kind) {
-			listed[id] = true
-		}
-		finished, err := m.finished(runs, of.kind, of.outcomes)
+		runs, err := s.history.Of(of.kind)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		for _, outcome := range of.outcomes {
 			var at time.Time
-			for _, run := range finished {
-				if run.outcome == outcome && run.at.After(at) {
-					at = run.at
+			for _, run := range runs {
+				// A time in the future would hide that nothing has run since.
+				if (run.Outcome == outcome || outcome == store.Unknown && !of.has(run.Outcome)) &&
+					run.At.After(at) && !store.InFuture(run.At, now) {
+					at = run.At
 				}
-			}
-			// A time in the future would hide that nothing has run since.
-			if now := time.Now(); at.After(now) {
-				at = now
 			}
 			sample(&last, "gruntled_last_run_timestamp_seconds", unix(at), "kind", string(of.kind),
 				"result", strings.ReplaceAll(strings.ToLower(string(outcome)), " ", "_"))
 		}
 		// A run that was cut short says nothing about units.
-		newest := slices.IndexFunc(finished, func(run finishedRun) bool {
-			return run.outcome != store.WasInterrupted && run.outcome != store.NotFinished
+		newest := slices.IndexFunc(runs, func(run store.Digest) bool {
+			return !slices.Contains([]store.Outcome{store.IsRunning, store.WasInterrupted, store.NotFinished}, run.Outcome)
 		})
-		if newest < 0 || finished[newest].outcome == store.Unknown {
+		if newest < 0 {
 			continue
 		}
-		if took := finished[newest].took; took != nil {
+		if took := runs[newest].Took; took != nil {
 			sample(&duration, "gruntled_run_duration_seconds", took.Seconds(), "kind", string(of.kind))
 		}
-		if counts := finished[newest].units; counts != nil {
+		if counts := runs[newest].Units; counts != nil {
 			for _, status := range of.statuses {
 				sample(&units, "gruntled_units", float64(counts[status]), "kind", string(of.kind), "status", string(status))
 			}
 		}
 	}
-	for id := range m.runs {
-		if !listed[id] {
-			delete(m.runs, id)
-		}
-	}
-	metric(out, "gruntled_last_run_timestamp_seconds", "When a run last ended with a result, or 0 if no saved run did.")
+	metric(&out, "gruntled_last_run_timestamp_seconds", "When the last run with a result ended, or started if its end isn't known. 0 if there is none.")
 	out.Write(last.Bytes())
-	metric(out, "gruntled_run_duration_seconds", "How long the last run took. Missing if that isn't known.")
+	metric(&out, "gruntled_run_duration_seconds", "How long the last run took. Missing if that isn't known.")
 	out.Write(duration.Bytes())
-	metric(out, "gruntled_units", "Units of the last run by status. Missing if they aren't known.")
+	metric(&out, "gruntled_units", "Units of the last run by status. Missing if they aren't known.")
 	out.Write(units.Bytes())
-	return nil
+	return out.Bytes(), nil
 }
 
 // metric starts a metric. All of them are gauges.

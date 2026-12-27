@@ -93,13 +93,6 @@ func (q *Queue) Add(item Item) {
 	}
 }
 
-// Len returns how much work waits. What is running doesn't count.
-func (q *Queue) Len() int {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	return len(q.waiting)
-}
-
 // KeepPlans drops every plan for which keep returns false. If it is running, it is cancelled. keep must not use the queue,
 // which is locked while it runs.
 func (q *Queue) KeepPlans(keep func(Item) bool) {

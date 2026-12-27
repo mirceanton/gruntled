@@ -1,6 +1,8 @@
 package server
 
 import (
+	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -10,12 +12,14 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/mirceanton/gruntled/internal/disk"
 	"github.com/mirceanton/gruntled/internal/forge"
-	"github.com/mirceanton/gruntled/internal/queue"
 	"github.com/mirceanton/gruntled/internal/result"
 	"github.com/mirceanton/gruntled/internal/store"
 	"github.com/mirceanton/gruntled/internal/terragrunt"
@@ -109,7 +113,7 @@ func TestMetricsBeforeAnythingHappened(t *testing.T) {
 		s.expectSeries(t, map[string]string{
 			// Never is so long ago that alerts see it.
 			lastPoll: "0", lastRun("planned"): "0", lastRun("failed"): "0", lastRun("unknown"): "0",
-			"gruntled_queue_length": "0", duration: "", units("failed"): "",
+			"gruntled_queue_length": "", duration: "", units("failed"): "",
 			`gruntled_volume_full{volume="results"}`: "0", `gruntled_volume_full{volume="work"}`: "0",
 			`gruntled_volume_full{volume="cache"}`: "0", `gruntled_volume_full{volume="scratch"}`: "0",
 		})
@@ -224,12 +228,250 @@ func TestVolumesInTheMetrics(t *testing.T) {
 	})
 }
 
-func TestQueueInTheMetrics(t *testing.T) {
+// The queue is empty most of the time here, because every plan fails before it starts.
+func TestCommitsThatWaitAreCountedOnce(t *testing.T) {
 	simulate(t, func(t *testing.T, s *simulation) {
-		for number := range 3 {
-			s.queue.Add(queue.Item{Kind: queue.Plan, PR: number + 1, Commit: "abc"})
+		s.expectSeries(t, map[string]string{"gruntled_queue_length": ""})
+		s.finished(t, 9)
+		s.open = append(s.open, forge.PullRequest{Number: 8, Head: "abc", Base: "main", Fork: true})
+		for _, digit := range []string{"1", "2", "3"} {
+			head := strings.Repeat(digit, 40)
+			s.open = append(s.open, forge.PullRequest{Number: int(digit[0] - '0'), Head: head, Base: "main"})
 		}
-		s.expectSeries(t, map[string]string{"gruntled_queue_length": "3"})
+		// This one waits for its next attempt.
+		s.retries.postpone(store.PullRequest{Number: 1, Head: strings.Repeat("1", 40)}, true)
+		s.runFor(t, 5*time.Minute)
+		for range 20 {
+			sleep(7 * time.Second)
+			s.expectSeries(t, map[string]string{"gruntled_queue_length": "3"})
+		}
+	})
+}
+
+func TestStartedPlanDoesNotWait(t *testing.T) {
+	a, b := store.PullRequest{Number: 1, Head: "a"}, store.PullRequest{Number: 2, Head: "b"}
+	var waiting backlog
+	expect := func(want int) {
+		t.Helper()
+		if got, known := waiting.len(); got != want || !known {
+			t.Errorf("got %d, %t, want %d", got, known, want)
+		}
+	}
+	waiting.set([]store.PullRequest{a, b})
+	expect(2)
+	ended := waiting.start(a)
+	expect(1)
+	// A poll finds no finished run of it yet.
+	waiting.set([]store.PullRequest{a, b})
+	expect(1)
+	ended(false)
+	expect(2)
+	waiting.start(a)(true)
+	expect(1)
+}
+
+// steps is a clock that a test can change.
+type steps struct{ now, running time.Duration }
+
+var epoch = time.Date(2026, 12, 26, 14, 0, 0, 0, time.UTC)
+
+func (c *steps) clock() (time.Time, time.Duration) { return epoch.Add(c.now), c.running }
+
+func (c *steps) pass(d time.Duration) { c.now, c.running = c.now+d, c.running+d }
+
+// An alert on the time since the last poll must work whatever happens to the clock.
+func TestLastPollWhenTheClockIsSetBack(t *testing.T) {
+	results := t.TempDir()
+	if err := store.SaveServerStatus(results, store.ServerStatus{PolledAt: epoch.Add(-time.Minute)}); err != nil {
+		t.Fatal(err)
+	}
+	for name, poll := range map[string]func(m *monitor, c *steps){
+		"poll":                  func(m *monitor, c *steps) { m.pollWorked(); c.pass(time.Minute) },
+		"poll before a restart": func(*monitor, *steps) {},
+	} {
+		c := &steps{running: time.Second}
+		m := newMonitor(time.Minute, results, c.clock)
+		poll(m, c)
+		c.now -= 24 * time.Hour
+		if !m.healthy() {
+			t.Errorf("%s: not healthy after a clock change", name)
+		}
+		for _, want := range []time.Duration{time.Minute, 21 * time.Minute} {
+			if now, _ := c.clock(); now.Sub(m.lastPoll()) != want {
+				t.Errorf("%s: the last poll was %v ago, want %v", name, now.Sub(m.lastPoll()), want)
+			}
+			c.pass(20 * time.Minute)
+		}
+	}
+}
+
+func TestRunsFromTheFutureInTheMetrics(t *testing.T) {
+	simulate(t, func(t *testing.T, s *simulation) {
+		s.save(t, store.Succeeded, result.NoChanges)
+		want := seconds(time.Now())
+		run, err := store.Start(s.config.run.Results, result.KindPlan, "", nil, time.Now().Add(24*time.Hour))
+		if err == nil {
+			err = run.Finish(store.Failed, time.Now().Add(24*time.Hour))
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		noticed := seconds(time.Now())
+		// It must not look fresh each time, even when it is read again.
+		for range 3 {
+			s.expectSeries(t, map[string]string{lastRun("planned"): want, lastRun("failed"): "0", lastRun("unknown"): noticed, units("failed"): ""})
+			time.Sleep(10 * time.Minute)
+		}
+	})
+}
+
+// A run that was read before the clock was set back must not look recent until the clock gets there again.
+func TestRunBeforeTheClockWasSetBackInTheMetrics(t *testing.T) {
+	simulate(t, func(t *testing.T, s *simulation) {
+		s.save(t, store.Succeeded, result.NoChanges)
+		var back time.Duration
+		s.history = store.NewHistory(s.config.run.Results, func() time.Time { return time.Now().Add(-back) })
+		s.monitor.clock = func() (time.Time, time.Duration) { return time.Now().Add(-back), time.Since(s.start) }
+		s.expectSeries(t, map[string]string{lastRun("planned"): seconds(time.Now())})
+		back = 24 * time.Hour
+		s.expectSeries(t, map[string]string{lastRun("planned"): "0"})
+	})
+}
+
+// A failure to read may pass, so it must not be remembered forever. But reading on every scrape would be too much.
+func TestUnusableRunsAreReadAgainLater(t *testing.T) {
+	simulate(t, func(t *testing.T, s *simulation) {
+		run := s.save(t, store.Failed, result.Failed)
+		file := filepath.Join(run.Dir, "summary.json")
+		good, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		at := seconds(time.Now())
+		if err := os.WriteFile(file, []byte("{"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		damaged := map[string]string{lastRun("failed"): "0", lastRun("unknown"): at, units("failed"): ""}
+		s.expectSeries(t, damaged)
+		if err := os.WriteFile(file, good, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Minute)
+		s.expectSeries(t, damaged)
+		time.Sleep(5 * time.Minute)
+		s.expectSeries(t, map[string]string{lastRun("failed"): at, lastRun("unknown"): "0", units("failed"): "1"})
+	})
+}
+
+func TestScrapesOfAVolumeThatHangs(t *testing.T) {
+	real := disk.Free
+	t.Cleanup(func() { disk.Free = real })
+	simulate(t, func(t *testing.T, s *simulation) {
+		hanging, asked := make(chan struct{}), atomic.Int32{}
+		disk.Free = func(string) (uint64, error) {
+			asked.Add(1)
+			<-hanging
+			return disk.Low, nil
+		}
+		started := time.Now()
+		var scrapes sync.WaitGroup
+		for range 50 {
+			scrapes.Go(func() {
+				if w := s.request(http.MethodGet, "/metrics"); w.Code != http.StatusServiceUnavailable {
+					t.Errorf("got %d", w.Code)
+				}
+			})
+		}
+		sleep(time.Second)
+		if w := s.request(http.MethodGet, "/healthz"); w.Code != http.StatusOK {
+			t.Errorf("got %d for the health check", w.Code)
+		}
+		// Nobody waits for this one any more.
+		gone, leave := context.WithCancel(t.Context())
+		leave()
+		s.monitoring().ServeHTTP(httptest.NewRecorder(), httptest.NewRequestWithContext(gone, http.MethodGet, "/metrics", nil))
+		if waited := time.Since(started); waited != time.Second {
+			t.Errorf("a request that was given up took until %v", waited)
+		}
+		scrapes.Wait()
+		if waited := time.Since(started); waited > 10*time.Second || asked.Load() != 1 {
+			t.Errorf("after %v, %d requests hang", waited, asked.Load())
+		}
+		close(hanging)
+		synctest.Wait()
+		s.scrape(t)
+	})
+}
+
+// A problem that stays must not hide the details of others.
+func TestUnchangedProblemIsReportedOnce(t *testing.T) {
+	simulate(t, func(t *testing.T, s *simulation) {
+		var log bytes.Buffer
+		s.log = slog.New(slog.NewTextHandler(&log, nil))
+		commit := strings.Repeat("a", 40)
+		id := s.old(t, 40, 1, commit)
+		record := filepath.Join(s.config.run.Results, "runs", id, "run.json")
+		good, err := os.ReadFile(record)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.open = []forge.PullRequest{{Number: 1, Head: commit, Base: "main"}}
+		damage := func(content []byte) {
+			if err := os.WriteFile(record, content, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		damage([]byte("{"))
+		s.runFor(t, 30*time.Minute)
+		sleep(10*time.Minute + time.Second)
+		const kept, notPlanned = "a saved plan is damaged, so no run of its pull request is deleted", "could not update the pull request"
+		count := func(want int) {
+			t.Helper()
+			for _, text := range []string{kept, notPlanned} {
+				if n := strings.Count(log.String(), text); n != want {
+					t.Errorf("%q was reported %d times, want %d:\n%s", text, n, want, &log)
+				}
+			}
+			if strings.Contains(log.String(), "can't be read or changed") {
+				t.Errorf("the reason is wrong:\n%s", &log)
+			}
+		}
+		count(1)
+		damage(good)
+		sleep(5 * time.Minute)
+		damage([]byte("{"))
+		sleep(5 * time.Minute)
+		count(2)
+	})
+}
+
+// GitHub can leave a pull request out of a long list by mistake.
+func TestOneListIsNotEnoughToDelete(t *testing.T) {
+	simulate(t, func(t *testing.T, s *simulation) {
+		commit := strings.Repeat("a", 40)
+		s.old(t, 1, 2, commit)
+		id := s.old(t, 40, 1, commit)
+		listed := []forge.PullRequest{{Number: 1, Head: commit, Base: "main"}}
+		// The first lists of a server lack it, and later every third has it.
+		s.list = func() error {
+			s.open = nil
+			if n := len(s.lists); n > 60 && n < 120 || n%3 == 0 {
+				s.open = listed
+			}
+			if len(s.lists) > 120 {
+				s.open = nil
+			}
+			return nil
+		}
+		s.runFor(t, 4*time.Hour)
+		sleep(2*time.Hour - time.Second)
+		if !slices.Contains(s.ids(t), id) {
+			t.Error("the run of an open pull request was deleted")
+		}
+		sleep(time.Hour)
+		if slices.Contains(s.ids(t), id) {
+			t.Error("the run of a closed pull request is still there")
+		}
 	})
 }
 
@@ -315,12 +557,15 @@ func (s *simulation) ids(t *testing.T) []string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return runs.IDs(result.KindPlan)
+	var ids []string
+	for run := range runs.Of(0, result.KindPlan) {
+		ids = append(ids, run.ID)
+	}
+	return ids
 }
 
 func TestOldRunsAreDeletedOnlyWhenPullRequestsAreKnown(t *testing.T) {
 	simulate(t, func(t *testing.T, s *simulation) {
-		s.config.retention = store.Retention{Applies: 90 * 24 * time.Hour, Others: 30 * 24 * time.Hour}
 		a, b := strings.Repeat("a", 40), strings.Repeat("b", 40)
 		s.old(t, 60, 1, a)
 		planned, closed := s.old(t, 50, 1, b), s.old(t, 40, 2, a)

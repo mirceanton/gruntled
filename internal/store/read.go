@@ -214,16 +214,6 @@ func (r *Runs) Of(pr int, kinds ...result.Kind) iter.Seq[*SavedRun] {
 	}
 }
 
-// IDs returns the IDs of the runs of a kind, newest first.
-func (r *Runs) IDs(kind result.Kind) (names []string) {
-	for _, id := range r.ids {
-		if id.kind == kind {
-			names = append(names, id.name)
-		}
-	}
-	return names
-}
-
 // Get returns one run. The error is fs.ErrNotExist if there is none with that ID, whatever the ID contains.
 func (r *Runs) Get(id string) (*SavedRun, error) {
 	parsed, valid := parseID(id)
@@ -237,15 +227,22 @@ func (r *Runs) get(id runID) (*SavedRun, error) {
 	if run := r.read[id.name]; run != nil {
 		return run, nil
 	}
-	run, err := readRun(filepath.Join(r.root, "runs", id.name), id, r.now)
+	run, err := readRun(r.dir(id), id, r.now)
 	if err != nil {
 		return nil, err
 	}
+	r.checkFinished(run, id)
+	r.read[id.name] = run
+	return run, nil
+}
+
+func (r *Runs) dir(id runID) string { return filepath.Join(r.root, "runs", id.name) }
+
+// checkFinished sees whether a run that says it is running can be.
+func (r *Runs) checkFinished(run *SavedRun, id runID) {
 	if run.outcome == IsRunning && len(r.ids) > 0 && newerFirst(r.ids[0], id) < 0 && r.ids[0].name != id.name {
 		run.outcome = NotFinished
 	}
-	r.read[id.name] = run
-	return run, nil
 }
 
 func readRun(dir string, id runID, now func() time.Time) (*SavedRun, error) {

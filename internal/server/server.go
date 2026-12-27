@@ -38,8 +38,13 @@ type server struct {
 	wake chan struct{}
 	// unposted holds the commits whose results the last poll found unposted.
 	unposted chan []store.PullRequest
-	// expired takes what each poll found out about open pull requests, so that old runs can be deleted.
-	expired chan store.OpenPullRequests
+	// polled holds what the last poll found, for the cleanup.
+	polled chan poll
+	// history remembers the runs on disk, and backlog the commits that wait for one.
+	history *store.History
+	backlog backlog
+	// problems holds what reportOnce reported. It can be locked while reporting is not, never the other way round.
+	problems problems
 	// monitor is what the metrics and the health check know.
 	monitor *monitor
 	// reporting protects the file with the details of the last problem. claiming can be locked while it is held.
@@ -84,7 +89,8 @@ func newServer(config config, github forge.Forge, log *slog.Logger) *server {
 		config: config, forge: github, log: log,
 		retries: newRetries(config.pollInterval), posts: newRetries(config.pollInterval),
 		wake: make(chan struct{}, 1), unposted: make(chan []store.PullRequest, 1),
-		expired: make(chan store.OpenPullRequests, 1), monitor: newMonitor(config),
+		polled: make(chan poll, 1), monitor: newMonitor(config.pollInterval, config.run.Results, systemClock()),
+		history: store.NewHistory(config.run.Results, time.Now),
 	}
 	s.queue = queue.New(s.do)
 	return s
@@ -95,7 +101,7 @@ func (s *server) run(ctx context.Context) {
 	var working sync.WaitGroup
 	working.Go(func() { s.queue.Run(ctx) })
 	working.Go(func() { s.postResults(ctx) })
-	working.Go(func() { s.deleteExpired(ctx) })
+	working.Go(func() { s.deleteOldRuns(ctx) })
 	s.watch(ctx)
 	working.Wait()
 }
@@ -152,7 +158,7 @@ func (s *server) report(message string, err error, about ...any) {
 // results that must be posted. It reports whether GitHub was available.
 func (s *server) poll(ctx context.Context) (available bool) {
 	open, err := s.list(ctx)
-	s.expire(open, err == nil)
+	replace(s.polled, poll{open, err == nil})
 	if err != nil {
 		return !errors.Is(err, forge.ErrUnavailable)
 	}
@@ -163,12 +169,15 @@ func (s *server) poll(ctx context.Context) (available bool) {
 	isCurrent := func(pr store.PullRequest) bool { return slices.Contains(commits, pr) }
 	s.retries.keep(isCurrent)
 	s.posts.keep(isCurrent)
-	var unposted []store.PullRequest
+	var unposted, waiting []store.PullRequest
 	for _, pr := range commits {
 		saved, due, err := s.find(pr)
+		if saved == nil {
+			waiting = append(waiting, pr)
+		}
+		s.reportOnce(fmt.Sprint("poll ", pr.Number), "could not update the pull request", err, "pr", pr.Number, "commit", pr.Head)
 		switch {
 		case err != nil:
-			s.report("could not update the pull request", err, "pr", pr.Number, "commit", pr.Head)
 		case saved != nil:
 			if !saved.Posted() && s.posts.due(pr) {
 				unposted = append(unposted, pr)
@@ -177,16 +186,13 @@ func (s *server) poll(ctx context.Context) (available bool) {
 			s.queue.Add(queue.Item{Kind: queue.Plan, PR: pr.Number, Commit: pr.Head})
 		}
 	}
+	s.backlog.set(waiting)
 	s.queue.KeepPlans(func(item queue.Item) bool {
 		return isCurrent(store.PullRequest{Number: item.PR, Head: item.Commit})
 	})
 
-	// Only the newest list matters. Nothing else sends, so there is room for it.
-	select {
-	case <-s.unposted:
-	default:
-	}
-	s.unposted <- unposted
+	// Only the newest list matters.
+	replace(s.unposted, unposted)
 	return true
 }
 
@@ -442,7 +448,10 @@ func (s *server) plan(ctx context.Context, pr store.PullRequest) error {
 			return excused
 		}
 	}
+	ended := s.backlog.start(pr)
 	_, err = run.Execute(limited, config, result.KindPlan)
+	saved, _, findErr := s.find(pr)
+	ended(findErr == nil && saved != nil)
 	switch {
 	case err == nil || ctx.Err() != nil:
 	// Trying again would only take as long again, while everything else waits.
