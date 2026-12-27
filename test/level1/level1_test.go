@@ -17,7 +17,9 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 // base is a copy of the project that has been applied.
@@ -496,6 +498,25 @@ func newRun(t *testing.T, command, project string, args ...string) *planRun {
 	run.cmd.Env = append(os.Environ(), "CI=", "GRUNTLED_RETRY_MAX_ATTEMPTS=1", "GRUNTLED_RESULTS_DIR="+run.results, "GRUNTLED_SCRATCH_DIR="+run.scratch)
 	run.cmd.Stdout, run.cmd.Stderr = &run.stdout, &run.stderr
 	return run
+}
+
+// patience is how long a test waits for something that must happen. It only matters if that doesn't happen, so it is long
+// enough for a busy machine.
+const patience = 15 * time.Minute
+
+// start starts gruntled for a test that does something in the meantime. If the test fails before the end of the run, that is
+// stopped, because it would still write to directories that the test deletes.
+func (r *planRun) start(t *testing.T) {
+	t.Helper()
+	if err := r.cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if r.cmd.ProcessState == nil {
+			_ = r.cmd.Process.Signal(syscall.SIGTERM)
+			_ = r.cmd.Wait()
+		}
+	})
 }
 
 func (r *planRun) run(t *testing.T) (exit int) {

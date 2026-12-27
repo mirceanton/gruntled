@@ -162,13 +162,11 @@ func TestStorageFailsDuringApply(t *testing.T) {
 	edit(t, filepath.Join(project, "backend.hcl"), s3Endpoint, storage.URL)
 	applyScenario(t, "slow-apply", project)
 	finish := filepath.Join(t.TempDir(), "finish")
-	edit(t, filepath.Join(project, "infrastructure/database/main.tf"), "sleep 60", "while ! [ -e "+finish+" ]; do sleep 0.1; done")
+	edit(t, filepath.Join(project, "infrastructure/database/main.tf"), "while :;", "while ! [ -e "+finish+" ];")
 
 	run := newRun(t, "apply", project)
 	run.cmd.Env = append(run.cmd.Env, "GRUNTLED_RETRY_MAX_ATTEMPTS=3", "GRUNTLED_RETRY_INITIAL_BACKOFF=1s")
-	if err := run.cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
+	run.start(t)
 	waitForFile(t, filepath.Join(project, "infrastructure/database/slow-started"))
 	for _, unit := range []string{"network", "secrets", "standalone"} {
 		run.waitForApplied(t, unit)

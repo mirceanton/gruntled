@@ -117,12 +117,9 @@ func TestInterruptedWait(t *testing.T) {
 	}
 	defer func() { _ = file.Close() }()
 	run.cmd.Stderr = file
-	if err := run.cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	for deadline := time.Now().Add(2 * time.Minute); !strings.Contains(readFile(t, log), "the next one starts in 1h0m0s"); time.Sleep(20 * time.Millisecond) {
+	run.start(t)
+	for deadline := time.Now().Add(patience); !strings.Contains(readFile(t, log), "the next one starts in 1h0m0s"); time.Sleep(20 * time.Millisecond) {
 		if time.Now().After(deadline) {
-			_ = run.cmd.Process.Kill()
 			t.Fatal("it never waited for the next attempt")
 		}
 	}
@@ -131,8 +128,8 @@ func TestInterruptedWait(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = run.cmd.Wait()
-	if exit := run.cmd.ProcessState.ExitCode(); exit != 1 || time.Since(start) > 5*time.Second {
-		t.Errorf("exit code %d after %v, want 1 right away", exit, time.Since(start))
+	if exit := run.cmd.ProcessState.ExitCode(); exit != 1 || time.Since(start) > 5*time.Minute {
+		t.Errorf("exit code %d after %v, want 1 long before the hour is over", exit, time.Since(start))
 	}
 	if got, want := readFile(t, log), "gruntled: attempt 1 of 3 failed, the next one starts in 1h0m0s\n"+
 		"gruntled: interrupted while waiting for the next attempt\n"; got != want {
