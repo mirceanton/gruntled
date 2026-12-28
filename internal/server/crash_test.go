@@ -80,6 +80,20 @@ func remove(t *testing.T, files ...string) {
 func (e *environment) killedWhile(t *testing.T, hold, started string) (commit string) {
 	t.Helper()
 	commit, release := e.heldWhileKilled(t, hold, started, nil)
+	// Terragrunt outlives the server, and must not write to the test's directory while that is deleted.
+	t.Cleanup(func() {
+		calls, err := filepath.Glob(filepath.Join(e.calls, "*-terragrunt"))
+		if err != nil || len(calls) == 0 {
+			t.Errorf("got calls %q, %v", calls, err)
+		}
+		for _, call := range calls {
+			pid, err := strconv.Atoi(strings.TrimSuffix(filepath.Base(call), "-terragrunt"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			eventually(t, "the end of Terragrunt", func() bool { return syscall.Kill(pid, 0) != nil })
+		}
+	})
 	release()
 	return commit
 }

@@ -381,14 +381,18 @@ while read -r unit id commit repo <&3; do
   own="#### A checkout in the server's container"
   checkout=$(readme "$own" 1)
   if [[ $unit == database ]]; then
-    # As if the server had deleted its clone. The operator's own clone is in the container of the tests.
+    # As if the server had deleted its clone. The operator has one of their own.
     send=$(readme "$own" 3)
     send=${send//<commit>/$commit}
-    (
-      # shellcheck disable=SC2329 # The commands call it.
-      git() { docker exec "${prefix}stops" git -C "$repo" "$@"; }
-      eval "${send//<container>/${prefix}stopping}"
-    )
+    clone=$(mktemp -d "${TMPDIR:-/tmp}/${prefix}XXXXXX")
+    docker cp --quiet "${prefix}stops:$repo/.git" "$clone/.git"
+    sent=0
+    (cd "$clone" && eval "${send//<container>/${prefix}stopping}") || sent=$?
+    rm -rf "$clone"
+    if [[ $sent != 0 ]]; then
+      echo "FAIL: the README's commands don't send a checkout to the server's container" >&2
+      exit 1
+    fi
     checkout="$(readme "$own" 4)
 $(tail -n +5 <<<"$checkout")"
   fi
