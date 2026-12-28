@@ -390,6 +390,10 @@ func (a *applies) scheduleApply() error {
 
 // skipSchedule forgets that an apply is due if the newest commit may not be applied again. Only call it if that commit is known.
 func (a *applies) skipSchedule() (skipped bool, err error) {
+	if known, _ := a.about(); !known.ApplyDue {
+		// Every poll calls this, and an update would try again to save whatever couldn't be saved, and report it each time.
+		return false, nil
+	}
 	err = a.update(func(known *applied) {
 		if known.ApplyDue && !known.of(a.head).repeatable() {
 			known.ApplyDue, skipped = false, true
