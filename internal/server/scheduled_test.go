@@ -1045,6 +1045,10 @@ func TestDriftCheckThatIsEndedEarly(t *testing.T) {
 			if took := time.Since(began); took > 20*time.Second {
 				t.Errorf("the server took %s to end", took)
 			}
+			// Only a crash counts, because after a few the check is given up.
+			if saved := e.lastApplied(t); strings.Contains(saved, `"running": true`) != killed || !strings.Contains(saved, `"pending": true`) {
+				t.Errorf("got %s", saved)
+			}
 			remove(t, hold)
 			e.waitForTerragrunt(t)
 			stop := e.start(t)
@@ -1115,5 +1119,33 @@ func TestNewerCommitWhileAnAttemptIsPrepared(t *testing.T) {
 	e.waitForApplied(t, newest)
 	if count := strings.Count(e.log.String(), "could not apply"); count != 1 || len(e.of(t, "apply")) != 2 {
 		t.Errorf("got %d errors and applies %v", count, e.of(t, "apply"))
+	}
+}
+
+// The file can also become read-only between the time that is due and the check.
+func TestDriftCheckThatCannotBeRecordedAnyMore(t *testing.T) {
+	e, nextDay := scheduled(t, "GRUNTLED_DRIFT_SCHEDULE")
+	e.start(t)
+	hold := filepath.Join(e.calls, "hold")
+	write(t, hold, "")
+	e.open(t, 1)
+	eventually(t, "the plan", func() bool { return exists(filepath.Join(e.calls, "started")) })
+	nextDay()
+	eventually(t, "the check on disk", func() bool { return strings.Contains(e.lastApplied(t), `"pending": true`) })
+	e.waitForPoll(t)
+	writable := readOnly(t, e.state())
+	remove(t, hold)
+	eventually(t, "the problem", func() bool { return strings.Contains(e.log.String(), "could not check for drift") })
+	e.waitForPoll(t)
+	e.waitForPoll(t)
+	if len(e.of(t, "drift")) > 0 {
+		t.Error("a check started that isn't on record")
+	}
+	writable()
+	e.waitForRuns(t, "drift", 1)
+	for _, problem := range []string{"could not check for drift", "what was applied may be forgotten after a restart"} {
+		if lines := strings.Count(e.log.String(), problem); lines != 1 {
+			t.Errorf("the log says %d times: %s", lines, problem)
+		}
 	}
 }

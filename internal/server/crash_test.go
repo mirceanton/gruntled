@@ -970,3 +970,21 @@ func TestReasonIfTheCloneCannotBeRead(t *testing.T) {
 		t.Error("the log has the wrong reason")
 	}
 }
+
+// The stand-in refuses a unit if the space goes while others are applied. The commit isn't to blame then either.
+func TestUnitThatIsRefusedForSpace(t *testing.T) {
+	e := applying(t)
+	t.Setenv("GRUNTLED_RETRY_MAX_ATTEMPTS", "1")
+	e.started(t)
+	refuse := filepath.Join(e.calls, "broken-apply")
+	write(t, refuse, `mkdir -p "$plans/network"
+printf 'problem: gruntled refused to apply this, because there is too little space to keep a state that can'"'"'t be saved' >"$plans/network/tfplan.tfplan.apply"
+touch network/apply-fails`)
+	commit := e.push(t, "network", create)
+	eventually(t, "the problem", func() bool { return strings.Contains(e.log.String(), "there was too little space to apply every unit") })
+	remove(t, refuse)
+	e.waitForApplied(t, commit)
+	if applies := e.of(t, "apply"); applies[len(applies)-1]["attempt"] != 1.0 {
+		t.Errorf("got applies %v", applies)
+	}
+}
