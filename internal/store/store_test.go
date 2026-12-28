@@ -302,6 +302,16 @@ func TestEndOfKilledRuns(t *testing.T) {
 			t.Errorf("%s: got %+v", why, saved)
 		}
 	}
+	// One that was stopped at its time limit has failed.
+	tooLong := start(result.KindApply, &PullRequest{Head: head})
+	tooLong.MarkUnsaved()
+	tooLong.SetNotPlanned(result.KilledUnsafely)
+	if err := tooLong.Finish(Failed, now); err != nil {
+		t.Fatal(err)
+	}
+	if saved := readSaved(t, root, tooLong.ID); saved.Outcome() != DidFail || saved.NotPlanned != result.KilledUnsafely || !saved.unsaved {
+		t.Errorf("got %+v", saved)
+	}
 	if saved := readSaved(t, root, plan.ID); saved.Outcome() != WasInterrupted || saved.NotPlanned != "" {
 		t.Errorf("got plan %+v", saved)
 	}

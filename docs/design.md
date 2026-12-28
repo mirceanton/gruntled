@@ -1430,8 +1430,7 @@ The operator removes such a lock in a checkout of their own, which the README ex
 is only there while it runs. The clone is only read for that, and the lock's ID keeps the command from removing any other lock.
 
 **What the run and its check say.** `not_planned` in `run.json` holds what is known about an apply that was interrupted. One that was stopped at
-`RUN_TIMEOUT` can only have `killed_unsafely`. If its units were saved,
-they say more, and only `killed_unsafely` replaces what the check says about them:
+`RUN_TIMEOUT` can only have `killed_unsafely`. If the units were saved, they say more, and only `killed_unsafely` replaces what the check says about them:
 
 | Value | Meaning | Check |
 |---|---|---|
