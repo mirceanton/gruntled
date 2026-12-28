@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/xml"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
@@ -18,6 +19,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -254,25 +256,65 @@ func (r *planRun) waitForLock(t *testing.T) {
 	}
 }
 
+// storageForTwo returns the address of an S3 storage for two applies that wait for each other's locks. It refuses what refuse says.
+//
+// If OpenTofu can't get a lock, it asks who holds it. If that lock was released in between, it gives up, whatever -lock-timeout says. The
+// tests would hit that now and then, because the first apply ends soon after the second one starts to wait. So whoever asks too late gets
+// an answer all the same, waits, and tries again.
+func storageForTwo(t *testing.T, refuse func(*http.Request) bool) string {
+	t.Helper()
+	target, err := url.Parse(s3Endpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	isLock := func(r *http.Request) bool { return strings.HasSuffix(r.URL.Path, ".tflock") }
+	// What was last written to each lock, or would have been. OpenTofu only needs it to be complete.
+	var locks sync.Map
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	proxy.ModifyResponse = func(response *http.Response) error {
+		r := response.Request
+		if r.Method != http.MethodGet || !isLock(r) || response.StatusCode != http.StatusNotFound {
+			return nil
+		}
+		lock, found := locks.Load(r.URL.Path)
+		if !found {
+			return nil
+		}
+		_ = response.Body.Close()
+		text := lock.([]byte)
+		response.StatusCode, response.Status = http.StatusOK, "200 OK"
+		response.Body, response.ContentLength = io.NopCloser(bytes.NewReader(text)), int64(len(text))
+		response.Header = http.Header{"Content-Length": {strconv.Itoa(len(text))}, "Content-Type": {"application/json"}}
+		return nil
+	}
+	storage := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if refuse != nil && refuse(r) {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		if r.Method == http.MethodPut && isLock(r) {
+			text, err := io.ReadAll(r.Body)
+			if err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			locks.Store(r.URL.Path, text)
+			r.Body = io.NopCloser(bytes.NewReader(text))
+		}
+		proxy.ServeHTTP(w, r)
+	}))
+	t.Cleanup(storage.Close)
+	return storage.URL
+}
+
 // The first apply can't save the state of database, but it can still release the lock that the second one waits for. The second
 // one started when nothing was blocked, and still must not create the resource again.
 func TestUnsavedStateWhileAnotherApplyWaits(t *testing.T) {
 	t.Parallel()
 	project := appliedProject(t)
-	target, err := url.Parse(s3Endpoint)
-	if err != nil {
-		t.Fatal(err)
-	}
-	proxy := httputil.NewSingleHostReverseProxy(target)
-	storage := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/database/terraform.tfstate") {
-			w.WriteHeader(http.StatusForbidden)
-			return
-		}
-		proxy.ServeHTTP(w, r)
+	edit(t, filepath.Join(project, "backend.hcl"), s3Endpoint, storageForTwo(t, func(r *http.Request) bool {
+		return r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/database/terraform.tfstate")
 	}))
-	t.Cleanup(storage.Close)
-	edit(t, filepath.Join(project, "backend.hcl"), s3Endpoint, storage.URL)
 	applyScenario(t, "slow-apply", project)
 	finish, created := filepath.Join(t.TempDir(), "finish"), filepath.Join(t.TempDir(), "created")
 	edit(t, filepath.Join(project, "infrastructure/database/main.tf"), "while :;", "echo x >>"+created+"; while ! [ -e "+finish+" ];")
@@ -310,15 +352,8 @@ func TestTwoAppliesOfAUnit(t *testing.T) {
 		t.Run("locks: "+strconv.FormatBool(locks), func(t *testing.T) {
 			t.Parallel()
 			project := appliedProject(t)
-			if locks {
-				// Both applies would reach these at about the same time. If a lock in S3 is released just when OpenTofu asks who holds it, OpenTofu
-				// gives up instead of waiting.
-				for _, dependent := range []string{"app", "dns"} {
-					if err := os.RemoveAll(filepath.Join(project, "infrastructure", dependent)); err != nil {
-						t.Fatal(err)
-					}
-				}
-			} else {
+			edit(t, filepath.Join(project, "backend.hcl"), s3Endpoint, storageForTwo(t, nil))
+			if !locks {
 				edit(t, filepath.Join(project, "root.hcl"), "use_lockfile                = true", "use_lockfile                = false")
 			}
 			applyScenario(t, "slow-apply", project)
