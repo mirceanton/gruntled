@@ -120,9 +120,9 @@ func ToolVersions(ctx context.Context, dir string, env []string, log io.Writer) 
 	return Versions{Terragrunt: terragrunt, OpenTofu: tofu}, errors.Join(terragruntErr, tofuErr)
 }
 
-// ErrUnsavedByHook means that a plan left a state that couldn't be saved, or may have. A plan saves none itself, but a hook in it can
-// apply something. If the state is in the downloads, they stay.
-var ErrUnsavedByHook = errors.New("a hook may have left a state that couldn't be saved")
+// ErrUnsavedByHook means that a state may not be saved after a plan. A plan saves none itself, but a hook in it can apply something. The
+// state can also be from another apply in the same project, which nobody can tell apart. If it is in the downloads, they stay.
+var ErrUnsavedByHook = errors.New("a hook, or another apply in this project, may have left a state that couldn't be saved")
 
 // PlanAll plans every unit under dir and returns them sorted by name. A unit that fails to plan is not an error.
 //

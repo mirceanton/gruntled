@@ -924,9 +924,9 @@ func TestApplyThatTakesTooLongIsNotRepeated(t *testing.T) {
 	if applies := e.of(t, "apply"); len(applies) != 1 || applies[0]["status"] != "failed" {
 		t.Errorf("got applies %v", applies)
 	}
-	if !strings.Contains(e.log.String(), "it took longer than GRUNTLED_RUN_TIMEOUT. It isn't tried again until the branch changes") {
-		t.Error("the log doesn't say why")
-	}
+	eventually(t, "the reason in the log", func() bool {
+		return strings.Contains(e.log.String(), "it took longer than GRUNTLED_RUN_TIMEOUT. It isn't tried again until the branch changes")
+	})
 }
 
 // Nobody can tell what has changed since a commit that is gone, so everything is applied.

@@ -1858,9 +1858,8 @@ func TestTimeLimit(t *testing.T) {
 	if run["status"] != "failed" || err != nil || !strings.Contains(string(log), "time limit") {
 		t.Errorf("got run %v with log %q and error %v", run, log, err)
 	}
-	if !strings.Contains(e.log.String(), "it took longer than GRUNTLED_RUN_TIMEOUT") {
-		t.Error("the log doesn't say why")
-	}
+	// The check comes first.
+	eventually(t, "the reason in the log", func() bool { return strings.Contains(e.log.String(), "it took longer than GRUNTLED_RUN_TIMEOUT") })
 	release()
 	e.check(t, e.open(t, 2))
 	if runs := e.runs(t); len(runs) != 2 {

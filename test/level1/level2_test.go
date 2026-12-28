@@ -236,6 +236,24 @@ func TestStorageFailsDuringApply(t *testing.T) {
 	}
 }
 
+// waitForLock waits until this apply waits for the state lock that another one holds on database. On a slow machine, OpenTofu also says
+// that it is acquiring a lock when nobody else holds it. So this looks only at what it printed for database, and only in this run.
+func (r *planRun) waitForLock(t *testing.T) {
+	t.Helper()
+	for deadline := time.Now().Add(patience); ; time.Sleep(100 * time.Millisecond) {
+		// The log is there from the start of the run to its end.
+		logs, _ := filepath.Glob(filepath.Join(r.scratch, "*/log.txt"))
+		if len(logs) == 1 {
+			if log, err := os.ReadFile(logs[0]); err == nil && strings.Contains(string(log), "[database] tofu: Acquiring state lock") {
+				return
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the second apply never waited for the lock")
+		}
+	}
+}
+
 // The first apply can't save the state of database, but it can still release the lock that the second one waits for. The second
 // one started when nothing was blocked, and still must not create the resource again.
 func TestUnsavedStateWhileAnotherApplyWaits(t *testing.T) {
@@ -262,15 +280,7 @@ func TestUnsavedStateWhileAnotherApplyWaits(t *testing.T) {
 	first := startSlowApply(t, project)
 	second := newRun(t, "apply", project)
 	second.start(t)
-	for deadline := time.Now().Add(patience); ; time.Sleep(100 * time.Millisecond) {
-		// Only the second one has to wait for a lock.
-		if exec.Command("grep", "-rq", "Acquiring state lock", filepath.Join(project, "infrastructure/.gruntled/blocked")).Run() == nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("the second apply never waited for the lock")
-		}
-	}
+	second.waitForLock(t)
 	if err := os.WriteFile(finish, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -310,12 +320,7 @@ func TestTwoAppliesOfAUnit(t *testing.T) {
 			second := newRun(t, "apply", project)
 			second.start(t)
 			if locks {
-				for deadline := time.Now().Add(patience); exec.Command("grep", "-rq", "Acquiring state lock",
-					filepath.Join(project, "infrastructure/.gruntled/blocked")).Run() != nil; time.Sleep(100 * time.Millisecond) {
-					if time.Now().After(deadline) {
-						t.Fatal("the second apply never waited for the lock")
-					}
-				}
+				second.waitForLock(t)
 			} else {
 				_ = second.cmd.Wait()
 				second.checkStatuses(t, map[string]string{"database": "failed"})
