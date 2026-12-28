@@ -268,6 +268,25 @@ func LastApplies(root string) ([]*Run, error) {
 	return applies, problems
 }
 
+// DriftSummary returns the public result of a drift check that is over.
+func DriftSummary(root, id string) (result.PublicSummary, error) {
+	runs, err := OpenRuns(root, time.Now)
+	if err != nil {
+		return result.PublicSummary{}, err
+	}
+	for _, known := range runs.ids {
+		if known.name != id || known.kind != result.KindDrift {
+			continue
+		}
+		run := &Run{ID: id, Dir: runs.dir(known)}
+		if err := run.Refresh(); err != nil {
+			return result.PublicSummary{}, err
+		}
+		return run.Summary()
+	}
+	return result.PublicSummary{}, fs.ErrNotExist
+}
+
 // Discard deletes a run that hasn't finished, as if it had never started.
 func (r *Run) Discard() error {
 	temporary, err := os.MkdirTemp(filepath.Dir(r.Dir), temporaryPrefix)

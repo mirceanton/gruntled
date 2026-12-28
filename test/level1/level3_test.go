@@ -1330,6 +1330,313 @@ terraform {
 	}
 }
 
+// TestSchedules plays GitHub for servers that check for drift every minute. test/level3.sh starts them one after another, and only the
+// second one applies.
+func TestSchedules(t *testing.T) {
+	var beats, storageDown atomic.Int64
+	target, err := url.Parse(s3Endpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	for address, handler := range map[string]http.HandlerFunc{
+		// The path is what test/level3.sh gave the server.
+		":9200": func(_ http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/ping/fake-heartbeat-token" {
+				beats.Add(1)
+			}
+		},
+		":9100": func(w http.ResponseWriter, r *http.Request) {
+			if storageDown.Load() > 0 {
+				panic(http.ErrAbortHandler)
+			}
+			proxy.ServeHTTP(w, r)
+		},
+	} {
+		other := &http.Server{Addr: address, ReadHeaderTimeout: time.Minute, Handler: handler}
+		go func() { _ = other.ListenAndServe() }()
+		t.Cleanup(func() { _ = other.Close() })
+	}
+	hub := serveSecrets(t)
+	hub.AllowIssues()
+	theirs := hub.AddIssue(0, "Drift", "<!-- gruntled drift -->")
+	state := func(state string) {
+		t.Helper()
+		waitFor(t, "the state "+state, func() bool {
+			return strings.Contains(metrics(t, "runner"), `gruntled_drift_state{state="`+state+`"} 1`+"\n")
+		})
+	}
+	issue := func(state, title string) {
+		t.Helper()
+		waitFor(t, "an issue that is "+state+": "+title, func() bool {
+			issues := hub.OwnIssues()
+			return len(issues) == 1 && issues[0].State == state && strings.Contains(issues[0].Title, title)
+		})
+	}
+
+	t.Log("a commit that isn't applied yet")
+	waitFor(t, "the server", func() bool {
+		response, err := http.Get("http://runner:8081/metrics")
+		if err == nil {
+			_ = response.Body.Close()
+		}
+		return err == nil
+	})
+	state("clean")
+	before := len(runs(t, "drift"))
+	applyScenario(t, "create", hub.Work)
+	edit(t, filepath.Join(hub.Work, "backend.hcl"), s3Endpoint, "http://github:9100")
+	created := hub.Push(t)
+	waitFor(t, "a scheduled check", func() bool { return len(runs(t, "drift")) > before })
+	state("clean")
+	replaced := func(done, next string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join("/data", done), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, "the next server", func() bool { return exists(filepath.Join("/data", next)) })
+	}
+	replaced("unapplied", "often")
+
+	t.Log("the scheduled apply")
+	waitFor(t, "the apply", func() bool { return len(hub.Checks(created)) == 1 })
+	if check := hub.Checks(created)[0]; check.Conclusion != "success" || check.Output.Title != "Applied to 7 units" {
+		t.Errorf("got %+v", check)
+	}
+	replaced("applied", "again")
+	applies := len(runs(t, "apply"))
+	state("clean")
+	if issues := hub.OwnIssues(); len(issues) > 0 {
+		t.Errorf("got issues %+v although nothing has drifted", issues)
+	}
+
+	t.Log("drift")
+	applyScenario(t, "drift", hub.Work)
+	issue("open", "Drift in 1 unit")
+	state("drifted")
+	expectUI(t, public+"/", "1 unit has drifted", "dns")
+
+	t.Log("a failed check while the issue is open")
+	storageDown.Store(1)
+	issue("open", "Not every unit could be checked for drift")
+	state("incomplete")
+	storageDown.Store(0)
+	issue("open", "Drift in 1 unit")
+
+	t.Log("somebody undoes the drift")
+	shell(t, filepath.Join(hub.Work, "infrastructure/dns"), "terragrunt apply -auto-approve --non-interactive")
+	issue("closed", "")
+	state("clean")
+	expectUI(t, public+"/", "match the code", "The next drift check is at")
+	if found := runs(t, "apply"); len(found) != applies {
+		t.Errorf("got applies %v, want %d", found, applies)
+	}
+	for _, issue := range hub.Issues() {
+		if issue.Number == theirs && (issue.State != "open" || issue.Title != "Drift") {
+			t.Errorf("somebody else's issue was changed: %+v", issue)
+		}
+	}
+	if beats.Load() == 0 {
+		t.Error("the heartbeat address was never called")
+	}
+	for _, private := range []string{marker, "terraform_data", "apex", "fake-heartbeat-token"} {
+		if strings.Contains(hub.Received()+metrics(t, "runner"), private) {
+			t.Errorf("GitHub or the metrics got %q", private)
+		}
+	}
+}
+
+// TestScheduleStops plays GitHub for two servers that share a volume and only apply on a schedule: one whose time comes each minute, and one whose
+// time never comes. test/level3.sh swaps, stops and kills them when this test asks for it.
+func TestScheduleStops(t *testing.T) {
+	const state = "infrastructure/database/terraform.tfstate"
+	target, err := url.Parse(s3Endpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// While hold is set, OpenTofu doesn't get the state of a unit, so no plan ends.
+	var hold, held atomic.Bool
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	storage := &http.Server{Addr: ":9100", ReadHeaderTimeout: time.Minute, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		for r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, state) && hold.Load() && r.Context().Err() == nil {
+			held.Store(true)
+			time.Sleep(50 * time.Millisecond)
+		}
+		proxy.ServeHTTP(w, r)
+	})}
+	go func() { _ = storage.ListenAndServe() }()
+	t.Cleanup(func() { _ = storage.Close() })
+	hub := serveSecrets(t)
+	backend, main := filepath.Join(hub.Work, "backend.hcl"), filepath.Join(hub.Work, "infrastructure/database/main.tf")
+	settings, err := os.ReadFile(backend)
+	if err != nil {
+		t.Fatal(err)
+	}
+	object := regexp.MustCompile(`s3_bucket += "(.*)"`).FindStringSubmatch(string(settings))[1] + "/" + state
+	edit(t, backend, s3Endpoint, "http://github:9100")
+	hub.Push(t)
+
+	// turn makes the script do something, and waits until that is done.
+	turn := func(name string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join("/data", name), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, name, func() bool { return exists(filepath.Join("/data", name+"-done")) })
+	}
+	heldUp := func() {
+		t.Helper()
+		waitFor(t, "a plan that can't end", held.Load)
+	}
+	ends := func(kind string) (statuses []string) {
+		t.Helper()
+		for _, dir := range runs(t, kind) {
+			var run struct {
+				Status string
+				Why    string `json:"not_planned"`
+			}
+			if data, err := os.ReadFile(filepath.Join(dir, "run.json")); err != nil {
+				t.Fatal(err)
+			} else if err := json.Unmarshal(data, &run); err != nil {
+				t.Fatal(err)
+			}
+			statuses = append(statuses, strings.TrimSpace(run.Status+" "+run.Why))
+		}
+		return statuses
+	}
+	expectEnds := func(kind string, want ...string) {
+		t.Helper()
+		if got := ends(kind); !slices.Equal(got, want) {
+			t.Errorf("got %q, want %q", got, want)
+		}
+	}
+	metric := func(line string) bool {
+		response, err := http.Get("http://runner:8081/metrics")
+		if err != nil {
+			return false
+		}
+		_ = response.Body.Close()
+		return strings.Contains(metrics(t, "runner"), line+"\n")
+	}
+	notBlocked := func() {
+		t.Helper()
+		if blocks, err := filepath.Glob("/data/state/blocked/*.json"); err != nil || len(blocks) > 0 {
+			t.Errorf("got blocks %q, %v", blocks, err)
+		}
+	}
+	applied := func(commit string) {
+		t.Helper()
+		waitFor(t, "the apply of "+commit, func() bool {
+			checks := hub.Checks(commit)
+			return len(checks) > 0 && checks[len(checks)-1].Output.Title == "Applied to 7 units"
+		})
+	}
+	trigger := func(value string) (commit string) {
+		t.Helper()
+		data, err := os.ReadFile(main)
+		if err != nil {
+			t.Fatal(err)
+		}
+		before, _, _ := strings.Cut(string(data), "\n# slow\n")
+		text := fmt.Sprintf(`%s
+# slow
+resource "terraform_data" "slow" {
+  triggers_replace = "%[2]s"
+  provisioner "local-exec" {
+    command = "touch /data/%[2]s-started && while ! [ -e /data/%[2]s-finish ]; do sleep 0.1; done"
+  }
+}
+`, before, value)
+		if err := os.WriteFile(main, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return hub.Push(t)
+	}
+	started := func(value string) func() bool {
+		return func() bool { return exists("/data/" + value + "-started") }
+	}
+	finish := func(value string) {
+		t.Helper()
+		if err := os.WriteFile("/data/"+value+"-finish", nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Log("a kill and a stop during a drift check")
+	hold.Store(true)
+	turn("begin")
+	heldUp()
+	turn("drift-kill")
+	held.Store(false)
+	turn("drift-killed")
+	heldUp()
+	turn("drift-stop")
+	expectEnds("drift", "interrupted", "interrupted")
+	notBlocked()
+	hold.Store(false)
+	turn("drift-stopped")
+	waitFor(t, "a clean drift check", func() bool { return metric(`gruntled_drift_state{state="clean"} 1`) })
+	expectEnds("drift", "interrupted", "interrupted", "succeeded")
+	if !metric("gruntled_apply_blocked 0") || !metric("gruntled_apply_gave_up 0") {
+		t.Errorf("got metrics\n%s", metrics(t, "runner"))
+	}
+
+	t.Log("a kill during a scheduled apply that has changed nothing yet")
+	finish("early")
+	early := trigger("early")
+	held.Store(false)
+	hold.Store(true)
+	turn("plan")
+	heldUp()
+	turn("plan-kill")
+	hold.Store(false)
+	turn("plan-killed")
+	applied(early)
+	expectEnds("apply", "interrupted killed_early", "succeeded")
+
+	t.Log("a stop during a scheduled apply")
+	late := trigger("late")
+	turn("apply")
+	waitFor(t, "the apply", started("late"))
+	turn("apply-stop")
+	notBlocked()
+	finish("late")
+	turn("apply-stopped")
+	applied(late)
+	if got := ends("apply"); len(got) != 4 || got[2] != "interrupted" || got[3] != "succeeded" {
+		t.Errorf("got applies %q", got)
+	}
+
+	t.Log("a kill during a scheduled apply that loses a state")
+	lost := trigger("lost")
+	turn("lose")
+	waitFor(t, "the apply", started("lost"))
+	turn("lose-kill")
+	turn("lose-killed")
+	waitFor(t, "the metrics", func() bool { return metric("gruntled_apply_blocked 1") && metric("gruntled_apply_gave_up 1") })
+	waitFor(t, "the check", func() bool { return len(hub.Checks(lost)) > 0 && hub.Checks(lost)[0].Conclusion != "" })
+	if check := hub.Checks(lost)[0]; check.Conclusion != "failure" || check.Output.Title != "Interrupted, and a state may not be saved" {
+		t.Errorf("got check %+v", check)
+	}
+	if metric(`gruntled_drift_state{state="clean"} 1`) {
+		t.Error("drift is clean although not every unit was applied")
+	}
+	if _, err := s3("DELETE", object+".tflock"); err != nil {
+		t.Fatal(err)
+	}
+	finish("lost")
+	applies := len(ends("apply"))
+	turn("unblock")
+	// The time of the schedule comes in between.
+	time.Sleep(70 * time.Second)
+	if got := ends("apply"); len(got) != applies || !metric("gruntled_apply_gave_up 1") || !metric("gruntled_apply_blocked 0") {
+		t.Errorf("got applies %q and metrics\n%s", got, metrics(t, "runner"))
+	}
+	finish("next")
+	applied(trigger("next"))
+	waitFor(t, "the metrics", func() bool { return metric("gruntled_apply_gave_up 0") })
+}
+
 // TestAttempts plays GitHub for a server that test/level3.sh kills during each attempt to plan the first pull request. The
 // server has 2 GB of memory, and a volume and secrets of its own.
 func TestAttempts(t *testing.T) {

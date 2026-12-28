@@ -12,19 +12,17 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
-	// The image has no time zones of its own, and TZ says which one to show.
-	_ "time/tzdata"
 
+	"github.com/mirceanton/gruntled/internal/clock"
 	"github.com/mirceanton/gruntled/internal/health"
+	"github.com/mirceanton/gruntled/internal/publicurl"
 	"github.com/mirceanton/gruntled/internal/run"
 	"github.com/mirceanton/gruntled/internal/store"
 )
@@ -164,23 +162,18 @@ type answer struct {
 // problem is about one run, or about the whole results directory if run is empty.
 type problem struct{ run string }
 
-// basePath is what the path in PublicURL can look like. The rest could mean something else to ServeMux or a proxy.
-var basePath = regexp.MustCompile(`^(/[A-Za-z0-9_~-][A-Za-z0-9._~-]*)*$`)
-
 // New returns the pages. What it writes to log can be public.
 func New(config Config, log *slog.Logger) (http.Handler, error) {
 	h := &handler{Config: config, log: log, building: make(chan struct{}, atOnce)}
 	base := ""
+	if err := clock.CheckZone(); err != nil {
+		return nil, err
+	}
 	if config.PublicURL != "" {
-		public, err := url.Parse(config.PublicURL)
-		if err != nil || public.Hostname() == "" || public.Scheme != "http" && public.Scheme != "https" {
-			return nil, errors.New("GRUNTLED_PUBLIC_URL must be the URL of the private UI")
+		var err error
+		if h.publicHost, base, err = publicurl.Parse(config.PublicURL); err != nil {
+			return nil, err
 		}
-		base = strings.TrimRight(public.EscapedPath(), "/")
-		if !basePath.MatchString(base) {
-			return nil, errors.New("the path in GRUNTLED_PUBLIC_URL can only have letters, digits and . _ ~ - between its slashes, and no part can start with a dot")
-		}
-		h.publicHost = strings.ToLower(public.Hostname())
 	}
 	h.pages = template.Must(pages.Clone()).Funcs(template.FuncMap{"link": func(path string) string { return base + path }})
 	mux := http.NewServeMux()

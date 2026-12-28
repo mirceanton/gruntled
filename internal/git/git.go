@@ -79,10 +79,22 @@ func FetchBranch(ctx context.Context, dir, remoteURL, header, branch string) err
 	}
 	_, err := run(ctx, "", "init", "--quiet", "--bare", empty)
 	if err == nil {
-		err = remote(ctx, empty, header, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--depth=1", "--filter=tree:0",
+		_, err = remote(ctx, empty, header, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--depth=1", "--filter=tree:0",
 			remoteURL, "refs/heads/"+branch)
 	}
 	return errors.Join(err, os.RemoveAll(empty))
+}
+
+// RemoteHead asks a remote for the newest commit of a branch. It returns nothing if there is no such branch.
+func RemoteHead(ctx context.Context, remoteURL, header, branch string) (string, error) {
+	found, err := remote(ctx, "", header, "ls-remote", "--quiet", remoteURL, "refs/heads/"+branch)
+	for line := range strings.Lines(found) {
+		// The pattern also matches the end of longer names.
+		if commit, name, _ := strings.Cut(strings.TrimSpace(line), "\t"); err == nil && name == "refs/heads/"+branch {
+			return commit, nil
+		}
+	}
+	return "", err
 }
 
 // fetch fetches a branch, and commits if there are any.
@@ -90,7 +102,7 @@ func fetch(ctx context.Context, dir, remoteURL, header, branch string, commits .
 	if err := prepare(ctx, dir); err != nil {
 		return err
 	}
-	err := remote(ctx, dir, header, append([]string{"fetch", "--quiet", "--no-tags", "--no-write-fetch-head", remoteURL,
+	_, err := remote(ctx, dir, header, append([]string{"fetch", "--quiet", "--no-tags", "--no-write-fetch-head", remoteURL,
 		"+refs/heads/" + branch + ":refs/heads/" + branch}, commits...)...)
 	switch {
 	case err == nil || ctx.Err() != nil || errors.Is(err, ErrSlow):
@@ -114,7 +126,7 @@ func ValidBranch(ctx context.Context, name string) bool {
 }
 
 // remote runs a git command that uses the network.
-func remote(ctx context.Context, dir, header string, args ...string) error {
+func remote(ctx context.Context, dir, header string, args ...string) (string, error) {
 	limited, cancel := context.WithTimeout(ctx, fetchLimit)
 	defer cancel()
 	cmd := command(limited, dir, args...)
@@ -123,11 +135,11 @@ func remote(ctx context.Context, dir, header string, args ...string) error {
 		// Fewer bytes per second than this, for this many seconds, count as stalled.
 		"GIT_CONFIG_KEY_1=http.lowSpeedLimit", "GIT_CONFIG_VALUE_1=1",
 		"GIT_CONFIG_KEY_2=http.lowSpeedTime", fmt.Sprintf("GIT_CONFIG_VALUE_2=%d", int(stallLimit.Seconds())))
-	_, err := output(cmd)
+	found, err := output(cmd)
 	if err != nil && ctx.Err() == nil && limited.Err() != nil {
-		return fmt.Errorf("%w (limit %v): %w", ErrSlow, fetchLimit, err)
+		return "", fmt.Errorf("%w (limit %v): %w", ErrSlow, fetchLimit, err)
 	}
-	return err
+	return found, err
 }
 
 // removeLeftovers deletes what a git that was killed left behind in the bare repo in dir, such as part of a download.

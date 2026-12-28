@@ -34,7 +34,7 @@ type monitor struct {
 	started time.Duration
 	// stopping means that the server stops, so there are no more polls.
 	stopping bool
-	// worked is when a poll last listed the pull requests.
+	// worked is when a poll last listed the pull requests, and found the branch if the server needs it.
 	worked clock.Moment
 	// scrape is what is being collected for a request, or nil.
 	scrape *scrape
@@ -75,7 +75,7 @@ func (m *monitor) pollWorked() {
 	m.worked = m.clock.Notice(m.clock.Now())
 }
 
-// lastPoll returns when a poll last listed the pull requests. It is zero if none ever did.
+// lastPoll returns when a poll last worked. It is zero if none ever did.
 func (m *monitor) lastPoll() time.Time {
 	m.mu.Lock()
 	defer m.mu.Unlock()

@@ -8,7 +8,7 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 # shellcheck source=test/common.sh
 source "$root/test/common.sh"
-remove_on_exit runner second bound-first bound-second ui level3 crashing crashes rustfs network network2 secrets secrets2 data data2 downloads killed network3 secrets3 data3 filled small network4 secrets4 data4 tight tiny network5 secrets5 data5 applies applying applying-ui network6 secrets6 data6 stops stopping hurried network7 secrets7 data7 image
+remove_on_exit runner second bound-first bound-second ui level3 crashing crashes rustfs network network2 secrets secrets2 data data2 downloads killed network3 secrets3 data3 filled small network4 secrets4 data4 tight tiny network5 secrets5 data5 applies applying applying-ui network6 secrets6 data6 stops stopping hurried network7 secrets7 data7 schedules scheduled scheduled-often scheduled-again scheduled-ui network8 secrets8 data8 schedule-stops timed-rare timed-often network9 secrets9 data9 image
 
 start_rustfs &
 docker build --quiet --tag "${prefix}image" "$root" >/dev/null
@@ -238,6 +238,113 @@ start_tests tight 5 SmallVolume
 start_runner tiny 5 --memory 2g --memory-swap 2g --env GRUNTLED_POLL_INTERVAL=200ms
 expect_tests tight tiny
 
+# expect_stop <name>: fails unless a server has stopped normally.
+expect_stop() {
+  if [[ $(docker inspect --format '{{.State.Running}} {{.State.ExitCode}}' "$prefix$1") != "false 0" ]]; then
+    echo "FAIL: the server '$1' didn't stop normally:" >&2
+    docker logs "$prefix$1" >&2
+    return 1
+  fi
+}
+
+# The scenarios with schedules mostly wait for the next minute, so they run in the background, next to the others.
+# start_scheduled <name> <schedule>: starts a server that applies then, checks for drift every minute and has an issue about it.
+start_scheduled() {
+  start_runner "$1" 8 --memory 2g --memory-swap 2g --env "GRUNTLED_APPLY_SCHEDULE=$2" \
+    --env 'GRUNTLED_DRIFT_SCHEDULE=* * * * *' --env GRUNTLED_DRIFT_ISSUE=true \
+    --env GRUNTLED_HEARTBEAT_URL=http://github:9200/ping/fake-heartbeat-token
+}
+# replace_scheduled <name> <new name> <schedule> <file>: replaces a server, and tells the tests once the new one is healthy.
+replace_scheduled() {
+  docker stop "$prefix$1" >/dev/null
+  start_scheduled "$2" "$3"
+  wait_until_healthy "$2"
+  docker exec "${prefix}schedules" touch "$4"
+}
+# run_schedules: an apply without a push, and drift checks with an issue about their result.
+run_schedules() {
+  local log name private
+  docker network create "${prefix}network8" >/dev/null
+  docker network connect --alias rustfs "${prefix}network8" "${prefix}rustfs"
+  start_tests schedules 8 Schedules
+  # Every part takes as long as it needs, so a slow machine misses nothing. The first and the last server only apply on a leap day.
+  start_scheduled scheduled '0 0 29 2 *'
+  docker run --detach --name "${prefix}scheduled-ui" --memory 512m --network "${prefix}network8" --network-alias ui --read-only --cap-drop ALL \
+    --mount "type=volume,source=${prefix}data8,target=/data/results,volume-subpath=results,readonly" \
+    --env GRUNTLED_PUBLIC_URL=https://gruntled.example.invalid "${prefix}image" ui >/dev/null
+  wait_for_file schedules /data/unapplied scheduled
+  replace_scheduled scheduled scheduled-often '*/3 * * * *' /data/often
+  wait_for_file schedules /data/applied scheduled-often
+  replace_scheduled scheduled-often scheduled-again '0 0 29 2 *' /data/again
+  expect_tests schedules scheduled-again
+  log=$(for name in scheduled scheduled-often scheduled-again; do docker logs "$prefix$name" 2>&1; done)
+  for private in FAKE-SENSITIVE-MARKER terraform_data gruntled-test-fake-secret fake-heartbeat-token; do
+    if [[ $log == *"$private"* ]]; then
+      echo "FAIL: the log of a server with schedules contains '$private'" >&2
+      exit 1
+    fi
+  done
+}
+run_schedules &
+schedules=$!
+
+# start_timed <name> <schedule>: starts a server that only applies then, or starts it again.
+start_timed() {
+  if docker inspect "$prefix$1" >/dev/null 2>&1; then
+    docker start "$prefix$1" >/dev/null
+    return
+  fi
+  start_runner "$1" 9 --memory 2g --memory-swap 2g --env "GRUNTLED_APPLY_SCHEDULE=$2" --env GRUNTLED_RETRY_INITIAL_BACKOFF=1s \
+    --env GRUNTLED_SHUTDOWN_TIMEOUT=20s
+}
+rare() { start_timed timed-rare '0 0 29 2 *'; }
+often() { start_timed timed-often '* * * * *'; }
+# turn <file> <command>...: does something once the tests have asked for it, and tells them that it is done.
+turn() {
+  wait_for_file schedule-stops "/data/$1"
+  "${@:2}"
+  docker exec "${prefix}schedule-stops" touch "/data/$1-done"
+}
+stop_timed() {
+  docker stop --time 20 "${prefix}timed-$1" >/dev/null
+  expect_stop "timed-$1"
+}
+kill_timed() { docker kill "${prefix}timed-$1" >/dev/null; }
+swap_to_often() {
+  stop_timed rare
+  often
+}
+unblock_timed() {
+  docker exec "${prefix}timed-rare" gruntled unblock >/dev/null
+  swap_to_often
+}
+# run_schedule_stops: servers that are stopped or killed during a drift check and during scheduled applies. Whatever has to be done again is up to
+# one whose own schedule never comes.
+run_schedule_stops() {
+  docker network create "${prefix}network9" >/dev/null
+  docker network connect --alias rustfs "${prefix}network9" "${prefix}rustfs"
+  start_tests schedule-stops 9 ScheduleStops
+  turn begin rare
+  turn drift-kill kill_timed rare
+  turn drift-killed rare
+  turn drift-stop stop_timed rare
+  turn drift-stopped rare
+  turn plan swap_to_often
+  turn plan-kill kill_timed often
+  turn plan-killed rare
+  turn apply swap_to_often
+  turn apply-stop stop_timed often
+  turn apply-stopped rare
+  turn lose swap_to_often
+  turn lose-kill kill_timed often
+  turn lose-killed rare
+  turn unblock unblock_timed
+  expect_tests schedule-stops timed-often
+  wait_for_log timed-often "may not apply this commit"
+}
+run_schedule_stops &
+schedule_stops=$!
+
 # Applies during which the server is stopped or killed.
 docker network create "${prefix}network7" >/dev/null
 docker network connect --alias rustfs "${prefix}network7" "${prefix}rustfs"
@@ -245,14 +352,6 @@ start_tests stops 7 Stops
 start_stopping() {
   start_runner "$1" 7 --memory 2g --memory-swap 2g --env GRUNTLED_APPLY_ON_PUSH=true --env GRUNTLED_RETRY_INITIAL_BACKOFF=1s \
     --env GRUNTLED_RETRY_MAX_ATTEMPTS=2 "${@:2}"
-}
-# expect_stop <name>: fails unless a server has stopped normally.
-expect_stop() {
-  if [[ $(docker inspect --format '{{.State.Running}} {{.State.ExitCode}}' "$prefix$1") != "false 0" ]]; then
-    echo "FAIL: the server '$1' didn't stop normally during an apply:" >&2
-    docker logs "$prefix$1" >&2
-    return 1
-  fi
 }
 start_stopping stopping
 wait_for_file stops /data/stop-started stopping
@@ -415,6 +514,9 @@ if [[ $(docker logs "${prefix}stopping" 2>&1) == *"$(docker inspect --format '{{
   echo "FAIL: the server's log says who holds a lock" >&2
   exit 1
 fi
+# The tests that ran in the background.
+wait "$schedules"
+wait "$schedule_stops"
 
 # A server that is killed must not keep the next one from starting.
 docker start "${prefix}runner" >/dev/null

@@ -168,10 +168,9 @@ func (s *server) loadApplies() (problems []problem) {
 		head := crashed.attempts.Head
 		lost, next := "every state is saved", "it is tried again"
 		if crashed.lost {
-			lost = "a state may not be saved"
-		}
-		if known, _ := s.applies.about(); known.of(head).GaveUp {
-			next = "it isn't applied again, only the next push"
+			lost, next = "a state may not be saved", "it isn't applied again, only the next push"
+		} else if known, _ := s.applies.about(); known.of(head).GaveUp {
+			next = "it " + s.afterGivingUp(known.of(head))
 		}
 		s.log.Warn("the server was killed while it applied this", "commit", head, "found", lost, "next", next)
 	}
@@ -197,11 +196,57 @@ func (s *server) saveApplies() (problems []problem) {
 	return problems
 }
 
-// pollBranch queues what the newest commit of the branch needs. It returns what waits for that, the results that must be posted
-// and what is wrong.
-func (s *server) pollBranch(ctx context.Context, blocked bool) (waiting []store.PullRequest, unposted []posting, problems []problem) {
+// afterGivingUp says when a commit that was given up is applied again.
+func (s *server) afterGivingUp(attempts applyAttempts) string {
+	if s.config.applySchedule != nil && attempts.repeatable() {
+		return "isn't tried again until the branch changes or GRUNTLED_APPLY_SCHEDULE asks for it"
+	}
+	return "isn't tried again until the branch changes"
+}
+
+// watchSchedules saves what is due as soon as its time comes, until ctx is cancelled. It needs neither a poll nor GitHub, so a restart
+// at any time loses nothing.
+func (s *server) watchSchedules(ctx context.Context) {
+	for ctx.Err() == nil {
+		_ = s.askSchedules()
+		// The clock can be changed, so this never sleeps for long.
+		wait := s.config.pollInterval
+		for _, table := range []*timetable{s.applyTimes, s.driftTimes} {
+			if left := table.comes().Sub(wallClock()); left > 0 {
+				wait = min(wait, left)
+			}
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(wait):
+		}
+	}
+	// No poll comes after this one.
+	s.remembered(s.askSchedules())
+}
+
+// askSchedules saves what has to be done because its time has come. If that fails, the next poll reports it and tries again. It is safe
+// for concurrent use.
+func (s *server) askSchedules() (err error) {
 	if s.applies == nil || !s.applies.loaded() {
-		return nil, nil, nil
+		return nil
+	}
+	if at := s.applyTimes.passed(); !at.IsZero() {
+		err = s.applies.scheduleApply()
+		s.log.Info("an apply is due", "scheduled", at)
+	}
+	if at := s.driftTimes.passed(); !at.IsZero() {
+		err = errors.Join(err, s.applies.scheduleDrift(at))
+		s.log.Info("a drift check is due", "scheduled", at)
+	}
+	return err
+}
+
+// pollBranch queues what the newest commit of the branch needs. It returns what waits for that, the results that must be posted
+// and what is wrong. asked is false if it needed that commit, but couldn't ask for it.
+func (s *server) pollBranch(ctx context.Context, blocked bool) (waiting []store.PullRequest, unposted []posting, asked bool, problems []problem) {
+	if s.applies == nil || !s.applies.loaded() {
+		return nil, nil, true, nil
 	}
 	fail := func(message, why string, err error) {
 		if ctx.Err() == nil {
@@ -212,12 +257,19 @@ func (s *server) pollBranch(ctx context.Context, blocked bool) (waiting []store.
 		}
 	}
 	// If this fails, attempts that wait can still go on with the last commit that was found.
-	if found, err := s.forge.BranchHead(ctx, s.config.branch); err != nil {
+	found, confirmed, err := s.newest(ctx)
+	asked = err == nil
+	if err != nil {
 		fail("could not look for new commits to apply", "", err)
-	} else if first, err := s.applies.see(found); err != nil {
+	} else if first, skipped, err := s.applies.see(found, s.config.comparison(), confirmed); err != nil {
 		fail("nothing is applied", stateProblem, err)
-	} else if first {
-		s.log.Info("nobody knows what was applied before, so nothing is applied until the next change. Checking for drift instead", "commit", found)
+	} else {
+		if first {
+			s.log.Info("nobody knows what was applied before, so nothing is applied until the next change. Checking for drift instead", "commit", found)
+		}
+		if skipped {
+			s.log.Warn("the scheduled apply is skipped, because the newest commit may not be applied again. Push another one", "commit", found)
+		}
 	}
 	head, wanted, due := s.applies.next(s.config.comparison(), blocked)
 	if wanted {
@@ -226,11 +278,15 @@ func (s *server) pollBranch(ctx context.Context, blocked bool) (waiting []store.
 	if due {
 		s.queue.Add(queue.Item{Kind: queue.Apply, Commit: head})
 	}
-	if known, _ := s.applies.about(); known.Drift.Pending {
-		waiting = append(waiting, toCheck(known.Commit))
-		if known.Drift.due() {
-			s.queue.Add(queue.Item{Kind: queue.Drift, Commit: known.Commit})
+	known, _ := s.applies.about()
+	if commit, _ := s.applies.toCheck(); known.Drift.Pending && commit != "" {
+		waiting = append(waiting, toCheck(commit))
+		if s.applies.driftDue() {
+			s.queue.Add(queue.Item{Kind: queue.Drift, Commit: commit})
 		}
+	}
+	if found := known.Checked; s.config.driftIssue && found.Result != "" && !found.Posted {
+		unposted = append(unposted, posting{pr: pullRequest{PullRequest: toCheck(found.Commit)}, part: issuePart, drift: &found})
 	}
 
 	runs, err := store.LastApplies(s.config.run.Results)
@@ -242,7 +298,18 @@ func (s *server) pollBranch(ctx context.Context, blocked bool) (waiting []store.
 			unposted = append(unposted, posting{pr: pullRequest{PullRequest: toApply(run.Head())}, part: checkPart, apply: run})
 		}
 	}
-	return waiting, unposted, problems
+	return waiting, unposted, asked, problems
+}
+
+// newest returns the newest commit of the branch. confirmed means that the answer can't be outdated. It is only asked for that way if
+// the server would forget something, because that takes longer.
+func (s *server) newest(ctx context.Context) (head string, confirmed bool, err error) {
+	head, err = s.forge.BranchHead(ctx, s.config.branch)
+	if err != nil || !s.applies.confirms(head, s.config.comparison()) {
+		return head, false, err
+	}
+	head, err = s.forge.FetchHead(ctx, s.config.branch)
+	return head, err == nil, err
 }
 
 // postApply posts the check of an apply on its commit.
@@ -267,6 +334,39 @@ func (s *server) postApply(ctx context.Context, apply *store.Run) error {
 	if err := s.applies.markPosted(apply, summary); err != nil {
 		return reason.Wrap("the run can't be marked as posted", err)
 	}
+	return nil
+}
+
+// postDrift makes the issue about drift show a result. Only a clean one closes it.
+func (s *server) postDrift(ctx context.Context, found driftResult) error {
+	if known, _ := s.applies.about(); known.Checked != found {
+		// A newer one, or an apply that has started since, makes this one outdated.
+		return nil
+	}
+	if found.Result == result.Clean {
+		if err := s.forge.CloseDriftIssue(ctx); err != nil {
+			return err
+		}
+	} else {
+		// Without units, this says that the drift check failed.
+		summary := result.Summarise("", result.KindDrift, 0, found.Commit[:min(7, len(found.Commit))], terragrunt.Versions{}, nil)
+		if found.Result == notConverged {
+			summary.NotPlanned = result.NotConverged
+		} else if found.Run != "" {
+			saved, err := store.DriftSummary(s.config.run.Results, found.Run)
+			if err == nil {
+				summary = saved
+			} else {
+				// Trying again would find the same, and the issue would go on showing an older result.
+				s.report("the issue about drift only says that the check failed", reason.Wrap("the saved result can't be read", err), "run", found.Run)
+			}
+		}
+		if err := s.forge.UpsertDriftIssue(ctx, summary); err != nil {
+			return err
+		}
+	}
+	s.log.Info("the issue about drift is up to date", "result", found.Result)
+	s.remembered(s.applies.driftPosted(found))
 	return nil
 }
 
@@ -298,6 +398,9 @@ func (s *server) applyCommit(ctx context.Context, item queue.Item) {
 	case ctx.Err() != nil && err != nil && !errors.Is(err, run.ErrBlocked) && !errors.Is(err, run.ErrHidden):
 		s.log.Info("the apply was cancelled", "commit", head)
 		return
+	case errors.Is(err, errOutdated):
+		// The next poll finds the newer one.
+		s.log.Info("nothing was applied, because there is a newer commit already", "commit", head)
 	case err != nil:
 		s.report("could not apply", err, "commit", head)
 	}
@@ -327,7 +430,7 @@ func (s *server) apply(ctx context.Context, head string) (id string, err error) 
 	}
 	number, err := s.applies.begin(head)
 	if err != nil {
-		return id, reason.Wrap("GRUNTLED_STATE_DIR can't be written to, so no apply can start", err)
+		return id, err
 	}
 	limited, space, stop := s.limit(ctx)
 	defer stop()
@@ -358,7 +461,7 @@ func (s *server) apply(ctx context.Context, head string) (id string, err error) 
 	}
 	err = git.CheckOut(limited, s.clone(), config.Repo, head)
 	if unusable := new(git.UnusableError); errors.As(err, &unusable) {
-		s.remembered(s.applies.fail(head, true))
+		s.remembered(s.applies.fail(head, unusableCommit))
 		return id, errors.Join(reason.Wrap(unusable.Reason, err), run.Fail(context.WithoutCancel(ctx), config, result.KindApply, "", err.Error()))
 	}
 	if err != nil {
@@ -411,14 +514,14 @@ func (s *server) apply(ctx context.Context, head string) (id string, err error) 
 	switch {
 	case run.MayHaveLostState(outcome, err):
 		// This attempt must not be repeated, even if the server is stopping.
-		s.remembered(s.applies.fail(head, true))
+		s.remembered(s.applies.fail(head, lostState))
 		return id, reason.Wrap("a state may not have been saved, so applies are blocked. Recover it, then run gruntled unblock", errors.Join(run.ErrBlocked, err))
 	case err == nil && outcome.Status == store.Succeeded:
 		s.log.Info("applied", "commit", head, "run", id)
 		s.remembered(s.applies.succeed(head, id))
 		return id, nil
 	case errors.Is(err, run.ErrHidden):
-		s.remembered(s.applies.fail(head, true))
+		s.remembered(s.applies.fail(head, lostState))
 		return id, reason.Wrap("the server had to interrupt it, and the repo has hooks, run_cmd or something else that can apply something unnoticed. "+
 			"It isn't applied again. Check the states that those change, then push a new commit", err)
 	case ctx.Err() != nil:
@@ -431,22 +534,32 @@ func (s *server) apply(ctx context.Context, head string) (id string, err error) 
 		s.remembered(s.applies.block(head))
 		return id, reason.Wrap("applies are blocked. Recover the state, then run gruntled unblock", err)
 	}
-	s.remembered(s.applies.fail(head, !run.MayBeTemporary(outcome, err)))
-	known, _ = s.applies.about()
-	next := "It is tried again"
-	if known.of(head).GaveUp {
-		next = "It isn't tried again until the branch changes"
+	why := gaveUpFor("")
+	switch {
+	case run.MayBeTemporary(outcome, err):
+	case errors.Is(err, run.ErrTimeLimit):
+		why = tooSlow
+	case outcome != nil && outcome.Summary.Result == result.Complete:
+		why = afterwards
+	default:
+		why = lostState
 	}
-	why := "a unit wasn't applied"
+	s.remembered(s.applies.fail(head, why))
+	known, _ = s.applies.about()
+	next := "is tried again"
+	if known.of(head).GaveUp {
+		next = s.afterGivingUp(known.of(head))
+	}
+	what := "a unit wasn't applied"
 	switch {
 	case errors.Is(err, run.ErrTimeLimit):
-		why = "it took longer than GRUNTLED_RUN_TIMEOUT"
+		what = "it took longer than GRUNTLED_RUN_TIMEOUT"
 	case err != nil:
-		why = "the apply failed"
+		what = "the apply failed"
 	case outcome.Locked():
-		why = "the state of a unit is locked, and the run's page says by whom. gruntled clears only locks that its own applies certainly left"
+		what = "the state of a unit is locked, and the run's page says by whom. gruntled clears only locks that its own applies certainly left"
 	}
-	return id, reason.Wrap(why+". "+next, errors.Join(errors.New("see run "+id), err))
+	return id, reason.Wrap(what+". It "+next, errors.Join(errors.New("see run "+id), err))
 }
 
 // plentyForApply is how much space applies should have. Terragrunt applies many units at once, and block reserves 9 MiB for each.
@@ -505,10 +618,9 @@ func (s *server) fetchApply(ctx context.Context, head string) (wanted bool, err 
 		return false, reason.Wrap("git can't read GRUNTLED_BRANCH in the server's clone", err)
 	}
 	if newest != head {
-		return false, reason.Wrap("there is a newer commit already, which the next poll finds", errors.New(newest))
+		return false, fmt.Errorf("%w: %s", errOutdated, newest)
 	}
-	s.remembered(s.applies.confirm(head))
-	if known.Partial || lost {
+	if known.Partial || lost || known.Lost != "" || known.of(head).Scheduled {
 		return true, nil
 	}
 	changes, err := git.Compare(ctx, s.clone(), known.Commit, head)
@@ -549,58 +661,67 @@ var errApplyNeeded = errors.New("the checkout of the last apply is still needed"
 // errUnsavedApply means that the checkout of the last apply has a state that nothing may delete.
 var errUnsavedApply = errors.New("there is an " + block.StateFile + " in the checkout of the last apply, or it can't be searched for one")
 
-// checkFirstDrift checks what was there when the server started for the first time, because it can't know who applied it.
-func (s *server) checkFirstDrift(ctx context.Context, item queue.Item) {
-	known, _ := s.applies.about()
-	if !known.Drift.Pending || known.Commit != item.Commit || !known.Drift.due() {
+// checkForDrift does the drift check that is due. If its time hasn't come from a schedule, it is the one that a server does when it
+// starts for the first time, because it can't know who applied what is there.
+func (s *server) checkForDrift(ctx context.Context, item queue.Item) {
+	commit, converged := s.applies.toCheck()
+	if commit != item.Commit || !s.applies.driftDue() {
 		return
 	}
-	s.remembered(s.applies.update(func(known *applied) { known.Drift.Running = true }))
-	err := s.checkDrift(ctx, item.Commit)
-	s.history.SetRunning("")
-	done := err == nil
-	s.remembered(s.applies.update(func(known *applied) {
-		known.Drift.Running = false
-		switch {
-		case done:
-			known.Drift = firstDriftCheck{}
-		case ctx.Err() == nil:
-			known.Drift.postpone(s.config.pollInterval)
+	found, err := driftResult{Result: notConverged, Commit: commit, At: now()}, error(nil)
+	if converged {
+		if err := s.applies.beginDrift(commit); err != nil {
+			s.backlog.end(toCheck(commit), false)
+			s.report("could not check for drift, and will try again", err)
+			return
 		}
-	}))
-	s.backlog.end(toCheck(item.Commit), done)
+		found, err = s.checkDrift(ctx, commit)
+		s.history.SetRunning("")
+	} else {
+		s.log.Warn("drift isn't checked, because the last apply didn't succeed", "result", notConverged)
+	}
+	s.backlog.end(toCheck(commit), err == nil)
 	switch {
+	case err == nil:
+		s.remembered(s.applies.endDrift(found))
+		s.pollNow()
 	case ctx.Err() != nil:
+		s.remembered(s.applies.repeatDrift(true))
 		s.log.Info("the drift check was cancelled")
-	case err != nil:
+	default:
+		s.remembered(s.applies.repeatDrift(false))
 		s.report("could not check for drift, and will try again", err)
 	}
 }
 
 // checkDrift returns an error only if there is no result, and the server is to blame.
-func (s *server) checkDrift(ctx context.Context, commit string) (err error) {
+func (s *server) checkDrift(ctx context.Context, commit string) (found driftResult, err error) {
 	config := s.config.run
 	config.Commit = commit
 	id := ""
+	ended := func(result result.Completion) driftResult {
+		return driftResult{Result: result, Commit: commit, Run: id, At: now()}
+	}
 	config.Started = func(started string) {
 		id = started
 		s.history.SetRunning(started)
 	}
 	if config.Env, err = s.prepare(ctx); err != nil {
-		return err
+		return found, err
 	}
 	limited, space, stop := s.limit(ctx)
 	defer stop()
 	if err := s.forge.Fetch(limited, s.clone(), s.config.branch, commit); err != nil {
-		return err
+		return found, err
 	}
 	s.rememberCheckout(driftOwner)
 	err = git.CheckOut(limited, s.clone(), config.Repo, commit)
 	if unusable := new(git.UnusableError); errors.As(err, &unusable) {
-		return run.Fail(context.WithoutCancel(ctx), config, result.KindDrift, "", err.Error())
+		err := run.Fail(context.WithoutCancel(ctx), config, result.KindDrift, "", err.Error())
+		return ended(result.Incomplete), err
 	}
 	if err != nil {
-		return reason.Wrap("GRUNTLED_BRANCH can't be checked out", err)
+		return found, reason.Wrap("GRUNTLED_BRANCH can't be checked out", err)
 	}
 	config.Excuse = func(failure error) error { return s.excuse(ctx, config.Env, space, failure) }
 	s.log.Info("checking for drift", "commit", commit)
@@ -608,19 +729,19 @@ func (s *server) checkDrift(ctx context.Context, commit string) (err error) {
 	outcome, err := run.Execute(limited, config, result.KindDrift)
 	switch {
 	case ctx.Err() != nil:
-		return errors.Join(ctx.Err(), err)
+		return found, errors.Join(ctx.Err(), err)
 	case err == nil:
 		s.log.Info("checked for drift", "run", outcome.Summary.RunID, "result", outcome.Summary.Result)
-		return nil
+		return ended(outcome.Summary.Result), nil
 	}
 	// The run is there unless it could not be saved or was excused. Another attempt would only find the same.
 	runs, findErr := store.OpenRuns(s.config.run.Results, time.Now)
 	if findErr != nil {
-		return errors.Join(err, findErr)
+		return found, errors.Join(err, findErr)
 	}
 	if saved, findErr := runs.Get(id); findErr == nil && saved.Outcome() == store.DidFail {
 		s.report("the drift check failed", err, "run", id)
-		return nil
+		return ended(result.Incomplete), nil
 	}
-	return err
+	return found, err
 }

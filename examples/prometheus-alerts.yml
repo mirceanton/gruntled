@@ -1,0 +1,101 @@
+# Alert rules for gruntled serve. They expect a scrape job called gruntled:
+#
+#   scrape_configs:
+#     - job_name: gruntled
+#       static_configs:
+#         - targets: ["<runner>:8081"]
+#
+# If the job has another name, replace every job="gruntled" below. test/alerts.sh tests this file.
+groups:
+  - name: gruntled
+    rules:
+      - alert: GruntledDown
+        # The metrics are gone if the server is dead or can't read its results. Then no other rule here can fire. If one job
+        # has the servers of several repos and finds them by itself, a server that disappears from it isn't noticed as long as
+        # there is another one. Then use one absent() for each.
+        expr: up{job="gruntled"} == 0 or absent(up{job="gruntled"})
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: The metrics of gruntled are missing
+          description: Nothing is planned, applied or checked for drift. Look at the container and its log.
+
+      - alert: GruntledNoPoll
+        # This is 0 if no poll has ever worked, so it fires then too.
+        expr: time() - gruntled_last_successful_poll_timestamp_seconds{job="gruntled"} > 15 * 60
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: gruntled couldn't look for new commits for 15 minutes
+          description: GitHub can't be reached, or GRUNTLED_BRANCH doesn't exist any more. The log of the server says why.
+
+      - alert: GruntledAppliesBlocked
+        expr: gruntled_apply_blocked{job="gruntled"} == 1
+        labels:
+          severity: critical
+        annotations:
+          summary: Applies are blocked, because a state may not be saved
+          description: Nothing is applied until somebody has recovered the state and run gruntled unblock. The private UI says how.
+
+      - alert: GruntledApplyGaveUp
+        # A server that has just started says 1 until it has read what it knows.
+        expr: gruntled_apply_gave_up{job="gruntled"} == 1
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: gruntled gave up applying a commit
+          description: >-
+            Push another commit once the cause is fixed. GRUNTLED_APPLY_SCHEDULE only tries this one again if it neither took too
+            long nor may have lost a state. The log of the server says why. This alert lasts until an apply succeeds
+            or the branch goes back to what was applied last with nothing missing.
+
+      - alert: GruntledDrift
+        expr: gruntled_drift_state{job="gruntled", state="drifted"} == 1
+        labels:
+          severity: warning
+        annotations:
+          summary: The infrastructure doesn't match the code
+          description: >-
+            The private UI shows the differences to what was applied last, or to the newest commit if this server applies nothing.
+            An apply would undo them.
+
+      - alert: GruntledDriftCheckIncomplete
+        expr: gruntled_drift_state{job="gruntled", state="incomplete"} == 1
+        labels:
+          severity: warning
+        annotations:
+          summary: A drift check didn't cover every unit
+          description: So nobody knows whether there is drift. The private UI shows which units failed.
+
+      - alert: GruntledDriftNotChecked
+        # The period is 2 days, for a schedule with at least one check a day. Set it to about twice the time between two checks in
+        # all three places: the seconds, the offset and the summary. For a weekly check, that is 14 * 24 * 60 * 60, offset 14d and
+        # "14 days". Prometheus has to keep data for longer than that.
+        #
+        # Checks must have been scheduled for the whole period, or this would fire soon after they are turned on. That is what the
+        # part with the offset asks for, and a gap in it of up to an hour doesn't matter. If the instance label changes with each
+        # deployment, leave instance out everywhere here, or the period starts again each time.
+        #
+        # It also fires if the last apply failed for so long, because drift isn't checked then.
+        expr: |
+          time() - max by (job, instance) (gruntled_last_run_timestamp_seconds{job="gruntled", kind="drift", result=~"clean|drifted"}) > 2 * 24 * 60 * 60
+            and on (job, instance) gruntled_drift_state{state="unknown"}
+            and on (job, instance) count_over_time(gruntled_drift_state{state="unknown"}[1h] offset 2d)
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: No drift check has worked for 2 days
+          description: An old result says nothing about the infrastructure now.
+
+      - alert: GruntledVolumeFull
+        expr: gruntled_volume_full{job="gruntled"} == 1
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: The {{ $labels.volume }} volume of gruntled is full
+          description: No run starts until there is space again.

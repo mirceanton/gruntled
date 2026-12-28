@@ -24,6 +24,9 @@ func TestServerProcess(t *testing.T) {
 	if os.Getenv("SERVER_TO_KILL") == "" {
 		t.Skip("only startKillable runs this")
 	}
+	if os.Getenv("SERVER_CLOCK") == "fixed" {
+		server.AdvanceClock(t)
+	}
 	if err := server.Run(t.Context(), os.Stdout); err != nil {
 		t.Fatal(err)
 	}
@@ -81,21 +84,25 @@ func (e *environment) killedWhile(t *testing.T, hold, started string) (commit st
 	t.Helper()
 	commit, release := e.heldWhileKilled(t, hold, started, nil)
 	// Terragrunt outlives the server, and must not write to the test's directory while that is deleted.
-	t.Cleanup(func() {
-		calls, err := filepath.Glob(filepath.Join(e.calls, "*-terragrunt"))
-		if err != nil || len(calls) == 0 {
-			t.Errorf("got calls %q, %v", calls, err)
-		}
-		for _, call := range calls {
-			pid, err := strconv.Atoi(strings.TrimSuffix(filepath.Base(call), "-terragrunt"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			eventually(t, "the end of Terragrunt", func() bool { return syscall.Kill(pid, 0) != nil })
-		}
-	})
+	t.Cleanup(func() { e.waitForTerragrunt(t) })
 	release()
 	return commit
+}
+
+// waitForTerragrunt waits until every Terragrunt that was started has ended.
+func (e *environment) waitForTerragrunt(t *testing.T) {
+	t.Helper()
+	calls, err := filepath.Glob(filepath.Join(e.calls, "*-terragrunt"))
+	if err != nil || len(calls) == 0 {
+		t.Errorf("got calls %q, %v", calls, err)
+	}
+	for _, call := range calls {
+		pid, err := strconv.Atoi(strings.TrimSuffix(filepath.Base(call), "-terragrunt"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		eventually(t, "the end of Terragrunt", func() bool { return syscall.Kill(pid, 0) != nil })
+	}
 }
 
 // heldWhileKilled is killedWhile, but what the server started goes on only after a call of release. before is called before the kill.
@@ -294,7 +301,7 @@ Lock Info:
 				return len(checks) == 1 && checks[0].Output.Title == "Applied to 1 unit"
 			})
 			applies := e.of(t, "apply")
-			if len(applies) != 2 || applies[0]["status"] != "interrupted" || applies[0]["not_planned"] != "killed_safely" || applies[1]["attempt"] != 2.0 {
+			if len(applies) != 2 || applies[0]["status"] != "interrupted" || applies[0]["not_planned"] != "killed_safely" || applies[1]["attempt"] != 1.0 {
 				t.Errorf("got applies %v", applies)
 			}
 			got, err := os.ReadFile(filepath.Join(e.calls, "unlocked"))
@@ -341,7 +348,7 @@ func TestLeftLockIsNotForgotten(t *testing.T) {
 	eventually(t, "the lock", func() bool { return strings.Contains(e.lastApplied(t), "2507a5a7-b038-38a1-d98d-451f58508d03") })
 }
 
-// Before anything is applied, a crash can't lose a state, but it still counts.
+// Before anything is applied, a crash can't lose a state, and it doesn't count as an attempt.
 func TestApplyThatIsKilledDuringItsPlanIsRepeated(t *testing.T) {
 	e := applying(t)
 	commit := e.killedWhile(t, "hold", "started")
@@ -350,7 +357,7 @@ func TestApplyThatIsKilledDuringItsPlanIsRepeated(t *testing.T) {
 	}
 	e.start(t)
 	e.waitForApplied(t, commit)
-	if applies := e.of(t, "apply"); len(applies) != 2 || applies[1]["attempt"] != 2.0 || applies[0]["not_planned"] != "killed_early" {
+	if applies := e.of(t, "apply"); len(applies) != 2 || applies[1]["attempt"] != 1.0 || applies[0]["not_planned"] != "killed_early" {
 		t.Errorf("got applies %v", applies)
 	}
 }
@@ -380,7 +387,7 @@ func TestApplyThatIsKilledBeforeItsPlan(t *testing.T) {
 			write(t, filepath.Join(e.state(), "last-applied.json"), saved)
 			e.start(t)
 			e.waitForApplied(t, head)
-			if applies := e.of(t, "apply"); len(applies) != 2 || applies[0]["not_planned"] != "killed_early" || applies[1]["attempt"] != 2.0 {
+			if applies := e.of(t, "apply"); len(applies) != 2 || applies[0]["not_planned"] != "killed_early" || applies[1]["attempt"] != 1.0 {
 				t.Errorf("got applies %v", applies)
 			}
 		})
@@ -748,9 +755,13 @@ func TestOutdatedAnswerAboutTheBranch(t *testing.T) {
 	write(t, filepath.Join(e.github.Work, "infrastructure", "network", "apply-fails"), "")
 	failing := e.github.Push(t)
 	eventually(t, "the end", func() bool { return e.applyAttempts(t).GaveUp })
-	e.github.SetBranchHead(older)
-	eventually(t, "the outdated commit", func() bool { return strings.Contains(e.log.String(), "there is a newer commit already") })
-	e.github.SetBranchHead("")
+	e.github.AnswerBranch(older)
+	e.waitForHead(t, older)
+	e.waitForPoll(t)
+	if attempts := e.applyAttempts(t); !attempts.GaveUp {
+		t.Errorf("got attempts %+v", attempts)
+	}
+	e.github.AnswerBranch("")
 	e.waitForPoll(t)
 	// A push that goes back to it counts as a new one, once the one in between was seen. By then, any other attempt would be in the log.
 	between := e.push(t, "", "")

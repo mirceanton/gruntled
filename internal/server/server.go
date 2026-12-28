@@ -36,11 +36,13 @@ type server struct {
 	queue  *queue.Queue
 	// answers remembers which answers were posted, as far as no run does.
 	answers *answers
-	// applies remembers what was applied. It is nil if the server doesn't apply anything.
+	// applies remembers what was applied and checked for drift. It is nil if the server does neither.
 	applies *applies
 	// started is when this server started, and unended holds the runs that say since before that they are running. Only polls use it.
 	started time.Time
 	unended []unendedRun
+	// applyTimes and driftTimes say when the schedules ask for something.
+	applyTimes, driftTimes *timetable
 	// compares holds the commits that were compared while the server can't plan anything, because that is worth doing only
 	// once.
 	compares *retries
@@ -48,6 +50,8 @@ type server struct {
 	posts map[part]*retries
 	// wake makes the next poll happen now.
 	wake chan struct{}
+	// beat holds a value if a poll has worked since the last heartbeat. It is nil without GRUNTLED_HEARTBEAT_URL.
+	beat chan struct{}
 	// unposted holds what the last poll found unposted.
 	unposted chan []posting
 	// ranOut means that a volume ran out of space, and nothing has been cleaned up since. Only the worker uses it.
@@ -82,15 +86,20 @@ type part string
 const (
 	checkPart   part = "check"
 	commentPart part = "comment"
+	issuePart   part = "issue about drift"
 )
 
-// posting is a part of a pull request's answer that has to be posted, or the check of an apply.
+// posting is a part of a pull request's answer that has to be posted, the check of an apply, or the result of a drift check.
 type posting struct {
 	pr   pullRequest
 	part part
-	// apply is nil for a pull request.
+	// apply and drift are nil for a pull request.
 	apply *store.Run
+	drift *driftResult
 }
+
+// aboutBranch reports whether this isn't about a pull request.
+func (p posting) aboutBranch() bool { return p.apply != nil || p.drift != nil }
 
 // Run plans pull requests, and applies the branch if that is turned on, until ctx is cancelled. Its configuration comes from the environment. What it writes to log
 // can be public, so for an error that is only the reason, and the details go to a file in the work directory.
@@ -131,13 +140,19 @@ func newServer(config config, github forge.Forge, log *slog.Logger) *server {
 	s := &server{
 		config: config, forge: github, log: log, started: time.Now(),
 		compares: newRetries(config.pollInterval),
-		posts:    map[part]*retries{checkPart: newRetries(config.pollInterval), commentPart: newRetries(config.pollInterval)},
+		posts:    map[part]*retries{checkPart: newRetries(config.pollInterval), commentPart: newRetries(config.pollInterval), issuePart: newRetries(config.pollInterval)},
 		wake:     make(chan struct{}, 1), unposted: make(chan []posting, 1),
 		polled: make(chan store.OpenPullRequests, 1), monitor: newMonitor(config.pollInterval, config.run.Results, clock),
 		history: store.NewHistory(config.run.Results, clock),
 	}
-	if config.applyOnPush {
-		s.applies = newApplies(config.stateDir, config.retry, config.pollInterval)
+	if config.applies() || config.driftSchedule != nil {
+		s.applies = newApplies(config)
+	} else {
+		s.remembered(forgetSchedules(config.stateDir))
+	}
+	s.applyTimes, s.driftTimes = newTimetable(config.applySchedule), newTimetable(config.driftSchedule)
+	if config.heartbeatURL != "" {
+		s.beat = make(chan struct{}, 1)
 	}
 	var err error
 	if s.answers, err = loadAnswers(config.stateDir, config.pollInterval); err != nil {
@@ -183,6 +198,12 @@ func (s *server) run(ctx context.Context) {
 	})
 	working.Go(func() { s.postResults(ctx) })
 	working.Go(func() { s.deleteOldRuns(ctx) })
+	if s.beat != nil {
+		working.Go(func() { s.sendHeartbeats(ctx) })
+	}
+	if s.config.applySchedule != nil || s.config.driftSchedule != nil {
+		working.Go(func() { s.watchSchedules(ctx) })
+	}
 	s.watch(ctx)
 	working.Wait()
 	// No poll will do this any more.
@@ -263,6 +284,7 @@ func (s *server) report(message string, err error, about ...any) {
 // results that must be posted. It reports whether GitHub was available.
 func (s *server) poll(ctx context.Context) (available bool) {
 	loading := s.loadApplies()
+	_ = s.askSchedules()
 	open, err := s.list(ctx)
 	replace(s.polled, s.lists.add(s.linked(open), err == nil))
 	blocked := s.blockedApplies()
@@ -271,12 +293,17 @@ func (s *server) poll(ctx context.Context) (available bool) {
 		s.pollProblems.update(s, loading, false)
 		return !errors.Is(err, forge.ErrUnavailable)
 	}
-	s.monitor.pollWorked()
 	// Plans that are older than the last apply don't count, so this comes before anything about pull requests.
-	waiting, unposted, problems := s.pollBranch(ctx, blocked != nil)
+	waiting, unposted, asked, problems := s.pollBranch(ctx, blocked != nil)
+	if asked {
+		s.monitor.pollWorked()
+		if s.beat != nil {
+			replace(s.beat, struct{}{})
+		}
+	}
 	problems = append(loading, problems...)
 	// This comes before the plans are queued, because they take their titles from it.
-	s.saveStatus(open, blocked)
+	s.saveStatus(open, blocked, asked)
 	toAnswer := s.toAnswer(open)
 	isCurrent := func(commit store.PullRequest) bool {
 		return slices.ContainsFunc(toAnswer, func(pr pullRequest) bool { return pr.PullRequest == commit })
@@ -403,11 +430,22 @@ func (s *server) unchanged(pr store.PullRequest) bool {
 }
 
 // saveStatus saves what a poll found, because the private UI has no access to GitHub.
-func (s *server) saveStatus(open []pullRequest, blocked *store.Blocked) {
+func (s *server) saveStatus(open []pullRequest, blocked *store.Blocked, worked bool) {
 	status := store.ServerStatus{Repo: s.config.github.Repo, Branch: s.config.branch, PolledAt: time.Now(), Blocked: blocked,
 		// Rounded up, so that a short interval doesn't look like an unknown one.
 		PollInterval:  int64(math.Ceil(s.config.pollInterval.Seconds())),
 		RetainApplies: int64(math.Ceil(s.config.retention.Applies.Seconds())), RetainRuns: int64(math.Ceil(s.config.retention.Others.Seconds()))}
+	if !worked {
+		last, err := store.ReadServerStatus(s.config.run.Results)
+		if err != nil || last == nil {
+			// Without a poll that worked, there is no time to show.
+			return
+		}
+		status.PolledAt = last.PolledAt
+	}
+	if s.applies != nil {
+		status.NotConverged, status.DriftCheckCrashed, status.NextDriftCheck = s.applies.notConverged(), s.applies.checkCrashed(), s.nextDriftCheck()
+	}
 	for _, pr := range open {
 		status.PullRequests = append(status.PullRequests,
 			store.OpenPullRequest{Number: pr.Number, Title: pr.title, Head: pr.Head, Skipped: s.skipped(pr)})
@@ -415,6 +453,18 @@ func (s *server) saveStatus(open []pullRequest, blocked *store.Blocked) {
 	if err := store.SaveServerStatus(s.config.run.Results, status); err != nil {
 		s.report("could not save the status for the private UI", reason.Wrap("GRUNTLED_RESULTS_DIR can't be written to", err))
 	}
+}
+
+// nextDriftCheck returns when the next scheduled drift check is due, or since when one is. It returns nil without a schedule.
+func (s *server) nextDriftCheck() *time.Time {
+	if s.config.driftSchedule == nil {
+		return nil
+	}
+	next := s.driftTimes.comes().UTC()
+	if known, _ := s.applies.about(); !known.Drift.DueSince.IsZero() {
+		next = known.Drift.DueSince
+	}
+	return &next
 }
 
 // saveBlocked saves whether applies are blocked while GitHub is unavailable. The rest stays as the last poll that worked found it.
@@ -453,13 +503,13 @@ func (s *server) postResults(ctx context.Context) {
 			return
 		case unposted := <-s.unposted:
 			// An answer that failed before may take long to fail again, so the others go first. Anyone can open many pull
-			// requests from forks, so those go last. An apply is about what has already happened, so it goes before anything new.
+			// requests from forks, so those go last. What is about the branch has already happened, so it goes before anything new.
 			waited := func(p posting) time.Duration { return s.posts[p.part].waited(p.pr.PullRequest) }
 			turn := func(p posting) int {
 				switch {
 				case p.pr.fork:
 					return 1
-				case p.apply != nil:
+				case p.aboutBranch():
 					return -1
 				}
 				return 0
@@ -488,7 +538,7 @@ func (s *server) tryPost(ctx context.Context, next posting) bool {
 	}
 	// Posting the one before can have taken long, so the pull request may have changed since the last list. What is said
 	// about a fork stays true, and there can be many of them, so no list is spent on those.
-	if !pr.fork && next.apply == nil {
+	if !pr.fork && !next.aboutBranch() {
 		open, err := s.list(ctx)
 		if err != nil {
 			return false
@@ -500,9 +550,12 @@ func (s *server) tryPost(ctx context.Context, next posting) bool {
 		}
 	}
 	about, err := []any{"pr", pr.Number, "commit", pr.Head}, error(nil)
-	if next.apply != nil {
+	switch {
+	case next.apply != nil:
 		about, err = about[2:], s.postApply(ctx, next.apply)
-	} else {
+	case next.drift != nil:
+		about, err = about[2:], s.postDrift(ctx, *next.drift)
+	default:
 		err = s.post(ctx, next)
 	}
 	switch {
@@ -513,7 +566,7 @@ func (s *server) tryPost(ctx context.Context, next posting) bool {
 		s.report("could not post the "+string(next.part), err, about...)
 		// Without a list before each one, nothing else would notice that GitHub is gone. The others come first anyway, so this
 		// holds up only other forks.
-		return !pr.fork && next.apply == nil || !errors.Is(err, forge.ErrUnavailable)
+		return !pr.fork && !next.aboutBranch() || !errors.Is(err, forge.ErrUnavailable)
 	default:
 		posts.forget(pr.PullRequest)
 	}
@@ -657,10 +710,10 @@ func (s *server) do(ctx context.Context, item queue.Item) {
 	switch {
 	case item.Kind == queue.Plan:
 		s.planCommit(ctx, item)
-	case item.Kind == queue.Apply && s.applies != nil:
+	case item.Kind == queue.Apply && s.applies.applying():
 		s.applyCommit(ctx, item)
 	case item.Kind == queue.Drift && s.applies != nil:
-		s.checkFirstDrift(ctx, item)
+		s.checkForDrift(ctx, item)
 	default:
 		s.log.Error("the server can't do this kind of work", "kind", int(item.Kind))
 		return

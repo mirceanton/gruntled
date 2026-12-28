@@ -19,6 +19,8 @@ type Forge interface {
 	ListPullRequests(ctx context.Context) ([]PullRequest, error)
 	// BranchHead returns the full hash of a branch's newest commit.
 	BranchHead(ctx context.Context, branch string) (commit string, err error)
+	// FetchHead returns the same, but asks where the commits are fetched from. That takes longer, and is never outdated.
+	FetchHead(ctx context.Context, branch string) (commit string, err error)
 	// Fetch updates a branch of the bare repo in dir and adds a commit to it. It creates the repo if needed.
 	Fetch(ctx context.Context, dir, branch, commit string) error
 	// FetchBranch is Fetch without a commit. After a Fetch that failed, an error means that the commit isn't the reason.
@@ -30,6 +32,11 @@ type Forge interface {
 	// UpsertComment makes the only comment on the summary's pull request show it. If nothing had to be planned, it doesn't
 	// create a comment, but still replaces the result of an earlier commit. posted is false if there is no comment.
 	UpsertComment(ctx context.Context, summary result.PublicSummary) (posted bool, err error)
+	// UpsertDriftIssue makes the only issue about drift show a drift check that wasn't clean. If the issue is closed, it is opened
+	// again.
+	UpsertDriftIssue(ctx context.Context, summary result.PublicSummary) error
+	// CloseDriftIssue closes that issue, if there is one. Only a clean drift check may do that.
+	CloseDriftIssue(ctx context.Context) error
 }
 
 // PullRequest is an open pull request.

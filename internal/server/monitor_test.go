@@ -806,7 +806,8 @@ func TestOldRunsAreDeletedOnlyWhenPullRequestsAreKnown(t *testing.T) {
 // An apply that a block kept from starting must not hide the one before it.
 func TestBlockedAppliesInTheMetrics(t *testing.T) {
 	simulate(t, func(t *testing.T, s *simulation) {
-		s.applies = newApplies(s.config.stateDir, run.Retry{Attempts: 1, First: time.Minute, Longest: time.Minute}, time.Minute)
+		s.config.applyOnPush, s.config.retry = true, run.Retry{Attempts: 1, First: time.Minute, Longest: time.Minute}
+		s.applies = newApplies(s.config)
 		attempt := func(number int, status store.Status) time.Time {
 			t.Helper()
 			run, err := store.Start(s.config.run.Results, result.KindApply, "c15c54e", nil, time.Now())
