@@ -81,7 +81,7 @@ func TestPullRequestsAreSaved(t *testing.T) {
 
 // The stand-in for Terragrunt runs this test in place of OpenTofu, like Terragrunt runs gruntled.
 func TestMain(m *testing.M) {
-	if filepath.Base(os.Args[0]) == terragrunt.StandInName {
+	if terragrunt.IsStandIn(os.Args) {
 		fmt.Fprintln(os.Stderr, terragrunt.StandIn(os.Args))
 		os.Exit(1)
 	}
@@ -548,6 +548,13 @@ func (e *environment) waitForAnswers(t *testing.T) {
 	}
 }
 
+// waitForCommentSearch waits until the server looks for an old comment. It does that after posting the check, and says nothing if there is
+// none.
+func (e *environment) waitForCommentSearch(t *testing.T) {
+	t.Helper()
+	eventually(t, "the search for a comment", func() bool { return strings.Contains(e.github.Received(), "/comments?") })
+}
+
 // A check belongs to a commit, so a fork's check would hide that of a pull request with the same commit.
 func TestForkCannotHideACheck(t *testing.T) {
 	e := setUp(t)
@@ -632,6 +639,7 @@ func TestCommentIsLookedForOnce(t *testing.T) {
 	}
 	stop := e.start(t)
 	docs()
+	e.waitForCommentSearch(t)
 	docs()
 	if lists := strings.Count(e.github.Received(), "/comments?"); lists != 1 {
 		t.Errorf("looked for a comment %d times, want 1", lists)
@@ -733,6 +741,7 @@ func TestPullRequestWithoutInfrastructureChanges(t *testing.T) {
 	if check.Name != "gruntled plan" || check.Conclusion != "success" || check.Output.Title != "No infrastructure changes" || check.DetailsURL != "" {
 		t.Errorf("got check %+v", check)
 	}
+	e.waitForCommentSearch(t)
 	e.checkPostsNothing(t, stop)
 	if runs, comments := e.runs(t), e.github.Comments(1); len(runs) > 0 || len(comments) > 0 {
 		t.Errorf("got runs %v and comments %+v", runs, comments)
@@ -1858,9 +1867,8 @@ func TestTimeLimit(t *testing.T) {
 	if run["status"] != "failed" || err != nil || !strings.Contains(string(log), "time limit") {
 		t.Errorf("got run %v with log %q and error %v", run, log, err)
 	}
-	if !strings.Contains(e.log.String(), "it took longer than GRUNTLED_RUN_TIMEOUT") {
-		t.Error("the log doesn't say why")
-	}
+	// The check comes first.
+	eventually(t, "the reason in the log", func() bool { return strings.Contains(e.log.String(), "it took longer than GRUNTLED_RUN_TIMEOUT") })
 	release()
 	e.check(t, e.open(t, 2))
 	if runs := e.runs(t); len(runs) != 2 {
@@ -1981,9 +1989,10 @@ func TestInvalidConfiguration(t *testing.T) {
 	setUp(t)
 	for name, value := range map[string]string{
 		"GRUNTLED_REPO": "", "GRUNTLED_GITHUB_APP_ID": "", "GRUNTLED_PUBLIC_URL": "gruntled.example.invalid", "GRUNTLED_POLL_INTERVAL": "0s",
-		"GRUNTLED_RUN_TIMEOUT":    "30",
-		"GRUNTLED_BRANCH":         "not a branch",
-		"GRUNTLED_RETAIN_APPLIES": "d", "GRUNTLED_RETAIN_RUNS": "0d",
+		"GRUNTLED_RUN_TIMEOUT":      "30",
+		"GRUNTLED_SHUTDOWN_TIMEOUT": "0s",
+		"GRUNTLED_BRANCH":           "not a branch",
+		"GRUNTLED_RETAIN_APPLIES":   "d", "GRUNTLED_RETAIN_RUNS": "0d",
 		// Anything else could mean either.
 		"GRUNTLED_APPLY_ON_PUSH":      "yes",
 		"GRUNTLED_RETRY_MAX_ATTEMPTS": "0",

@@ -248,3 +248,93 @@ func checkRecord(t *testing.T, run *Run, want string) {
 		t.Errorf("got  %s\nwant %s", &got, want)
 	}
 }
+
+// What a server that was killed left must get an end that readers accept, and nothing else may.
+func TestEndOfKilledRuns(t *testing.T) {
+	root, now, head := t.TempDir(), time.Now(), strings.Repeat("a", 40)
+	start := func(kind result.Kind, pr *PullRequest) *Run {
+		t.Helper()
+		run, err := Start(root, kind, head[:7], pr, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return run
+	}
+	start(result.KindApply, nil)
+	if err := start(result.KindApply, &PullRequest{Head: head}).Finish(Failed, now); err != nil {
+		t.Fatal(err)
+	}
+	plan := start(result.KindPlan, &PullRequest{Number: 1, Head: head})
+	complete := start(result.KindApply, &PullRequest{Head: head})
+	units := []result.Unit{{Name: "dns", Status: result.Applied}}
+	if err := complete.SaveResults(nil, result.Summarise(complete.ID, result.KindApply, 0, head[:7], terragrunt.Versions{}, units)); err != nil {
+		t.Fatal(err)
+	}
+	unended, err := Unended(root)
+	if err != nil || len(unended) != 2 {
+		t.Fatalf("got %v and error %v, want the plan and the last apply", unended, err)
+	}
+	for _, run := range unended {
+		if err := run.End(result.KilledLate); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Everything was applied and saved, but then it turned out that a state may be lost.
+	unsafe := start(result.KindApply, &PullRequest{Head: head})
+	if err := unsafe.SaveResults(nil, result.Summarise(unsafe.ID, result.KindApply, 0, head[:7], terragrunt.Versions{}, units)); err != nil {
+		t.Fatal(err)
+	}
+	if err := unsafe.End(result.KilledUnsafely); err != nil {
+		t.Fatal(err)
+	}
+	if summary, err := unsafe.Summary(); err != nil || summary.NotPlanned != result.KilledUnsafely || len(summary.Units) != 1 {
+		t.Errorf("got summary %+v and error %v", summary, err)
+	}
+	if saved := readSaved(t, root, unsafe.ID); saved.Outcome() != WasInterrupted || saved.NotPlanned != result.KilledUnsafely || !saved.unsaved || len(saved.Units) != 1 {
+		t.Errorf("got %+v", saved)
+	}
+	for _, why := range result.ApplyEnds {
+		run := start(result.KindApply, &PullRequest{Head: head})
+		if err := run.End(why); err != nil {
+			t.Fatal(err)
+		}
+		if saved := readSaved(t, root, run.ID); saved.Outcome() != WasInterrupted || saved.NotPlanned != why || saved.unsaved != (why == result.KilledUnsafely) {
+			t.Errorf("%s: got %+v", why, saved)
+		}
+	}
+	// One that was stopped at its time limit has failed.
+	tooLong := start(result.KindApply, &PullRequest{Head: head})
+	tooLong.MarkUnsaved()
+	tooLong.SetNotPlanned(result.KilledUnsafely)
+	if err := tooLong.Finish(Failed, now); err != nil {
+		t.Fatal(err)
+	}
+	if saved := readSaved(t, root, tooLong.ID); saved.Outcome() != DidFail || saved.NotPlanned != result.KilledUnsafely || !saved.unsaved {
+		t.Errorf("got %+v", saved)
+	}
+	if saved := readSaved(t, root, plan.ID); saved.Outcome() != WasInterrupted || saved.NotPlanned != "" {
+		t.Errorf("got plan %+v", saved)
+	}
+	if saved := readSaved(t, root, complete.ID); saved.Outcome() != Applied {
+		t.Errorf("got apply %+v", saved)
+	}
+	if left, err := Unended(root); err != nil || len(left) != 0 {
+		t.Errorf("got %v and error %v at the end", left, err)
+	}
+}
+
+func readSaved(t *testing.T, root, id string) *SavedRun {
+	t.Helper()
+	runs, err := OpenRuns(root, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err := runs.Get(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run.Problem != "" {
+		t.Errorf("%s: %s", id, run.Problem)
+	}
+	return run
+}

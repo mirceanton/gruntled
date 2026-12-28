@@ -102,9 +102,7 @@ func fetch(ctx context.Context, dir, remoteURL, header, branch string, commits .
 	if err := prepare(ctx, dir); err != nil {
 		return err
 	}
-	// Housekeeping must not go on in the background, where the next command would remove its lock files.
-	_, err := remote(ctx, dir, header, append([]string{"-c", "gc.autoDetach=false", "-c", "maintenance.autoDetach=false",
-		"fetch", "--quiet", "--no-tags", "--no-write-fetch-head", remoteURL,
+	_, err := remote(ctx, dir, header, append([]string{"fetch", "--quiet", "--no-tags", "--no-write-fetch-head", remoteURL,
 		"+refs/heads/" + branch + ":refs/heads/" + branch}, commits...)...)
 	switch {
 	case err == nil || ctx.Err() != nil || errors.Is(err, ErrSlow):
@@ -400,7 +398,10 @@ func run(ctx context.Context, dir string, args ...string) (string, error) {
 // ctx stops the group. Start it with output.
 func command(ctx context.Context, dir string, args ...string) *exec.Cmd {
 	// A repo mounted into a container usually belongs to another user, and git refuses to read those by default.
-	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir, "-c", "safe.directory=*", "--no-optional-locks"}, args...)...)
+	// Housekeeping must not go on in the background. The next command would remove its lock files, and a process that leaves the
+	// group stays as a zombie in a container, where its parent is gruntled, which waits only for its own commands and their groups.
+	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir, "-c", "safe.directory=*",
+		"-c", "gc.autoDetach=false", "-c", "maintenance.autoDetach=false", "--no-optional-locks"}, args...)...)
 	// Fetch reads one of git's messages.
 	cmd.Env = append(os.Environ(), "LC_ALL=C")
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}

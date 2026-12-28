@@ -110,7 +110,7 @@ func ToolVersions(ctx context.Context, dir string, env []string, log io.Writer) 
 	}
 	terragrunt, terragruntErr := find("terragrunt")
 	var tofu string
-	_, tofuErr := realTofu()
+	_, tofuErr := realTofu(StandInName, "")
 	if tofuErr == nil {
 		tofu, tofuErr = find("tofu")
 		if tofuErr != nil && getenv(env, "TF_CLI_ARGS") != "" {
@@ -120,9 +120,9 @@ func ToolVersions(ctx context.Context, dir string, env []string, log io.Writer) 
 	return Versions{Terragrunt: terragrunt, OpenTofu: tofu}, errors.Join(terragruntErr, tofuErr)
 }
 
-// ErrUnsavedByHook means that a plan left a state that couldn't be saved, or may have. A plan saves none itself, but a hook in it can
-// apply something. If the state is in the downloads, they stay.
-var ErrUnsavedByHook = errors.New("a hook may have left a state that couldn't be saved")
+// ErrUnsavedByHook means that a state may not be saved after a plan. A plan saves none itself, but a hook in it can apply something. The
+// state can also be from another apply in the same project, which nobody can tell apart. If it is in the downloads, they stay.
+var ErrUnsavedByHook = errors.New("a hook, or another apply in this project, may have left a state that couldn't be saved")
 
 // PlanAll plans every unit under dir and returns them sorted by name. A unit that fails to plan is not an error.
 //
@@ -131,8 +131,9 @@ var ErrUnsavedByHook = errors.New("a hook may have left a state that couldn't be
 // goes to log, which is private. missingSubmodules holds the absolute paths of submodules that aren't checked out.
 //
 // With limited, plans and errors that are too long to be saved are left out or shortened. A unit without its plan never
-// counts as planned.
-func PlanAll(ctx context.Context, dir string, env []string, scratch string, missingSubmodules []string, limited bool, log io.Writer) (units []Unit, err error) {
+// counts as planned. blocks is for the plan before an apply: if it says that there is a journal, hooks that apply something with tofu are
+// recorded there.
+func PlanAll(ctx context.Context, dir string, env []string, scratch string, blocks Blocks, missingSubmodules []string, limited bool, log io.Writer) (units []Unit, err error) {
 	if err := errors.Join(checkConfigName(env), checkExcludesFile(dir)); err != nil {
 		return nil, err
 	}
@@ -167,6 +168,16 @@ func PlanAll(ctx context.Context, dir string, env []string, scratch string, miss
 		"--out-dir", plans, "--json-out-dir", jsonDir,
 		"--report-file", reportFile, "--report-format", "json",
 		"--", "plan", "-lock=false")
+	if blocks.Journal {
+		cmd.Env, err = putStandInFirst(cmd.Env, tofu)
+		if err == nil {
+			err = saveApplyContext(scratch, dir, downloads, blocks, cmd)
+		}
+		if err != nil {
+			fmt.Fprintln(log, err)
+			return nil, ErrStandIn
+		}
+	}
 	// The exit code can't be trusted either way, so all that matters here is whether Terragrunt ran to its end.
 	var exitError *exec.ExitError
 	if err := runWithLog(cmd, log); err != nil && (!errors.As(err, &exitError) || !exitError.Exited()) {

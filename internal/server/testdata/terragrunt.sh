@@ -20,6 +20,10 @@ case $1 in
     done
     printf ']'
     ;;
+  render)
+    while [ "$1" != --out ]; do shift; done
+    echo '{}' >"$2"
+    ;;
   run)
     # Lets a test do something during a plan.
     touch "@CALLS@/started"
@@ -50,6 +54,15 @@ case $1 in
       if [ -e "@CALLS@/broken-apply" ]; then
         # shellcheck source=/dev/null
         . "@CALLS@/broken-apply"
+      fi
+      if [ -e "@CALLS@/stand-in" ]; then
+        # Terragrunt runs the stand-in for OpenTofu, which records what it does. Otherwise no test needs that.
+        for file in */plan.json; do
+          unit=${file%/plan.json}
+          mkdir -p "$unit/.terraform" "$plans/$unit"
+          echo '{"backend": {"type": "s3", "config": {"use_lockfile": true}}}' >"$unit/.terraform/terraform.tfstate"
+          (cd "$unit" && "$tofu" apply -auto-approve "$plans/$unit/tfplan.tfplan") || touch "$unit/apply-fails"
+        done
       fi
       separator=
       printf '[' >"$report"

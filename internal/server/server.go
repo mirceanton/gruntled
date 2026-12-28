@@ -38,6 +38,9 @@ type server struct {
 	answers *answers
 	// applies remembers what was applied and checked for drift. It is nil if the server does neither.
 	applies *applies
+	// started is when this server started, and unended holds the runs that say since before that they are running. Only polls use it.
+	started time.Time
+	unended []unendedRun
 	// applyTimes and driftTimes say when the schedules ask for something.
 	applyTimes, driftTimes *timetable
 	// compares holds the commits that were compared while the server can't plan anything, because that is worth doing only
@@ -125,9 +128,6 @@ func Run(ctx context.Context, log io.Writer) error {
 	}
 	s := newServer(config, forge.NewGitHub(config.github), slog.New(slog.NewTextHandler(log, nil)))
 	s.log.Info("watching pull requests", "repo", config.github.Repo, "branch", config.branch, "interval", config.pollInterval)
-	if config.applies() {
-		s.log.Warn("applying is on, because of GRUNTLED_APPLY_ON_PUSH or GRUNTLED_APPLY_SCHEDULE. The server can't yet finish an apply before it stops, or recover from a crash during one")
-	}
 	stopServing := s.serve(listener)
 	defer stopServing()
 	s.run(ctx)
@@ -138,7 +138,7 @@ func Run(ctx context.Context, log io.Writer) error {
 func newServer(config config, github forge.Forge, log *slog.Logger) *server {
 	clock := clock.System()
 	s := &server{
-		config: config, forge: github, log: log,
+		config: config, forge: github, log: log, started: time.Now(),
 		compares: newRetries(config.pollInterval),
 		posts:    map[part]*retries{checkPart: newRetries(config.pollInterval), commentPart: newRetries(config.pollInterval), issuePart: newRetries(config.pollInterval)},
 		wake:     make(chan struct{}, 1), unposted: make(chan []posting, 1),
@@ -167,6 +167,15 @@ func newServer(config config, github forge.Forge, log *slog.Logger) *server {
 	if err != nil {
 		s.report("attempts to plan a pull request may be forgotten", reason.Wrap(stateProblem, err))
 	}
+	// This server has started none yet and no other one is running, so these were killed. The command line can use the directory too, but
+	// Unended leaves out its runs. After an error, the rest stays as it is.
+	unended, err := store.Unended(config.run.Results)
+	if err != nil {
+		s.report("some runs of an earlier server may never be marked as interrupted", reason.Wrap("GRUNTLED_RESULTS_DIR can't be read", err))
+	}
+	for _, run := range unended {
+		s.unended = append(s.unended, unendedRun{run: run})
+	}
 	s.queue = queue.New(s.do, func(item queue.Item) bool {
 		return item.Kind == queue.Plan && s.answers.crashed(store.PullRequest{Number: item.PR, Head: item.Commit})
 	})
@@ -176,17 +185,48 @@ func newServer(config config, github forge.Forge, log *slog.Logger) *server {
 // run returns once ctx is cancelled and everything it started is gone.
 func (s *server) run(ctx context.Context) {
 	var working sync.WaitGroup
-	working.Go(func() { s.queue.Run(ctx) })
+	applies, interrupt := context.WithCancel(context.WithoutCancel(ctx))
+	defer interrupt()
+	worked := make(chan struct{})
+	working.Go(func() {
+		defer close(worked)
+		s.queue.Run(ctx, applies)
+	})
+	working.Go(func() {
+		<-ctx.Done()
+		s.stopApply(worked, interrupt)
+	})
 	working.Go(func() { s.postResults(ctx) })
 	working.Go(func() { s.deleteOldRuns(ctx) })
 	if s.beat != nil {
 		working.Go(func() { s.sendHeartbeats(ctx) })
 	}
 	if s.config.applySchedule != nil || s.config.driftSchedule != nil {
-		working.Go(func() { s.watchSchedules(ctx) })
+		working.Go(func() { s.watchSchedules(worked) })
 	}
 	s.watch(ctx)
 	working.Wait()
+	// No poll will do this any more.
+	s.pollProblems.update(s, s.saveApplies(), false)
+}
+
+// stopApply gives an apply that is running as much of the shutdown timeout as it can have, and then interrupts it. OpenTofu needs the
+// rest to save its state. worked is closed once nothing is running.
+func (s *server) stopApply(worked <-chan struct{}, interrupt func()) {
+	// From now on nothing is polled, and a health check that fails could cut the apply short.
+	s.monitor.stops()
+	left := s.config.shutdownTimeout - min(time.Minute, s.config.shutdownTimeout/2)
+	if s.applies != nil {
+		if known, _ := s.applies.about(); known.Attempts.Running {
+			s.log.Info("the server finishes the apply that is running before it stops", "commit", known.Attempts.Head, "longest", left)
+		}
+	}
+	select {
+	case <-worked:
+	case <-time.After(left):
+		s.log.Warn("GRUNTLED_SHUTDOWN_TIMEOUT is almost over, so the server interrupts what is still running")
+		interrupt()
+	}
 }
 
 // watch polls GitHub until ctx is cancelled. Only a list that fails makes it wait longer. While the list works, new
@@ -229,12 +269,15 @@ func (s *server) pollNow() {
 func (s *server) report(message string, err error, about ...any) {
 	s.reporting.Lock()
 	defer s.reporting.Unlock()
-	s.log.Error(message, append(about, "reason", reason.Of(err))...)
+	// The file comes first, so that whoever sees the log finds the details.
 	if s.config.claim() == nil {
 		details := fmt.Sprintf("%s %s %v\n%v\n", time.Now().UTC().Format(time.RFC3339), message, about, err)
-		// Without the file there is still the log.
-		_ = os.WriteFile(filepath.Join(s.config.workDir, problemFile), []byte(details), 0o600)
+		if err := store.SaveFile(s.config.workDir, problemFile, []byte(details)); err != nil {
+			// A full volume may still have room for it in the place of the old one. Without the file there is still the log.
+			_ = os.WriteFile(filepath.Join(s.config.workDir, problemFile), []byte(details), 0o600)
+		}
 	}
+	s.log.Error(message, append(about, "reason", reason.Of(err))...)
 }
 
 // poll queues a plan for every open pull request that needs one, drops the plans that are outdated and hands over the

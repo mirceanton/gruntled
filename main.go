@@ -29,7 +29,7 @@ import (
 )
 
 func main() {
-	if filepath.Base(os.Args[0]) == terragrunt.StandInName {
+	if terragrunt.IsStandIn(os.Args) {
 		err := terragrunt.StandIn(os.Args)
 		fmt.Fprintln(os.Stderr, "gruntled:", err)
 		os.Exit(1)

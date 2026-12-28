@@ -394,6 +394,13 @@ func (s *Server) Push(t testing.TB) string {
 	return strings.TrimSpace(s.git(t, "rev-parse", "HEAD"))
 }
 
+// Reset makes the branch that is checked out go back to a commit.
+func (s *Server) Reset(t testing.TB, sha string) {
+	t.Helper()
+	s.git(t, "reset", "--quiet", "--hard", sha)
+	s.git(t, "push", "--quiet", "--force", "origin", "HEAD")
+}
+
 // Title returns the title of every pull request with this number. Anyone who can open one chooses its title.
 func Title(number int) string { return fmt.Sprintf("Change %d <script>alert(1)</script>", number) }
 

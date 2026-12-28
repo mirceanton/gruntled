@@ -338,6 +338,12 @@ func (r *SavedRun) readRecord(now time.Time) (Status, error) {
 	r.RemovedUnits = saved.RemovedUnits
 	switch {
 	case saved.NotPlanned == "":
+	case slices.Contains(result.ApplyEnds, saved.NotPlanned):
+		tooLong := saved.Status == Failed && saved.NotPlanned == result.KilledUnsafely
+		if saved.Status != Interrupted && !tooLong || r.Kind != result.KindApply {
+			return "", errors.New("run.json contradicts itself")
+		}
+		r.NotPlanned = saved.NotPlanned
 	case !slices.Contains([]result.NotPlanned{result.MergeConflict, result.CommittedState, result.UnsavedState, result.GaveUp}, saved.NotPlanned):
 		return "", undecided("run.json has a reason for not planning that this version of gruntled doesn't know")
 	case saved.Status != Failed || r.Kind != result.KindPlan || r.PR == 0:
@@ -374,7 +380,7 @@ func (r *SavedRun) readSummary(succeeded bool) error {
 		return undecided("summary.json was written by another version of gruntled")
 	case saved.RunID != r.ID || saved.Kind != r.Kind || saved.PR != r.PR || saved.Commit != r.Commit:
 		return errors.New("summary.json belongs to another run")
-	case !slices.Equal(saved.RemovedUnits, r.RemovedUnits) || saved.NotPlanned != r.NotPlanned:
+	case !slices.Equal(saved.RemovedUnits, r.RemovedUnits) || saved.NotPlanned != r.NotPlanned && r.NotPlanned != result.KilledUnsafely:
 		return errors.New("summary.json and run.json don't agree")
 	}
 	var units []result.Unit

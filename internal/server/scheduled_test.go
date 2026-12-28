@@ -14,7 +14,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mirceanton/gruntled/internal/block"
 	"github.com/mirceanton/gruntled/internal/server"
 	"github.com/mirceanton/gruntled/internal/store"
 )
@@ -117,7 +116,7 @@ func TestScheduledApplyWithoutPushes(t *testing.T) {
 	if checks := e.github.Checks(commit); len(checks) != 1 || checks[0].Conclusion != "success" {
 		t.Errorf("got checks %+v", checks)
 	}
-	if e.hasMetric(t, "gruntled_apply_gave_up 1") || strings.Contains(e.metrics(t), "gruntled_drift_state") || !strings.Contains(e.log.String(), "applying is on") {
+	if e.hasMetric(t, "gruntled_apply_gave_up 1") || strings.Contains(e.metrics(t), "gruntled_drift_state") {
 		t.Errorf("got metrics\n%s", e.metrics(t))
 	}
 }
@@ -195,21 +194,8 @@ func TestScheduleRespectsLostStates(t *testing.T) {
 	if !e.hasMetric(t, "gruntled_queue_length 1") {
 		t.Error("the scheduled apply doesn't wait")
 	}
-	e.removeBlocks(t)
+	e.unblocked(t)
 	e.waitForApplied(t, next)
-}
-
-func (e *environment) removeBlocks(t *testing.T) {
-	t.Helper()
-	blocks, err := block.List(e.state())
-	if err != nil || len(blocks) == 0 {
-		t.Fatalf("got blocks %v, %v", blocks, err)
-	}
-	for _, b := range blocks {
-		if err := b.Remove(); err != nil {
-			t.Fatal(err)
-		}
-	}
 }
 
 // waitForHead waits until the server has asked for the newest commit of main after a push.
@@ -281,6 +267,8 @@ func TestDriftIsCheckedAgainstTheLastApply(t *testing.T) {
 		t.Errorf("got %v, want a check of %s", runs[1], first)
 	}
 	e.waitForState(t, "clean")
+	e.waitForDrift(t, 2)
+	e.waitForPoll(t)
 	status, err := store.ReadServerStatus(e.results)
 	if err != nil || status.NextDriftCheck == nil || !status.NextDriftCheck.Equal(time.Date(2027, 3, 12, 3, 0, 0, 0, time.UTC)) || status.NotConverged != nil {
 		t.Errorf("got %+v, %v", status, err)
@@ -386,7 +374,7 @@ func TestDriftWithoutApplies(t *testing.T) {
 	e.waitForPoll(t)
 	e.waitForState(t, "drifted")
 	text := e.metrics(t)
-	if len(e.of(t, "apply")) > 0 || strings.Contains(text, `kind="apply"`) || strings.Contains(text, "gruntled_apply_gave_up") || strings.Contains(e.log.String(), "applying is on") ||
+	if len(e.of(t, "apply")) > 0 || strings.Contains(text, `kind="apply"`) || strings.Contains(text, "gruntled_apply_gave_up") ||
 		strings.Contains(e.log.String(), "can't be used") || strings.Contains(e.github.Received(), "/issues?") {
 		t.Errorf("the server did something with applies or issues:\n%s", text)
 	}
@@ -652,9 +640,7 @@ func TestGivenUpCommitIsPushedAgain(t *testing.T) {
 					if lost {
 						want = "gruntled_apply_gave_up 1"
 					}
-					if !e.hasMetric(t, want) {
-						t.Errorf("after going back, there is no %s", want)
-					}
+					eventually(t, want+" after going back", func() bool { return e.hasMetric(t, want) })
 					if restart {
 						stop()
 						e.start(t)
@@ -955,7 +941,7 @@ func TestScheduleNeverRepeats(t *testing.T) {
 			e.waitForRuns(t, "apply", 1)
 			eventually(t, "the end", func() bool { return e.applyAttempts(t).GaveUp })
 			if test.blocks {
-				e.removeBlocks(t)
+				e.unblocked(t)
 			}
 			for range 2 {
 				skipped := strings.Count(e.log.String(), "the scheduled apply is skipped")
@@ -983,4 +969,240 @@ func TestServerProcessHasTheFixedClock(t *testing.T) {
 	if err != nil || status.NextDriftCheck == nil || !status.NextDriftCheck.Equal(time.Date(2027, 3, 11, 3, 0, 0, 0, time.UTC)) {
 		t.Errorf("got %+v, %v", status, err)
 	}
+}
+
+// A scheduled apply that is killed is done again without waiting for the next time, unless a state may be lost.
+func TestScheduledApplyThatIsKilled(t *testing.T) {
+	for _, lost := range []bool{false, true} {
+		t.Run(fmt.Sprintf("a state may be lost: %t", lost), func(t *testing.T) {
+			e, nextDay := scheduled(t, "GRUNTLED_APPLY_SCHEDULE")
+			hold, started := "hold", "started"
+			if lost {
+				write(t, filepath.Join(e.calls, "stand-in"), "")
+				hold, started = "hold-change", "started-change"
+			}
+			// This server is another process, whose clock the test can't set. So the file says that the time has passed.
+			kill := e.startKillable(t)
+			e.waitForDrift(t, 1)
+			_ = os.Remove(filepath.Join(e.calls, "started"))
+			commit := e.push(t, "network", create)
+			kill()
+			write(t, filepath.Join(e.calls, hold), "")
+			saved := strings.Replace(e.lastApplied(t), `"schema": 1`, `"schema": 1, "apply_due": true`, 1)
+			write(t, filepath.Join(e.state(), "last-applied.json"), saved)
+			kill = e.startKillable(t)
+			eventually(t, "the apply", func() bool { return exists(filepath.Join(e.calls, started)) })
+			kill()
+			remove(t, filepath.Join(e.calls, hold))
+			e.waitForTerragrunt(t)
+			if lost {
+				e.notSaved(t)
+			}
+			e.start(t)
+			if !lost {
+				e.waitForApplied(t, commit)
+				if applies := e.waitForRuns(t, "apply", 2); applies[0]["not_planned"] != "killed_early" || applies[1]["attempt"] != 1.0 {
+					t.Errorf("got applies %v", applies)
+				}
+				return
+			}
+			if check := e.check(t, commit); check.Conclusion != "failure" || check.Output.Title != "Interrupted, and a state may not be saved" {
+				t.Errorf("got check %+v", check)
+			}
+			e.waitForPoll(t)
+			if text := e.metrics(t); !strings.Contains(text, "gruntled_apply_gave_up 1\n") {
+				t.Errorf("got metrics\n%s", text)
+			}
+			nextDay()
+			eventually(t, "the skipped time", func() bool { return strings.Contains(e.log.String(), "the scheduled apply is skipped") })
+			e.waitForRuns(t, "apply", 1)
+			// Even a commit that changes nothing is applied now, but still not before its time.
+			next := e.push(t, "", "")
+			e.waitForHead(t, next)
+			e.waitForPoll(t)
+			e.waitForRuns(t, "apply", 1)
+			nextDay()
+			e.waitForApplied(t, next)
+		})
+	}
+}
+
+// Whatever ends a drift check early, the next server repeats it, and nothing is blocked.
+func TestDriftCheckThatIsEndedEarly(t *testing.T) {
+	for _, killed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("killed: %t", killed), func(t *testing.T) {
+			e, nextDay := scheduled(t, "GRUNTLED_APPLY_ON_PUSH", "GRUNTLED_DRIFT_SCHEDULE")
+			hold := filepath.Join(e.calls, "hold")
+			write(t, hold, "")
+			start := e.start
+			if killed {
+				start = e.startKillable
+			}
+			end := start(t)
+			eventually(t, "the check", func() bool { return exists(filepath.Join(e.calls, "started")) })
+			began := time.Now()
+			end()
+			if took := time.Since(began); took > 20*time.Second {
+				t.Errorf("the server took %s to end", took)
+			}
+			// Only a crash counts, because after a few the check is given up.
+			if saved := e.lastApplied(t); strings.Contains(saved, `"running": true`) != killed || !strings.Contains(saved, `"pending": true`) {
+				t.Errorf("got %s", saved)
+			}
+			remove(t, hold)
+			e.waitForTerragrunt(t)
+			stop := e.start(t)
+			e.waitForPoll(t)
+			e.waitForState(t, "clean")
+			if checks := e.waitForRuns(t, "drift", 2); checks[0]["status"] != "interrupted" || checks[1]["status"] != "succeeded" {
+				t.Errorf("got checks %v", checks)
+			}
+			if !e.hasMetric(t, "gruntled_apply_blocked 0") || !e.hasMetric(t, "gruntled_apply_gave_up 0") {
+				t.Errorf("got metrics\n%s", e.metrics(t))
+			}
+			e.waitForApplied(t, e.push(t, "network", create))
+			nextDay()
+			e.waitForRuns(t, "drift", 3)
+			stop()
+		})
+	}
+}
+
+// Nothing is checked if a crash during the check couldn't be noticed, and one line in the log says why.
+func TestDriftCheckThatCannotBeRecorded(t *testing.T) {
+	e, nextDay := scheduled(t, "GRUNTLED_DRIFT_SCHEDULE")
+	e.start(t)
+	e.waitForPoll(t)
+	nextDay()
+	e.waitForRuns(t, "drift", 1)
+	// The server records the end of a check after the end of its run.
+	e.waitForDrift(t, 1)
+	writable := readOnly(t, e.state())
+	nextDay()
+	const problem = "what was applied may be forgotten after a restart"
+	eventually(t, "the problem", func() bool { return strings.Contains(e.log.String(), problem) })
+	for range 10 {
+		e.waitForPoll(t)
+	}
+	if lines := strings.Count(e.log.String(), "GRUNTLED_STATE_DIR"); lines != 1 || len(e.of(t, "drift")) != 1 {
+		t.Errorf("got %d lines and checks %v", lines, e.of(t, "drift"))
+	}
+	writable()
+	e.waitForRuns(t, "drift", 2)
+}
+
+// What is older than the starting point is never applied, so GitHub's word isn't enough.
+func TestOutdatedAnswerAtTheFirstStart(t *testing.T) {
+	e := applying(t)
+	older := e.push(t, "network", noChanges)
+	newest := e.push(t, "network", create)
+	e.github.AnswerBranch(older)
+	e.start(t)
+	e.waitForDrift(t, 1)
+	if saved := e.lastApplied(t); !strings.Contains(saved, `"commit": "`+newest+`"`) {
+		t.Errorf("got %s", saved)
+	}
+}
+
+// The branch can move while an attempt is prepared. That is normal, and the newer commit is applied soon.
+func TestNewerCommitWhileAnAttemptIsPrepared(t *testing.T) {
+	e := applying(t)
+	t.Setenv("GRUNTLED_RETRY_INITIAL_BACKOFF", "2s")
+	e.started(t)
+	repair := e.failApplies(t)
+	outdated := e.push(t, "network", create)
+	e.waitForRuns(t, "apply", 1)
+	// GitHub still says so when the next attempt starts.
+	e.github.AnswerBranch(outdated)
+	repair()
+	newest := e.push(t, "network", noChanges)
+	eventually(t, "the outdated attempt", func() bool { return strings.Contains(e.log.String(), "there is a newer commit already") })
+	e.github.AnswerBranch("")
+	e.waitForApplied(t, newest)
+	if count := strings.Count(e.log.String(), "could not apply"); count != 1 || len(e.of(t, "apply")) != 2 {
+		t.Errorf("got %d errors and applies %v", count, e.of(t, "apply"))
+	}
+}
+
+// The file can also become read-only between the time that is due and the check.
+func TestDriftCheckThatCannotBeRecordedAnyMore(t *testing.T) {
+	e, nextDay := scheduled(t, "GRUNTLED_DRIFT_SCHEDULE")
+	e.start(t)
+	hold := filepath.Join(e.calls, "hold")
+	write(t, hold, "")
+	e.open(t, 1)
+	eventually(t, "the plan", func() bool { return exists(filepath.Join(e.calls, "started")) })
+	nextDay()
+	eventually(t, "the check on disk", func() bool { return strings.Contains(e.lastApplied(t), `"pending": true`) })
+	e.waitForPoll(t)
+	writable := readOnly(t, e.state())
+	remove(t, hold)
+	eventually(t, "the problem", func() bool { return strings.Contains(e.log.String(), "could not check for drift") })
+	e.waitForPoll(t)
+	e.waitForPoll(t)
+	if len(e.of(t, "drift")) > 0 {
+		t.Error("a check started that isn't on record")
+	}
+	writable()
+	e.waitForRuns(t, "drift", 1)
+	for _, problem := range []string{"could not check for drift", "what was applied may be forgotten after a restart"} {
+		if lines := strings.Count(e.log.String(), problem); lines != 1 {
+			t.Errorf("the log says %d times: %s", lines, problem)
+		}
+	}
+}
+
+// A server that finishes an apply before it stops is busy and not down, so the next one does what comes due meanwhile. One of each kind is
+// enough.
+func TestTimesDuringAStop(t *testing.T) {
+	e, nextDay := scheduled(t, "GRUNTLED_APPLY_SCHEDULE", "GRUNTLED_DRIFT_SCHEDULE")
+	stop := e.started(t)
+	hold := filepath.Join(e.calls, "hold-apply")
+	write(t, hold, "")
+	// Otherwise the server would wait for it after a failure too.
+	t.Cleanup(func() { _ = os.Remove(hold) })
+	e.waitForHead(t, e.push(t, "network", create))
+	nextDay()
+	eventually(t, "the apply", func() bool { return exists(filepath.Join(e.calls, "started-apply")) })
+	// This one is from before the stop.
+	e.waitForPoll(t)
+	ended := make(chan struct{})
+	go func() { stop(); close(ended) }()
+	eventually(t, "the stop", func() bool { return strings.Contains(e.log.String(), "the server finishes the apply that is running") })
+	time.Sleep(200 * time.Millisecond)
+	if saved := e.lastApplied(t); strings.Contains(saved, `"apply_due": true`) {
+		t.Fatalf("it is due too early: %s", saved)
+	}
+	for range 2 {
+		nextDay()
+		time.Sleep(100 * time.Millisecond)
+	}
+	eventually(t, "the times on disk", func() bool {
+		saved := e.lastApplied(t)
+		return strings.Contains(saved, `"apply_due": true`) && strings.Contains(saved, `"pending": true`)
+	})
+	remove(t, hold)
+	<-ended
+	// This time has passed while no server runs, and changes nothing.
+	nextDay()
+	e.start(t)
+	e.waitForRuns(t, "apply", 2)
+	e.waitForDrift(t, 2)
+}
+
+// Without a push, nothing on the commit says that a scheduled apply waits for the end of a block. So it doesn't even begin.
+func TestScheduledApplyWaitsForABlock(t *testing.T) {
+	e, nextDay := scheduled(t, "GRUNTLED_APPLY_SCHEDULE")
+	e.started(t)
+	e.block(t)
+	nextDay()
+	eventually(t, "the time on disk", func() bool { return strings.Contains(e.lastApplied(t), `"apply_due": true`) })
+	for range 5 {
+		e.waitForPoll(t)
+	}
+	if saved := e.lastApplied(t); !strings.Contains(saved, `"apply_due": true`) || strings.Contains(saved, `"attempts"`) || strings.Contains(e.log.String(), "could not apply") {
+		t.Errorf("it began: %s", saved)
+	}
+	e.unblocked(t)
+	e.waitForRuns(t, "apply", 1)
 }

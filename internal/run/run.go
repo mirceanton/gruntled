@@ -63,8 +63,16 @@ type Config struct {
 	// MakeSpace is called before something is saved that must not be lost: when a plan has left an unsaved state, or may have, and
 	// at the end of every apply. Terragrunt has ended then, so it can delete files, but not the checkout of an apply. It can be nil.
 	MakeSpace func()
-	// Unsaved is given an apply of which something couldn't be saved. It can call SaveRest later. It can be nil.
+	// Unsaved is given an apply of which something couldn't be saved. It has to call SaveRest later, so for the apply this isn't an
+	// error. It can be nil.
 	Unsaved func(*store.Run)
+	// Journal makes an apply keep a journal, see block.StartJournal. The next server needs it if this one is killed.
+	Journal bool
+	// Runs is called once the journal of an apply has started, before anything can run that may change a state. If it returns an error,
+	// nothing does. It can be nil.
+	Runs func() error
+	// Left holds the locks that earlier applies may have left when they were killed. This one clears them.
+	Left []terragrunt.LeftLocks
 	// Started is told the ID of the run as soon as it is on disk. It can be nil.
 	Started func(id string)
 	// Applying is called when the plan is done and an apply is about to start. After an error, nothing is applied. It can be nil.
@@ -95,7 +103,11 @@ func start(ctx context.Context, config *Config, kind result.Kind) (*store.Run, e
 		// Terragrunt creates files in the repo, so this must come first.
 		commit = git.Commit(ctx, config.Repo)
 	}
-	saved, err := store.Start(config.Results, kind, commit, config.PullRequest, time.Now())
+	about := config.PullRequest
+	if about == nil && config.Commit != "" {
+		about = &store.PullRequest{Head: config.Commit}
+	}
+	saved, err := store.Start(config.Results, kind, commit, about, time.Now())
 	err = unusable(resultsSetting, err)
 	if err == nil && config.Started != nil {
 		config.Started(saved.ID)
@@ -132,6 +144,31 @@ func unusable(setting string, err error) error {
 	return fmt.Errorf("%s can't be used", setting)
 }
 
+// startJournal starts the journal of an apply, before anything can run that may change a state.
+func startJournal(config Config, id string, log io.Writer) error {
+	hidden, err := terragrunt.HidesChanges(config.Repo)
+	if hidden {
+		fmt.Fprintln(log, "There are hooks or run_cmd in the repo, stacks that Terragrunt downloads, or files that can't be searched for them. gruntled can't "+
+			"see everything that those change. So if it is killed during this run, it doesn't apply this commit again.", err)
+	}
+	if err := block.StartJournal(config.State, id, hidden); err != nil {
+		fmt.Fprintln(log, err)
+		return errors.New("can't record what is applied, so nothing was")
+	}
+	if config.Runs != nil {
+		return config.Runs()
+	}
+	return nil
+}
+
+// notSaved returns an error about saving something of an apply that has started, unless it will be saved later.
+func (c *Config) notSaved(err error) error {
+	if c.Unsaved != nil {
+		return nil
+	}
+	return unusable(resultsSetting, err)
+}
+
 // inLog says that the run's log has the details of an error.
 func inLog(err error, run *store.Run) error {
 	return fmt.Errorf("%w (details are in the private log of run %s)", err, run.ID)
@@ -161,6 +198,8 @@ type Outcome struct {
 	Units []terragrunt.Unit
 	// Unsaved is about the states that an apply may not have saved. Applies are blocked if there are any.
 	Unsaved terragrunt.Unsaved
+	// NoSpace means that units failed, but only because there was too little space to start them.
+	NoSpace bool
 	// Dir is where the run was saved, and LogFile is its private log.
 	Dir, LogFile string
 }
@@ -180,6 +219,14 @@ func (o *Outcome) Unexplained() bool {
 func (o *Outcome) Locked() bool {
 	return slices.ContainsFunc(o.Units, func(u terragrunt.Unit) bool { return u.Lock != nil })
 }
+
+// ErrInterrupted means that a run was stopped because its context was cancelled. A run that had reached its time limit before that has
+// ErrTimeLimit instead.
+var ErrInterrupted = errors.New("interrupted")
+
+// ErrHidden means that a run was interrupted or stopped at its time limit, and that something in it, such as a hook, may have lost a state
+// then without gruntled noticing. So the same commit must not be applied again.
+var ErrHidden = errors.New("a hook may have been stopped before it could save a state")
 
 // ErrTimeLimit means that a run was stopped because the deadline of its context had passed.
 var ErrTimeLimit = errors.New("the run was stopped at its time limit")
@@ -209,6 +256,9 @@ func Execute(ctx context.Context, config Config, kind result.Kind) (*Outcome, er
 
 	done, tools, err := runUnits(ctx, config, kind, saved)
 	units, applied := done.Units, done.Started
+	tooLong := errors.Is(err, ErrTimeLimit)
+	// A hook can have been stopped before it could save a state, without a trace.
+	hidden := kind == result.KindApply && config.Journal && (tooLong || errors.Is(ctx.Err(), context.Canceled)) && block.Hides(config.State, saved.ID)
 	unsaved := done.Unsaved.Possible || errors.Is(err, terragrunt.ErrUnsavedByHook) || errors.Is(err, errFoundUnsaved)
 	if unsaved {
 		saved.MarkUnsaved()
@@ -222,29 +272,56 @@ func Execute(ctx context.Context, config Config, kind result.Kind) (*Outcome, er
 		Summary: result.Summarise(saved.ID, kind, saved.PR(), saved.Commit(), tools, classify(units)),
 		Units:   units,
 		Unsaved: done.Unsaved,
+		NoSpace: done.NoSpace,
 		Dir:     saved.Dir,
 		LogFile: saved.LogFile(),
 	}
 	outcome.Summary.RemovedUnits = config.RemovedUnits
-	tooLong := errors.Is(err, ErrTimeLimit)
+	mayHaveLost := func() {
+		if hidden {
+			err = errors.Join(err, ErrHidden)
+			saved.MarkUnsaved()
+			saved.SetNotPlanned(result.KilledUnsafely)
+			outcome.Summary.NotPlanned = result.KilledUnsafely
+		}
+	}
 	switch {
 	case applied:
 		// Something may have changed, so what is known must be saved whatever else happened.
 		if !done.Complete {
 			outcome.Summary.Result = result.Incomplete
 		}
-		if errors.Is(err, context.Canceled) {
-			outcome.Status, err = store.Interrupted, errors.New("interrupted")
+		switch {
+		case tooLong:
+			mayHaveLost()
+		case errors.Is(err, context.Canceled):
+			outcome.Status, err = store.Interrupted, ErrInterrupted
+			mayHaveLost()
 		}
-		err = errors.Join(err, unusable(resultsSetting, saved.SaveResults(units, outcome.Summary)))
+		err = errors.Join(err, config.notSaved(saved.SaveResults(units, outcome.Summary)))
 		if err == nil && outcome.Summary.Result == result.Complete {
 			outcome.Status = store.Succeeded
 		}
 	case errors.Is(err, ErrBlocked):
 		outcome.Status = store.RunBlocked
 	case tooLong:
+		if unsaved && kind == result.KindApply {
+			saved.SetNotPlanned(result.KilledUnsafely)
+		} else {
+			mayHaveLost()
+		}
 	case errors.Is(ctx.Err(), context.Canceled):
-		outcome.Status, err = store.Interrupted, errors.New("interrupted")
+		outcome.Status = store.Interrupted
+		if unsaved && kind == result.KindApply {
+			// It isn't over with the interrupt.
+			err = errors.Join(ErrInterrupted, terragrunt.ErrUnsavedByHook)
+			saved.SetNotPlanned(result.KilledUnsafely)
+			break
+		}
+		err = ErrInterrupted
+		if mayHaveLost(); !hidden && kind == result.KindApply {
+			saved.SetNotPlanned(result.KilledEarly)
+		}
 	case err == nil:
 		err = unusable(resultsSetting, saved.SaveResults(units, outcome.Summary))
 		if err == nil && outcome.Summary.Result != result.Incomplete {
@@ -268,7 +345,11 @@ func Execute(ctx context.Context, config Config, kind result.Kind) (*Outcome, er
 	if unsaved && outcome.Status == store.Failed && kind == result.KindPlan && saved.PR() != 0 {
 		saved.SetNotPlanned(result.UnsavedState)
 	}
-	if err := errors.Join(err, unusable(resultsSetting, saved.Finish(outcome.Status, time.Now()))); err != nil {
+	finishErr := saved.Finish(outcome.Status, time.Now())
+	if applied {
+		finishErr = config.notSaved(finishErr)
+	}
+	if err := errors.Join(err, unusable(resultsSetting, finishErr)); err != nil {
 		if applied {
 			return outcome, err
 		}
@@ -376,6 +457,9 @@ func runUnits(ctx context.Context, config Config, kind result.Kind, saved *store
 		}
 		if readErr == nil {
 			readErr = unusable(resultsSetting, saved.SaveLog(text, cut))
+			if done.Started {
+				readErr = config.notSaved(readErr)
+			}
 		}
 		if err != nil && readErr == nil {
 			err = inLog(err, saved)
@@ -398,8 +482,30 @@ func runUnits(ctx context.Context, config Config, kind result.Kind, saved *store
 	if tools, err = terragrunt.ToolVersions(ctx, dir, config.Env, log); err != nil {
 		return done, tools, err
 	}
-	units, err := terragrunt.PlanAll(ctx, dir, config.Env, scratch, missing, kind != result.KindApply, log)
-	if !errors.Is(err, terragrunt.ErrUnsavedByHook) && leftState(config, dir, file, &short, log) {
+	blocks := terragrunt.Blocks{State: config.State, RunID: saved.ID, Journal: config.Journal && kind == result.KindApply, Left: config.Left}
+	if blocks.Journal {
+		if err := startJournal(config, saved.ID, log); err != nil {
+			return done, tools, err
+		}
+	}
+	if kind == result.KindApply {
+		// From now on, something may run. A run that was killed before that has no lock identity.
+		blocks.Identity = terragrunt.LockIdentity(config.Env)
+		if err := saved.SetLockIdentity(blocks.Identity); err != nil {
+			return done, tools, unusable(resultsSetting, err)
+		}
+	}
+	// unsaved reports whether something that the run has started may have changed a state without saving it. OpenTofu itself may have had
+	// no chance to say so. By now, nothing of the run is running any more.
+	unsaved := func() bool {
+		if !blocks.Journal || !block.Unsaved(config.State, saved.ID) {
+			return false
+		}
+		fmt.Fprintln(log, "This run has started something that can change a state, such as a tofu command in a hook, and nothing says that the state is saved.")
+		return true
+	}
+	units, err := terragrunt.PlanAll(ctx, dir, config.Env, scratch, blocks, missing, kind != result.KindApply, log)
+	if !errors.Is(err, terragrunt.ErrUnsavedByHook) && (leftState(config, dir, file, &short, log) || unsaved()) {
 		err = errors.Join(err, terragrunt.ErrUnsavedByHook)
 	}
 	if errors.Is(err, terragrunt.ErrUnsavedByHook) {
@@ -417,15 +523,11 @@ func runUnits(ctx context.Context, config Config, kind result.Kind, saved *store
 	if err != nil {
 		return done, tools, err
 	}
-	if err := saved.SetLockIdentity(terragrunt.LockIdentity(config.Env)); err != nil {
-		return done, tools, unusable(resultsSetting, err)
-	}
 	if config.Applying != nil {
 		if err := config.Applying(); err != nil {
 			return done, tools, err
 		}
 	}
-	blocks := terragrunt.Blocks{State: config.State, RunID: saved.ID}
 	done, err = terragrunt.ApplyAll(ctx, dir, config.Env, scratch, blocks, missing, units, file)
 	if done.Started {
 		makeSpace()
@@ -435,6 +537,10 @@ func runUnits(ctx context.Context, config Config, kind result.Kind, saved *store
 		fmt.Fprintln(log, "Something said that it couldn't save a state, or this log can't be searched for that. Look for the state in here.")
 		done.Unsaved.Possible, done.Complete = true, false
 		err = errors.Join(err, errors.New("a state couldn't be saved, or may not have been"), unusable(scratchSetting, lostErr))
+	}
+	if done.Started && !done.Unsaved.Possible && unsaved() {
+		done.Unsaved.Possible, done.Complete = true, false
+		err = errors.Join(err, errors.New("a state couldn't be saved, or may not have been"))
 	}
 	if done.Unsaved.Possible && !done.Unsaved.Recorded {
 		// The stand-in records what it applies, but a hook of the plan or something else can have left a state too.

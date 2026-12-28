@@ -27,6 +27,9 @@ var ErrBlocked = errors.New("applies are blocked, because an earlier one may not
 // errFoundUnsaved means that this run was the first to notice an unsaved state, so its log says where that is.
 var errFoundUnsaved = errors.New("there is an errored.tfstate in the working directory")
 
+// searchToUnblock is how Unblock searches a directory. Tests replace it.
+var searchToUnblock = terragrunt.UnsavedState
+
 // ErrNotBlocked means that there is nothing to unblock.
 var ErrNotBlocked = errors.New("applies aren't blocked")
 
@@ -123,18 +126,39 @@ func Blocked(ctx context.Context, config Config) (blocked bool, err error) {
 
 // mayStart is checkBlock for a server, without anything that needs a run.
 func mayStart(config Config) (bool, error) {
-	blocks, err := block.List(config.State)
-	if err != nil || slices.ContainsFunc(blocks, func(b block.Block) bool { return !b.Running }) {
-		return false, nil
-	}
-	files, err := terragrunt.UnsavedState(config.WorkDir)
-	if len(files) > 0 {
-		return false, nil
-	}
-	if err != nil {
+	risk, err := FindRisk(config.State, config.WorkDir)
+	if err != nil && !risk.File {
 		return false, fmt.Errorf("GRUNTLED_WORK_DIR can't be searched for unsaved states: %w", err)
 	}
-	return true, nil
+	return !risk.Blocked && !risk.File, nil
+}
+
+// Risk is what says that a state may not be saved.
+type Risk struct {
+	// Blocked means that there is a block, or that nobody knows.
+	Blocked bool
+	// Running means that something is still being applied, which can yet save its state.
+	Running bool
+	// File means that there is an errored.tfstate.
+	File bool
+}
+
+// Any reports whether there is any reason to leave everything as it is.
+func (r Risk) Any() bool { return r.Blocked || r.Running || r.File }
+
+// FindRisk looks for blocks in a state directory and for unsaved states in dir, which can take long. After an error, there may be more of
+// those.
+func FindRisk(state, dir string) (Risk, error) {
+	var risk Risk
+	blocks, err := block.List(state)
+	risk.Blocked = err != nil
+	for _, b := range blocks {
+		risk.Running = risk.Running || b.Running
+		risk.Blocked = risk.Blocked || !b.Running
+	}
+	files, err := terragrunt.UnsavedState(dir)
+	risk.File = len(files) > 0
+	return risk, err
 }
 
 // addBlock keeps applies from starting until Unblock is called. dir is where Terragrunt ran. log is private.
@@ -200,7 +224,11 @@ func Unblock(config Config) (looked []string, err error) {
 		if _, err := os.Stat(dir); errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
-		found, err := terragrunt.UnsavedState(dir)
+		found, err := searchToUnblock(dir)
+		if errors.Is(err, terragrunt.ErrNoDirectory) && len(found) == 0 {
+			// The server has just deleted this checkout. It keeps the unsaved states of one in its work directory.
+			continue
+		}
 		if err != nil && len(found) == 0 {
 			return looked, errors.New("applies stay blocked, because not every directory can be searched for an errored.tfstate")
 		}

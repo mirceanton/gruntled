@@ -17,9 +17,10 @@ cleanup() {
   # A second Ctrl-C must not stop the removal. Docker reacts to it even when told to ignore it, so job control puts the
   # removal in a process group of its own, which a terminal doesn't signal.
   trap '' INT TERM
-  # A background job could still create something.
-  wait
   set -m
+  # A background job ends when its containers are gone, but it could still create something.
+  docker rm --force --volumes "${created[@]}" >/dev/null 2>&1 &
+  wait
   {
     docker rm --force --volumes "${created[@]}" || true
     docker network rm "${created[@]}" || true

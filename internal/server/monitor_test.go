@@ -882,3 +882,18 @@ func TestRunsThatGitHubLinksToAreKept(t *testing.T) {
 		}
 	})
 }
+
+// While the server waits for an apply before it stops, nothing polls. A restart would only cut the apply short.
+func TestHealthyWhileStopping(t *testing.T) {
+	simulate(t, func(t *testing.T, s *simulation) {
+		time.Sleep(time.Hour)
+		if s.monitor.healthy() {
+			t.Error("a server that never polls is healthy")
+		}
+		s.runFor(t, time.Minute)
+		sleep(time.Hour)
+		if !s.monitor.healthy() {
+			t.Error("a server that stops is unhealthy")
+		}
+	})
+}

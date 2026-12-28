@@ -234,7 +234,7 @@ func TestPlanKeepsUnsavedState(t *testing.T) {
   }
 }`)
 	run := newPlan(t, project)
-	if exit := run.run(t); exit != 1 || !strings.Contains(run.stderr.String(), "a hook may have left a state that couldn't be saved") {
+	if exit := run.run(t); exit != 1 || !strings.Contains(run.stderr.String(), "a hook, or another apply in this project, may have left a state that couldn't be saved") {
 		t.Errorf("exit code %d and %q, want 1 and an error about the state", exit, &run.stderr)
 	}
 	run.checkNothingPrivate(t)

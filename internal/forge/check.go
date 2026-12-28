@@ -50,6 +50,28 @@ var whyUnplanned = map[result.NotPlanned]unplanned{
 		text: "An earlier run may have changed resources without saving their state, so this commit wasn't applied. " +
 			"Nothing is applied until an operator has recovered the state.",
 	},
+	result.KilledEarly: {
+		conclusion: "failure", title: "Interrupted", hasRun: true,
+		text: "gruntled was stopped before it started to apply any unit. This commit is applied again, unless it was given up or there is a newer commit.",
+	},
+	result.KilledSafely: {
+		conclusion: "failure", title: "Interrupted", hasRun: true,
+		text: "gruntled was killed during this apply, so some units may not be applied. Every state is saved. " +
+			"This commit is applied again, unless it was given up or there is a newer commit.",
+	},
+	result.KilledUnsafely: {
+		conclusion: "failure", title: "Interrupted, and a state may not be saved", hasRun: true,
+		text: "This apply was stopped before its end, and nobody knows whether every state was saved. An operator has to check that first. " +
+			"This commit isn't applied again, only the next push.",
+	},
+	result.KilledLate: {
+		conclusion: "success", title: "Applied to every unit", hasRun: true,
+		text: "Every unit was applied, but gruntled was stopped before it could save the details.",
+	},
+	result.ResultLost: {
+		conclusion: "failure", title: "The result is lost", hasRun: true,
+		text: "gruntled was stopped before it could save how this apply ended, so nothing is known about its units.",
+	},
 	result.NotConverged: {
 		conclusion: "failure", title: "Drift wasn't checked, because the last apply didn't succeed",
 		text: "Some of the last apply may be missing, and nobody could tell that from drift. Drift is checked again once an apply has succeeded.",

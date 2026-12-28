@@ -42,7 +42,7 @@ func startWith(t *testing.T, last func(queue.Item) bool) *worker {
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan struct{})
 	go func() {
-		w.queue.Run(ctx)
+		w.queue.Run(ctx, ctx)
 		close(done)
 	}()
 	t.Cleanup(func() {
@@ -171,34 +171,65 @@ func TestApplyIsNeverCancelledByNewWork(t *testing.T) {
 	}
 }
 
+// Stopping cancels everything but an apply, which has a context of its own. Nothing else starts.
 func TestStopping(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		var started []queue.Item
-		stopped, cleaned := false, make(chan struct{})
-		q := queue.New(func(ctx context.Context, item queue.Item) {
-			started = append(started, item)
-			<-ctx.Done()
-			<-cleaned
-		}, nil)
-		q.Add(plan(1, "a"))
-		q.Add(plan(2, "a"))
-		ctx, cancel := context.WithCancel(t.Context())
-		go func() {
-			q.Run(ctx)
-			stopped = true
-		}()
-		synctest.Wait()
-		cancel()
-		synctest.Wait()
-		if stopped {
-			t.Error("Run returned before the plan had stopped")
-		}
-		close(cleaned)
-		synctest.Wait()
-		if !stopped || len(started) != 1 {
-			t.Errorf("stopped: %t, started: %v", stopped, started)
-		}
-	})
+	for _, item := range []queue.Item{plan(1, "a"), drift, apply("a")} {
+		test(t, fmt.Sprint(item), func(t *testing.T) {
+			var started []queue.Item
+			cancelled, stopped, cleaned := false, false, make(chan struct{})
+			q := queue.New(func(ctx context.Context, item queue.Item) {
+				started = append(started, item)
+				<-ctx.Done()
+				cancelled = true
+				<-cleaned
+			}, nil)
+			q.Add(item)
+			ctx, stop := context.WithCancel(t.Context())
+			applies, interrupt := context.WithCancel(t.Context())
+			defer interrupt()
+			go func() {
+				q.Run(ctx, applies)
+				stopped = true
+			}()
+			synctest.Wait()
+			q.Add(plan(2, "a"))
+			q.Add(apply("b"))
+			stop()
+			synctest.Wait()
+			if want := item.Kind != queue.Apply; cancelled != want {
+				t.Errorf("cancelled: %t, want %t", cancelled, want)
+			}
+			interrupt()
+			synctest.Wait()
+			if !cancelled || stopped {
+				t.Errorf("cancelled: %t, stopped before the work was gone: %t", cancelled, stopped)
+			}
+			close(cleaned)
+			synctest.Wait()
+			if !stopped || len(started) != 1 {
+				t.Errorf("stopped: %t, started: %v", stopped, started)
+			}
+		})
+	}
+}
+
+// stoppedAfter is a context that is cancelled just after the first look at it.
+type stoppedAfter struct {
+	context.Context
+	stop func()
+}
+
+func (c stoppedAfter) Err() error {
+	defer c.stop()
+	return c.Context.Err()
+}
+
+// The stop can come at any moment, also when Run has just found out that there was none.
+func TestStopJustBeforeAnApply(t *testing.T) {
+	ctx, stop := context.WithCancel(t.Context())
+	q := queue.New(func(context.Context, queue.Item) { t.Error("the apply started") }, nil)
+	q.Add(apply("a"))
+	q.Run(stoppedAfter{ctx, stop}, t.Context())
 }
 
 // A plan that may crash the server lets every other one go first, but not a drift check.

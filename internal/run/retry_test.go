@@ -706,3 +706,53 @@ func TestNothingIsAppliedIfThatCannotBeRecorded(t *testing.T) {
 		t.Errorf("got error %v after %d applies", err, p.applies(t))
 	}
 }
+
+// Without the directory, nobody knows what was in it.
+func TestRiskOfAMissingDirectory(t *testing.T) {
+	if risk, err := FindRisk(t.TempDir(), filepath.Join(t.TempDir(), "gone")); err == nil {
+		t.Errorf("got %+v without an error", risk)
+	}
+}
+
+// The server deletes the checkout of a plan whenever it likes, also right after Unblock has seen that it exists.
+func TestUnblockWhileACheckoutIsDeleted(t *testing.T) {
+	t.Cleanup(func() { searchToUnblock = terragrunt.UnsavedState })
+	for _, test := range []struct {
+		name string
+		// during changes the checkout before it is searched.
+		during func(checkout string) error
+		want   string
+	}{
+		{"deleted", os.RemoveAll, ""},
+		{"unreadable", func(checkout string) error { return os.Chmod(checkout, 0) }, "not every directory can be searched"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if test.name == "unreadable" && os.Getuid() == 0 {
+				t.Skip("root can read everything")
+			}
+			p := newProject(t, succeed)
+			work := t.TempDir()
+			checkout := filepath.Join(work, "plan")
+			if err := os.Mkdir(checkout, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(checkout, 0o700) })
+			p.config.Repo, p.config.WorkingDir = checkout, "."
+			if err := block.Add(p.config.State, block.Block{Dir: work, Checkout: block.AnyCheckout}); err != nil {
+				t.Fatal(err)
+			}
+			searchToUnblock = func(dir string) ([]string, error) {
+				if dir == checkout {
+					if err := test.during(checkout); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return terragrunt.UnsavedState(dir)
+			}
+			err := unblock(p.config)
+			if test.want == "" && err != nil || test.want != "" && (err == nil || !strings.Contains(err.Error(), test.want)) {
+				t.Errorf("got error %v, want %q", err, test.want)
+			}
+		})
+	}
+}

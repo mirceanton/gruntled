@@ -31,6 +31,8 @@ type config struct {
 	// Terragrunt. What the server does for itself before and after that has the same limit once more for each step: cleaning up, and
 	// checking itself.
 	runTimeout time.Duration
+	// shutdownTimeout is how long the server may take to stop before something kills it.
+	shutdownTimeout time.Duration
 	// retention says how long runs are kept.
 	retention store.Retention
 	// metricsAddress is where the metrics and the health check are served.
@@ -94,6 +96,9 @@ func configFromEnv(ctx context.Context) (config, error) {
 	}
 	if c.runTimeout, err = time.ParseDuration(setting("RUN_TIMEOUT", "30m")); err != nil || c.runTimeout <= 0 {
 		return c, errors.New("GRUNTLED_RUN_TIMEOUT must be a duration such as 30m")
+	}
+	if c.shutdownTimeout, err = time.ParseDuration(setting("SHUTDOWN_TIMEOUT", "15m")); err != nil || c.shutdownTimeout <= 0 {
+		return c, errors.New("GRUNTLED_SHUTDOWN_TIMEOUT must be a duration such as 15m")
 	}
 	if c.retention.Applies, err = period("RETAIN_APPLIES", "90d"); err != nil {
 		return c, err

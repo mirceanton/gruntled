@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -20,8 +21,20 @@ import (
 // saved plan says so for some arguments only, and can be encrypted. So Terragrunt is told to run gruntled in place of
 // OpenTofu. It checks the arguments of each plan, wherever they come from, and then runs the real OpenTofu.
 
-// StandInName is the name that makes gruntled stand in for OpenTofu.
-const StandInName = "tofu"
+// StandInName is the name that makes gruntled stand in for OpenTofu. otherName is for hooks that call it like that.
+const (
+	StandInName = "tofu"
+	otherName   = "terraform"
+)
+
+// IsStandIn reports whether gruntled was started to stand in for OpenTofu. args is the whole command line.
+func IsStandIn(args []string) bool {
+	name := filepath.Base(args[0])
+	return name == StandInName || name == otherName && os.Getenv(standInDirVariable) != ""
+}
+
+// standInDirVariable holds the directory with the stand-in while that is on the PATH. Then its command line lacks the directory.
+const standInDirVariable = "GRUNTLED_STAND_IN_DIR"
 
 const (
 	standInDir   = "bin"
@@ -41,48 +54,102 @@ func createStandIn(scratch string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	path := filepath.Join(scratch, standInDir, StandInName)
+	path, err := filepath.Abs(filepath.Join(scratch, standInDir, StandInName))
+	if err != nil {
+		return "", err
+	}
 	if err := os.Mkdir(filepath.Dir(path), 0o700); err != nil {
 		return "", err
 	}
 	return path, os.Symlink(self, path)
 }
 
+// putStandInFirst returns an environment in which hooks and scripts that call tofu or terraform get the stand-in too. path is that of
+// the stand-in.
+func putStandInFirst(env []string, path string) ([]string, error) {
+	dir, paths := filepath.Dir(path), getenv(env, "PATH")
+	// Without a real one, it should be missing as before.
+	if _, err := lookPath(otherName, paths, dir); err == nil {
+		if err := os.Symlink(StandInName, filepath.Join(dir, otherName)); err != nil {
+			return nil, err
+		}
+	}
+	env = slices.DeleteFunc(slices.Clone(env), func(variable string) bool { return strings.HasPrefix(variable, "PATH=") })
+	return append(env, "PATH="+dir+string(filepath.ListSeparator)+paths, standInDirVariable+"="+dir), nil
+}
+
+// lookPath finds a program in a PATH like exec.LookPath, except in one directory.
+func lookPath(name, paths, except string) (string, error) {
+	for _, dir := range filepath.SplitList(paths) {
+		if dir == except {
+			continue
+		}
+		// An empty one is the current directory.
+		path := filepath.Join(dir, name)
+		if !filepath.IsAbs(path) {
+			continue
+		}
+		if found, err := exec.LookPath(path); err == nil {
+			return found, nil
+		}
+	}
+	return "", &exec.Error{Name: name, Err: exec.ErrNotFound}
+}
+
 // StandIn becomes the real OpenTofu, after recording whether a plan is full. An apply is different, see runApply. It takes
 // the whole command line, and returns only if that fails.
 func StandIn(args []string) error {
+	dir := filepath.Dir(args[0])
+	if !strings.ContainsRune(args[0], filepath.Separator) {
+		// It was found on the PATH.
+		if dir = os.Getenv(standInDirVariable); dir == "" {
+			return errStandInLoop
+		}
+	}
+	scratch := filepath.Dir(dir)
 	if len(args) > 1 && args[1] == "plan" {
-		plans := filepath.Join(filepath.Dir(filepath.Dir(args[0])), plansDir)
-		if err := recordCheck(plans, args[2:]); err != nil {
+		if err := recordCheck(filepath.Join(scratch, plansDir), args[2:]); err != nil {
 			return err
 		}
 	}
-	tofu, err := realTofu()
+	tofu, err := realTofu(filepath.Base(args[0]), dir)
 	if err != nil {
 		return err
 	}
-	// realTofu doesn't notice a copy of gruntled, or a script that runs it. Those get here a second time.
-	if os.Getenv(standInMarker) != "" {
+	inside := os.Getenv(standInMarker)
+	// realTofu doesn't notice a copy of gruntled, or a script that runs it. Those get here again. What OpenTofu runs can call the stand-in
+	// too, but only by its own path, and not over and over.
+	if inside != "" && dir != os.Getenv(standInDirVariable) || len(inside) > 9 {
 		return errStandInLoop
 	}
-	if len(args) > 1 && args[1] == "apply" {
-		return runApply(filepath.Dir(filepath.Dir(args[0])), tofu, args[2:])
+	if mayChangeState(args[1:]) {
+		project, err := readApplyContext(scratch)
+		// Without a context, nothing is being applied, only planned.
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		// Only a run with a journal cares about more than the applies that Terragrunt starts.
+		_, noApply := os.Stat(filepath.Join(scratch, runningFile))
+		if project.Blocks.Journal || args[1] == "apply" && inside == "" && noApply == nil {
+			return runApply(scratch, tofu, args[1:])
+		}
 	}
 	return syscall.Exec(tofu, append([]string{tofu}, args[1:]...), standInEnvironment())
 }
 
-// standInMarker is a variable that is set for whatever the stand-in runs.
+// standInMarker is a variable that is set for whatever the stand-in runs. It is longer for each one inside of another.
 const standInMarker = "GRUNTLED_STAND_IN"
 
 func standInEnvironment() []string {
-	return append(withoutHandedOver(os.Environ()), standInMarker+"=1")
+	return append(withoutHandedOver(os.Environ()), standInMarker+"="+os.Getenv(standInMarker)+"1")
 }
 
 var errStandInLoop = errors.New("the tofu on the PATH is gruntled: put the real OpenTofu there")
 
-// realTofu returns the path of OpenTofu. It returns an error if that is gruntled itself, which would run itself forever.
-func realTofu() (string, error) {
-	tofu, err := exec.LookPath("tofu")
+// realTofu returns the path of OpenTofu, or of Terraform. It returns an error if that is gruntled itself, which would run itself forever.
+// dir is where the stand-in is.
+func realTofu(name, dir string) (string, error) {
+	tofu, err := lookPath(name, os.Getenv("PATH"), dir)
 	if err != nil {
 		return "", err
 	}

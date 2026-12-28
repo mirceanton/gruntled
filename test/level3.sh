@@ -8,7 +8,7 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 # shellcheck source=test/common.sh
 source "$root/test/common.sh"
-remove_on_exit runner second bound-first bound-second ui level3 crashing crashes rustfs network network2 secrets secrets2 data data2 downloads killed network3 secrets3 data3 filled small network4 secrets4 data4 tight tiny network5 secrets5 data5 applies applying applying-ui network6 secrets6 data6 schedules scheduled scheduled-often scheduled-again scheduled-ui network7 secrets7 data7 image
+remove_on_exit runner second bound-first bound-second ui level3 crashing crashes rustfs network network2 secrets secrets2 data data2 downloads killed network3 secrets3 data3 filled small network4 secrets4 data4 tight tiny network5 secrets5 data5 applies applying applying-ui network6 secrets6 data6 stops stopping hurried network7 secrets7 data7 schedules scheduled scheduled-often scheduled-again scheduled-ui network8 secrets8 data8 schedule-stops timed-rare timed-often network9 secrets9 data9 limit-stops limited network10 secrets10 data10 image
 
 start_rustfs &
 docker build --quiet --tag "${prefix}image" "$root" >/dev/null
@@ -211,6 +211,15 @@ docker network create "${prefix}network3" >/dev/null
 docker network connect --alias rustfs "${prefix}network3" "${prefix}rustfs"
 start_tests downloads 3 Downloads
 start_runner killed 3 --memory 450m --memory-swap 450m --env GRUNTLED_POLL_INTERVAL=200ms
+wait_for_file downloads /data/downloaded killed
+# git that was killed must not stay as a zombie, because gruntled is the first process of its container.
+# docker top doesn't show those.
+zombies=$(docker exec "${prefix}killed" sh -c "cat /proc/[0-9]*/stat 2>/dev/null || true" | grep ') Z ' || true)
+if [[ -n $zombies ]]; then
+  echo "FAIL: the server left zombies behind: $zombies" >&2
+  exit 1
+fi
+docker exec "${prefix}downloads" touch /data/checked
 expect_tests downloads killed
 
 # A pull request that fills the volume with everything on it.
@@ -229,6 +238,213 @@ start_tests tight 5 SmallVolume
 start_runner tiny 5 --memory 2g --memory-swap 2g --env GRUNTLED_POLL_INTERVAL=200ms
 expect_tests tight tiny
 
+# expect_stop <name>: fails unless a server has stopped normally.
+expect_stop() {
+  if [[ $(docker inspect --format '{{.State.Running}} {{.State.ExitCode}}' "$prefix$1") != "false 0" ]]; then
+    echo "FAIL: the server '$1' didn't stop normally:" >&2
+    docker logs "$prefix$1" >&2
+    return 1
+  fi
+}
+
+# The scenarios with schedules mostly wait for the next minute, so they run in the background, next to the others.
+# start_scheduled <name> <schedule>: starts a server that applies then, checks for drift every minute and has an issue about it.
+start_scheduled() {
+  start_runner "$1" 8 --memory 2g --memory-swap 2g --env "GRUNTLED_APPLY_SCHEDULE=$2" \
+    --env 'GRUNTLED_DRIFT_SCHEDULE=* * * * *' --env GRUNTLED_DRIFT_ISSUE=true \
+    --env GRUNTLED_HEARTBEAT_URL=http://github:9200/ping/fake-heartbeat-token
+}
+# replace_scheduled <name> <new name> <schedule> <file>: replaces a server, and tells the tests once the new one is healthy.
+replace_scheduled() {
+  docker stop "$prefix$1" >/dev/null
+  start_scheduled "$2" "$3"
+  wait_until_healthy "$2"
+  docker exec "${prefix}schedules" touch "$4"
+}
+# run_schedules: an apply without a push, and drift checks with an issue about their result.
+run_schedules() {
+  local log name private
+  docker network create "${prefix}network8" >/dev/null
+  docker network connect --alias rustfs "${prefix}network8" "${prefix}rustfs"
+  start_tests schedules 8 Schedules
+  # Every part takes as long as it needs, so a slow machine misses nothing. The first and the last server only apply on a leap day.
+  start_scheduled scheduled '0 0 29 2 *'
+  docker run --detach --name "${prefix}scheduled-ui" --memory 512m --network "${prefix}network8" --network-alias ui --read-only --cap-drop ALL \
+    --mount "type=volume,source=${prefix}data8,target=/data/results,volume-subpath=results,readonly" \
+    --env GRUNTLED_PUBLIC_URL=https://gruntled.example.invalid "${prefix}image" ui >/dev/null
+  wait_for_file schedules /data/unapplied scheduled
+  replace_scheduled scheduled scheduled-often '*/3 * * * *' /data/often
+  wait_for_file schedules /data/applied scheduled-often
+  replace_scheduled scheduled-often scheduled-again '0 0 29 2 *' /data/again
+  expect_tests schedules scheduled-again
+  log=$(for name in scheduled scheduled-often scheduled-again; do docker logs "$prefix$name" 2>&1; done)
+  for private in FAKE-SENSITIVE-MARKER terraform_data gruntled-test-fake-secret fake-heartbeat-token; do
+    if [[ $log == *"$private"* ]]; then
+      echo "FAIL: the log of a server with schedules contains '$private'" >&2
+      exit 1
+    fi
+  done
+}
+run_schedules &
+schedules=$!
+
+# start_timed <name> <schedule>: starts a server that only applies then, or starts it again.
+start_timed() {
+  if docker inspect "$prefix$1" >/dev/null 2>&1; then
+    docker start "$prefix$1" >/dev/null
+    return
+  fi
+  start_runner "$1" 9 --memory 2g --memory-swap 2g --env "GRUNTLED_APPLY_SCHEDULE=$2" --env GRUNTLED_RETRY_INITIAL_BACKOFF=1s \
+    --env GRUNTLED_SHUTDOWN_TIMEOUT=20s --env 'GRUNTLED_DRIFT_SCHEDULE=0 0 29 2 *'
+}
+rare() { start_timed timed-rare '0 0 29 2 *'; }
+often() { start_timed timed-often '* * * * *'; }
+# turn <file> <command>...: does something once the tests have asked for it, and tells them that it is done.
+turn() {
+  wait_for_file schedule-stops "/data/$1"
+  "${@:2}"
+  docker exec "${prefix}schedule-stops" touch "/data/$1-done"
+}
+stop_timed() {
+  docker stop --time 20 "${prefix}timed-$1" >/dev/null
+  expect_stop "timed-$1"
+}
+kill_timed() { docker kill "${prefix}timed-$1" >/dev/null; }
+swap_to_often() {
+  stop_timed rare
+  often
+}
+unblock_timed() {
+  docker exec "${prefix}timed-rare" gruntled unblock >/dev/null
+  swap_to_often
+}
+# run_schedule_stops: servers that are stopped or killed during a drift check and during scheduled applies. Whatever has to be done again is up to
+# one whose own schedule never comes.
+run_schedule_stops() {
+  docker network create "${prefix}network9" >/dev/null
+  docker network connect --alias rustfs "${prefix}network9" "${prefix}rustfs"
+  start_tests schedule-stops 9 ScheduleStops
+  turn begin rare
+  turn drift-kill kill_timed rare
+  turn drift-killed rare
+  turn drift-stop stop_timed rare
+  turn drift-stopped rare
+  turn plan swap_to_often
+  turn plan-kill kill_timed often
+  turn plan-killed rare
+  turn apply swap_to_often
+  turn apply-stop stop_timed often
+  turn apply-stopped rare
+  turn lose swap_to_often
+  turn lose-kill kill_timed often
+  turn lose-killed rare
+  turn unblock unblock_timed
+  expect_tests schedule-stops timed-often
+  wait_for_log timed-often "the scheduled apply is skipped"
+}
+run_schedule_stops &
+schedule_stops=$!
+
+# run_limit_stops: a server that is stopped while an apply that has reached the time limit still can't save its state, without a hook in the
+# repo and with one.
+run_limit_stops() {
+  local round=0 repo stop
+  docker network create "${prefix}network10" >/dev/null
+  docker network connect --alias rustfs "${prefix}network10" "${prefix}rustfs"
+  start_tests limit-stops 10 LimitStops
+  start_runner limited 10 --memory 2g --memory-swap 2g --env GRUNTLED_APPLY_ON_PUSH=true --env GRUNTLED_RETRY_INITIAL_BACKOFF=1s \
+    --env GRUNTLED_RUN_TIMEOUT=60s --env GRUNTLED_SHUTDOWN_TIMEOUT=10s
+  for repo in plain hooked; do
+    wait_for_file limit-stops "/data/$repo-held" limited
+    docker stop --time 60 "${prefix}limited" >/dev/null &
+    stop=$!
+    wait_for_log limited "GRUNTLED_SHUTDOWN_TIMEOUT is almost over" $((++round))
+    sleep 2
+    docker exec "${prefix}limit-stops" touch "/data/$repo-release"
+    wait "$stop"
+    expect_stop limited
+    docker start "${prefix}limited" >/dev/null
+    docker exec "${prefix}limit-stops" touch "/data/$repo-restarted"
+  done
+  expect_tests limit-stops limited
+}
+run_limit_stops &
+limit_stops=$!
+
+# Applies during which the server is stopped or killed.
+docker network create "${prefix}network7" >/dev/null
+docker network connect --alias rustfs "${prefix}network7" "${prefix}rustfs"
+start_tests stops 7 Stops
+# A crash or an interrupt doesn't use up the only attempt. After one that has failed, nothing takes a lock any more.
+start_stopping() {
+  start_runner "$1" 7 --memory 2g --memory-swap 2g --env GRUNTLED_APPLY_ON_PUSH=true --env GRUNTLED_RETRY_INITIAL_BACKOFF=1s \
+    --env GRUNTLED_RETRY_MAX_ATTEMPTS=1 "${@:2}"
+}
+start_stopping stopping
+wait_for_file stops /data/stop-started stopping
+docker stop --time 120 "${prefix}stopping" >/dev/null &
+stop=$!
+wait_for_log stopping "the server finishes the apply that is running before it stops"
+sleep 2
+docker exec "${prefix}stops" touch /data/stop-finish
+wait "$stop"
+expect_stop stopping
+
+start_stopping hurried --env GRUNTLED_SHUTDOWN_TIMEOUT=20s
+wait_for_file stops /data/hurry-started hurried
+docker stop --time 20 "${prefix}hurried" >/dev/null
+expect_stop hurried
+wait_for_log hurried "GRUNTLED_SHUTDOWN_TIMEOUT is almost over"
+docker exec "${prefix}stops" touch /data/hurried
+wait_for_file stops /data/state-checked
+
+docker start "${prefix}stopping" >/dev/null
+wait_for_file stops /data/locked stopping
+docker kill "${prefix}stopping" >/dev/null
+docker exec "${prefix}stops" touch /data/killed
+wait_for_file stops /data/restart
+docker start "${prefix}stopping" >/dev/null
+for hook in hook-plan hook-apply hook-killed; do
+  wait_for_file stops "/data/$hook" stopping
+  if [[ $hook != hook-killed ]]; then
+    docker kill "${prefix}stopping" >/dev/null
+    docker start "${prefix}stopping" >/dev/null
+  fi
+  # Until the server has found out what happened, it is too early for this.
+  until docker exec "${prefix}stops" grep -q '"gave_up": true' /data/state/last-applied.json; do sleep 0.5; done
+  if ! output=$(docker exec "${prefix}stopping" gruntled unblock 2>&1); then
+    echo "FAIL: unblock didn't clear the block after $hook: $output" >&2
+    exit 1
+  fi
+  docker exec "${prefix}stops" touch "/data/$hook-unblocked"
+done
+# The server that interrupts an apply after 10 seconds takes over for a while.
+wait_for_file stops /data/swap stopping
+docker stop --time 120 "${prefix}stopping" >/dev/null
+docker start "${prefix}hurried" >/dev/null
+docker exec "${prefix}stops" touch /data/swapped
+wait_for_file stops /data/asking hurried
+docker stop --time 20 "${prefix}hurried" >/dev/null
+expect_stop hurried
+docker exec "${prefix}stops" touch /data/asked
+wait_for_file stops /data/ask-again
+docker start "${prefix}hurried" >/dev/null
+wait_for_file stops /data/hook-hidden hurried
+docker stop --time 20 "${prefix}hurried" >/dev/null
+docker start "${prefix}stopping" >/dev/null
+wait_for_file stops /data/locked-again stopping
+docker kill "${prefix}stopping" >/dev/null
+docker exec "${prefix}stops" touch /data/killed-again
+wait_for_file stops /data/restart-again
+docker start "${prefix}stopping" >/dev/null
+# The rest takes over 5 minutes, because OpenTofu waits that long for a lock. It goes on during the next tests.
+
+# readme <text> <n>: prints the nth block of commands after the line with that text in the README. The heading after that ends the search.
+readme() {
+  awk -v text="$1" -v n="$2" 'index($0, text) { on = 1; next } !on { next } /^##/ { exit }
+    /^ *```sh$/ { block++; inside = 1; next } /^ *```$/ { inside = 0; next } inside && block == n { sub(/^ {4}/, ""); print }' "$root/README.md"
+}
+
 # Applies: a first start, a push, a state that can't be saved, and everything after that until it is recovered.
 docker network create "${prefix}network6" >/dev/null
 docker network connect --alias rustfs "${prefix}network6" "${prefix}rustfs"
@@ -244,25 +460,20 @@ if output=$(docker exec "${prefix}applying" gruntled unblock 2>&1) || [[ $output
   echo "FAIL: unblock ignored the unsaved state of an apply: $output" >&2
   exit 1
 fi
-# readme <n>: prints the nth block of commands about recovering a state in the README.
-readme() {
-  awk -v n="$1" '/^### Recovering a state/ { on = 1 } /^#### / { on = 0 } !on { next }
-    /^```sh$/ { block++; next } /^```$/ { next_block = 1 } block == n && !next_block { print } next_block { next_block = 0; if (block == n) exit }' "$root/README.md"
-}
 # The failed apply couldn't release its lock either, so the first push fails and says how to go on.
 # shellcheck disable=SC2016 # The container's shell expands these.
 if ! output=$(docker exec --interactive "${prefix}applying" sh -e 2>&1 <<EOF
-$(readme 1)
+$(readme '### Recovering a state' 1)
 unsaved=\$(find /data/work/apply -name errored.tfstate)
 cd /data/work/apply/infrastructure/database
-$(readme 2 | sed 's|^file=.*|file=\$unsaved|')
-if TG_NO_COLOR=true $(readme 3) 2>"\$dir/error"; then echo "FAIL: the state wasn't locked"; exit 1; fi
+$(readme '### Recovering a state' 2 | sed 's|^file=.*|file=\$unsaved|')
+if TG_NO_COLOR=true $(readme '### Recovering a state' 3) 2>"\$dir/error"; then echo "FAIL: the state wasn't locked"; exit 1; fi
 terragrunt force-unlock -force "\$(sed -nE 's/^.* ID: +([0-9a-f-]+)\$/\1/p' "\$dir/error" | head -n 1)"
-$(readme 3)
+$(readme '### Recovering a state' 3)
 # The server deletes the checkout as soon as applies aren't blocked any more.
 touch /data/recovered
 until [ -e /data/compared ]; do sleep 0.1; done
-$(readme 4)
+$(readme '### Recovering a state' 4)
 EOF
 ) || [[ $output != *"Applies can start again."*"doesn't apply that commit again"* ]]; then
   echo "FAIL: the README's recovery doesn't work in the server's container: $output" >&2
@@ -288,40 +499,52 @@ for private in FAKE-SENSITIVE-MARKER terraform_data random_ gruntled-test-fake-s
   fi
 done
 
-# Schedules: an apply without a push, and drift checks with an issue about their result.
-docker network create "${prefix}network7" >/dev/null
-docker network connect --alias rustfs "${prefix}network7" "${prefix}rustfs"
-start_tests schedules 7 Schedules
-# start_scheduled <name> <schedule>: starts a server that applies then, checks for drift every minute and has an issue about it.
-start_scheduled() {
-  start_runner "$1" 7 --memory 2g --memory-swap 2g --env "GRUNTLED_APPLY_SCHEDULE=$2" \
-    --env 'GRUNTLED_DRIFT_SCHEDULE=* * * * *' --env GRUNTLED_DRIFT_ISSUE=true \
-    --env GRUNTLED_HEARTBEAT_URL=http://github:9200/ping/fake-heartbeat-token
-}
-# replace_scheduled <name> <new name> <schedule> <file>: replaces a server, and tells the tests once the new one is healthy.
-replace_scheduled() {
-  docker stop "$prefix$1" >/dev/null
-  start_scheduled "$2" "$3"
-  wait_until_healthy "$2"
-  docker exec "${prefix}schedules" touch "$4"
-}
-# Every part takes as long as it needs, so a slow machine misses nothing. The first and the last server only apply on a leap day.
-start_scheduled scheduled '0 0 29 2 *'
-docker run --detach --name "${prefix}scheduled-ui" --memory 512m --network "${prefix}network7" --network-alias ui --read-only --cap-drop ALL \
-  --mount "type=volume,source=${prefix}data7,target=/data/results,volume-subpath=results,readonly" \
-  --env GRUNTLED_PUBLIC_URL=https://gruntled.example.invalid "${prefix}image" ui >/dev/null
-wait_for_file schedules /data/unapplied scheduled
-replace_scheduled scheduled scheduled-often '*/3 * * * *' /data/often
-wait_for_file schedules /data/applied scheduled-often
-replace_scheduled scheduled-often scheduled-again '0 0 29 2 *' /data/again
-expect_tests schedules scheduled-again
-log=$(for name in scheduled scheduled-often scheduled-again; do docker logs "$prefix$name" 2>&1; done)
-for private in FAKE-SENSITIVE-MARKER terraform_data gruntled-test-fake-secret fake-heartbeat-token; do
-  if [[ $log == *"$private"* ]]; then
-    echo "FAIL: the log of a server with schedules contains '$private'" >&2
+# The end of the tests that began before those about applies. First, an operator removes the locks that the killed server left. What stands for a
+# value is all that is replaced in the commands, and OpenTofu asks for a yes.
+wait_for_file stops /data/locks-left stopping
+locks=$(docker exec "${prefix}stops" cat /data/locks)
+while read -r unit id commit repo <&3; do
+  own="#### A checkout in the server's container"
+  checkout=$(readme "$own" 1)
+  if [[ $unit == database ]]; then
+    # As if the server had deleted its clone. The operator has one of their own.
+    send=$(readme "$own" 3)
+    send=${send//<commit>/$commit}
+    clone=$(mktemp -d "${TMPDIR:-/tmp}/${prefix}XXXXXX")
+    docker cp --quiet "${prefix}stops:$repo/.git" "$clone/.git"
+    sent=0
+    (cd "$clone" && eval "${send//<container>/${prefix}stopping}") || sent=$?
+    rm -rf "$clone"
+    if [[ $sent != 0 ]]; then
+      echo "FAIL: the README's commands don't send a checkout to the server's container" >&2
+      exit 1
+    fi
+    checkout="$(readme "$own" 4)
+$(tail -n +5 <<<"$checkout")"
+  fi
+  commands="$(readme '### Recovering a state' 1)
+$checkout
+$(readme 'you often have to remove a lock yourself' 1)
+$(readme "$own" 2)"
+  commands=${commands//<unit>/$unit}
+  commands=${commands//<commit>/$commit}
+  commands=${commands//<ID>/$id}
+  if ! output=$(docker exec --interactive "${prefix}stopping" sh -ec "$commands" 2>&1 <<<yes); then
+    echo "FAIL: the README's commands don't remove the lock of $unit: $output" >&2
     exit 1
   fi
-done
+done 3<<<"$locks"
+docker exec "${prefix}stops" touch /data/unlocked
+expect_tests stops stopping
+wait_for_log stopping "the state of a unit is locked"
+if [[ $(docker logs "${prefix}stopping" 2>&1) == *"$(docker inspect --format '{{.Config.Hostname}}' "${prefix}stopping")"* ]]; then
+  echo "FAIL: the server's log says who holds a lock" >&2
+  exit 1
+fi
+# The tests that ran in the background.
+wait "$schedules"
+wait "$schedule_stops"
+wait "$limit_stops"
 
 # A server that is killed must not keep the next one from starting.
 docker start "${prefix}runner" >/dev/null

@@ -17,12 +17,13 @@ import (
 	"github.com/mirceanton/gruntled/internal/result"
 	"github.com/mirceanton/gruntled/internal/run"
 	"github.com/mirceanton/gruntled/internal/store"
+	"github.com/mirceanton/gruntled/internal/terragrunt"
 )
 
 // appliedFile is in the state directory. It says what was applied last and what is left to do.
 const appliedFile = run.AppliedFile
 
-// applied is the content of appliedFile. All of its parts can be compared.
+// applied is the content of appliedFile. Compare it with same.
 type applied struct {
 	Schema int `json:"schema"`
 	// Commit is what the last successful apply applied, or what the branch had when the server started for the first time. It is
@@ -48,7 +49,12 @@ type applied struct {
 	// Drift is the drift check that has to be done, and Checked is what the last one found. An apply that starts forgets that.
 	Drift   driftCheck  `json:"drift_check,omitzero"`
 	Checked driftResult `json:"last_drift_check,omitzero"`
+	// Left holds the locks that applies may have left when they were killed, until an apply succeeds. Nothing changes a slice that is
+	// already in here.
+	Left []terragrunt.LeftLocks `json:"left_locks,omitempty"`
 }
+
+func (k applied) same(other applied) bool { return reflect.DeepEqual(k, other) }
 
 // unchangedBranch says that Head changes no infrastructure files compared to Since. That depends on Settings, see
 // config.comparison.
@@ -67,9 +73,18 @@ type applyAttempts struct {
 	Running bool `json:"running,omitempty"`
 	// Began is when the newest one started.
 	Began time.Time `json:"began,omitzero"`
-	// Applying means that something may have been applied since the attempt began. gruntled unblock doesn't change it. So if the
-	// server is killed, the next one knows that a state may be lost, even if there is no block any more.
-	Applying bool `json:"applying,omitempty"`
+	// Run is the run of this attempt, once it can have changed something: a hook can do that during the plan already. Applying means that
+	// the apply itself may have started. gruntled unblock changes neither. So if the server is killed, the next one knows whose journal
+	// has to prove that no state is lost, even if there is no block any more.
+	Applying bool   `json:"applying,omitempty"`
+	Run      string `json:"run,omitempty"`
+	// Journaled means that this version of gruntled began the attempt, which sets Run before something can change. An older one didn't, so
+	// then Run says nothing.
+	Journaled bool `json:"journaled,omitempty"`
+	// TooLong means that the attempt that is running has reached the time limit. So it isn't repeated, whatever happens while it ends.
+	TooLong bool `json:"too_long,omitempty"`
+	// Crashes is how many attempts were taken back because the server was killed and nothing was lost.
+	Crashes int `json:"crashes,omitempty"`
 	// GaveUp means that this commit isn't applied again. Only another one is, unless a schedule may repeat it. Why says for which
 	// reason. It is empty if an older version of gruntled gave up.
 	GaveUp bool      `json:"gave_up,omitempty"`
@@ -116,9 +131,15 @@ func (k applyAttempts) repeatable() bool {
 // takeBack makes an attempt that is running one that never was.
 func (k *applyAttempts) takeBack(known *applied) {
 	if k.Running {
-		k.Count, k.Running, k.Applying = k.Count-1, false, false
+		k.Count--
+		k.over()
 		k.wantAgain(known)
 	}
+}
+
+// over forgets what is only about an attempt that is running.
+func (k *applyAttempts) over() {
+	k.Running, k.Applying, k.Run, k.Journaled, k.TooLong = false, false, "", false, false
 }
 
 // tryNow ends the wait, unless the commit may be the reason for it.
@@ -220,8 +241,8 @@ type applies struct {
 	unread error
 	// unsaved means that the file lacks something that is in saved.
 	unsaved bool
-	// runs are applies of which something couldn't be saved.
-	runs []*store.Run
+	// unfinished are applies of which something couldn't be saved.
+	unfinished []*store.Run
 }
 
 func newApplies(config config) *applies {
@@ -232,25 +253,34 @@ func newApplies(config config) *applies {
 // errDamaged means that appliedFile couldn't be used. The server goes on as if it had never applied anything.
 var errDamaged = errors.New("the file is damaged or from another version of gruntled")
 
+// crash is what an apply left that was running when an earlier server was killed.
+type crash struct {
+	attempts applyAttempts
+	// lost means that a state may be lost, or that nothing proves the opposite.
+	lost bool
+	// left holds the locks that it may have left. It is nil if there are none, or if a state may be lost.
+	left *terragrunt.LeftLocks
+}
+
 // load reads what an earlier server saved, unless that was done before. If the file is damaged, it is renamed and forgotten,
-// and the error is errDamaged. After any other error, nothing is known and the next call tries again, unless there is a crashed
-// commit. That is the one that an earlier server was applying when it stopped, and then the error only says that this couldn't be
-// saved. mayBeLost reports whether anything says now that a state may be lost.
-func (a *applies) load(mayBeLost func() bool) (crashed string, err error) {
+// and the error is errDamaged. After any other error, nothing is known and the next call tries again, unless there is a crash. That is
+// about the apply that was running when an earlier server stopped, and then the error only says that this couldn't be saved. examine
+// finds out what such an apply left.
+func (a *applies) load(examine func(applyAttempts) crash) (crashed *crash, err error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.unread == nil {
-		return "", nil
+		return nil, nil
 	}
 	file := filepath.Join(a.dir, appliedFile)
 	data, err := os.ReadFile(file)
 	if errors.Is(err, fs.ErrNotExist) {
 		a.unread = nil
-		return "", nil
+		return nil, nil
 	}
 	if err != nil {
 		a.unread = err
-		return "", err
+		return nil, err
 	}
 	var saved applied
 	if err = json.Unmarshal(data, &saved); err == nil && (saved.Schema != 1 || !saved.valid()) {
@@ -259,10 +289,10 @@ func (a *applies) load(mayBeLost func() bool) (crashed string, err error) {
 	if err != nil {
 		if renameErr := os.Rename(file, file+damagedSuffix); renameErr != nil {
 			a.unread = errors.Join(err, renameErr)
-			return "", a.unread
+			return nil, a.unread
 		}
 		a.unread = nil
-		return "", fmt.Errorf("%w: %w", errDamaged, err)
+		return nil, fmt.Errorf("%w: %w", errDamaged, err)
 	}
 	before := saved
 	saved.unscheduled(a.onSchedule, a.checksDrift)
@@ -275,23 +305,31 @@ func (a *applies) load(mayBeLost func() bool) (crashed string, err error) {
 	saved.Attempts.tryNow()
 	a.saved, a.unread = saved, nil
 	if !saved.Attempts.Running && !saved.Drift.Running {
-		if saved != before {
+		if !saved.same(before) {
 			// If this fails, saveRest reports it and tries again.
 			_ = a.save()
 		}
-		return "", nil
+		return nil, nil
 	}
 	if attempts := &a.saved.Attempts; attempts.Running {
-		crashed = attempts.Head
+		found := examine(*attempts)
+		crashed = &found
 		// Nobody knows how far it came.
 		a.saved.partial(attempts.Began)
-		// If a state may be lost, this commit must not be applied again, not even after gruntled unblock. The operator can have
-		// run that before this server started, so a missing block proves nothing.
-		why := gaveUpFor("")
-		if attempts.Applying || mayBeLost() {
-			why = lostState
+		if found.left != nil {
+			a.saved.Left = append(slices.Clone(a.saved.Left), *found.left)
 		}
-		a.end(&a.saved, attempts, why)
+		if attempts.Crashes++; found.lost {
+			// This commit must not be applied again, not even after gruntled unblock.
+			a.end(&a.saved, attempts, lostState)
+		} else if attempts.TooLong {
+			a.end(&a.saved, attempts, tooSlow)
+		} else if attempts.Crashes < result.MaxAttempts {
+			a.wait(&a.saved, attempts)
+		} else {
+			// The apply itself may be what kills the server.
+			a.end(&a.saved, attempts, allAttempts)
+		}
 	}
 	if drift := &a.saved.Drift; drift.Running {
 		if drift.Crashes++; drift.Crashes < result.MaxAttempts {
@@ -338,13 +376,16 @@ func now() time.Time { return time.Now().UTC().Round(0) }
 
 // end ends an attempt that counts. why is empty if another one is worth it.
 func (a *applies) end(known *applied, attempts *applyAttempts, why gaveUpFor) {
-	attempts.Running, attempts.Applying, attempts.Postponed = false, false, false
+	attempts.over()
+	attempts.Postponed = false
 	if why == "" && attempts.Count >= a.retry.Attempts {
 		why = allAttempts
 	}
 	attempts.GaveUp, attempts.Why, attempts.waiting = why != "", why, waiting{}
 	if attempts.stateMayBeLost() {
 		known.lose(attempts.Head)
+		// Whatever has changed something may have done that before the apply itself began, such as a hook of the plan.
+		known.partial(attempts.Began)
 	}
 	if attempts.GaveUp {
 		// The next time of the schedule is soon enough. One that has passed since the attempt began still counts.
@@ -354,6 +395,13 @@ func (a *applies) end(known *applied, attempts *applyAttempts, why gaveUpFor) {
 	attempts.wantAgain(known)
 	wait := a.retry.Wait(attempts.Count)
 	attempts.waiting = waiting{Wait: wait, After: now().Add(wait)}
+}
+
+// wait makes an attempt that is running one that never was. The next one has to wait, but the commit isn't to blame.
+func (a *applies) wait(known *applied, attempts *applyAttempts) {
+	attempts.takeBack(known)
+	attempts.Postponed = true
+	attempts.postpone(a.shortest)
 }
 
 // about returns what is known now, and the newest commit of the branch.
@@ -388,11 +436,12 @@ func (a *applies) outdates(lastRun string) bool {
 func (a *applies) confirms(head, settings string) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.saved.confirms(head, settings)
+	return a.forgets(head, settings)
 }
 
-func (k applied) confirms(head, settings string) bool {
-	return k.Attempts.Head != "" && k.Attempts.Head != head || k.at(head, settings) != k
+// forgets is confirms for a caller that holds a.mu. The first commit counts too, because nothing before it is ever applied.
+func (a *applies) forgets(head, settings string) bool {
+	return a.applying() && a.saved.Commit == "" || !a.saved.at(head, settings).same(a.saved)
 }
 
 // at returns what is known once the branch is at head. If another commit comes again after that, it is a new push.
@@ -424,20 +473,20 @@ func (k applied) unchanged(head, settings string) bool {
 func (a *applies) see(head, settings string, confirmed bool) (first, skipped bool, err error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if !confirmed && a.saved.confirms(head, settings) {
+	if !confirmed && a.forgets(head, settings) {
 		// An attempt has started or ended since the caller asked. The next poll confirms it.
 		return false, false, nil
 	}
 	a.head = head
 	before := a.saved
 	if before.Commit != "" || !a.applying() {
-		if a.saved = before.at(head, settings); a.saved != before {
+		if a.saved = before.at(head, settings); !a.saved.same(before) {
 			// If this fails, saveRest reports it and tries again.
 			_ = a.save()
 		}
 		return false, before.ApplyDue && !a.saved.ApplyDue, nil
 	}
-	a.saved = applied{Commit: head, ApplyDue: before.ApplyDue, Drift: driftCheck{Pending: true, First: true, DueSince: before.Drift.DueSince}}
+	a.saved = applied{Commit: head, ApplyDue: before.ApplyDue, Drift: driftCheck{Pending: true, First: true, DueSince: before.Drift.DueSince}, Left: before.Left}
 	if err := a.save(); err != nil {
 		// Without the file, the next server would start at a newer commit and never apply what is in between.
 		a.saved = before
@@ -571,7 +620,7 @@ func (a *applies) update(change func(*applied)) error {
 	defer a.mu.Unlock()
 	before := a.saved
 	change(&a.saved)
-	if a.saved == before && !a.unsaved {
+	if a.saved.same(before) && !a.unsaved {
 		return nil
 	}
 	return a.save()
@@ -600,7 +649,8 @@ func (a *applies) begin(head string) (number int, err error) {
 		attempts = applyAttempts{Head: head}
 	}
 	attempts.Began = now()
-	attempts.Count, attempts.Running, attempts.Applying, attempts.Blocked, attempts.Postponed = attempts.Count+1, true, false, false, false
+	attempts.over()
+	attempts.Count, attempts.Running, attempts.Journaled, attempts.Blocked, attempts.Postponed = attempts.Count+1, true, true, false, false
 	// Another time that passes from now on asks for another apply.
 	attempts.Scheduled, a.saved.ApplyDue = before.ApplyDue, false
 	a.saved.Attempts = attempts
@@ -613,11 +663,25 @@ func (a *applies) begin(head string) (number int, err error) {
 
 var errOutdated = reason.New("there is a newer commit already")
 
+// runs records that a run may change something from now on. After an error, it must not.
+func (a *applies) runs(head, id string) error {
+	return a.updateAttempts(head, func(_ *applied, attempts *applyAttempts) { attempts.Run = id })
+}
+
 // started records that something may be applied from now on. After an error, nothing may be.
 func (a *applies) started(head string) error {
 	return a.updateAttempts(head, func(known *applied, attempts *applyAttempts) {
 		attempts.Applying = true
 		known.partial(attempts.Began)
+	})
+}
+
+// tooLong records that the attempt that is running has reached the time limit.
+func (a *applies) tooLong(head string) error {
+	return a.update(func(known *applied) {
+		if attempts := &known.Attempts; attempts.Head == head && attempts.Running {
+			attempts.TooLong = true
+		}
 	})
 }
 
@@ -629,9 +693,7 @@ func (a *applies) cancel(head string) error {
 // postpone is cancel for an attempt that has to wait before it is repeated.
 func (a *applies) postpone(head string) error {
 	return a.updateAttempts(head, func(known *applied, attempts *applyAttempts) {
-		attempts.takeBack(known)
-		attempts.Postponed = true
-		attempts.postpone(a.shortest)
+		a.wait(known, attempts)
 	})
 }
 
@@ -667,9 +729,25 @@ func (a *applies) succeed(head, id string) error {
 	})
 }
 
-// beginDrift records that a drift check starts.
+// driftDue reports whether a drift check can start now.
+func (a *applies) driftDue() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	// As for an apply, nothing starts that can't be saved.
+	return a.saved.Drift.Pending && a.saved.Drift.due() && !a.unsaved
+}
+
+// beginDrift records that a drift check starts. After an error it must not.
 func (a *applies) beginDrift(commit string) error {
-	return a.update(func(known *applied) { known.Drift.Running, known.Drift.Commit = true, commit })
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	before := a.saved
+	a.saved.Drift.Running, a.saved.Drift.Commit = true, commit
+	if err := a.save(); err != nil {
+		a.saved = before
+		return reason.Wrap(stateProblem, err)
+	}
+	return nil
 }
 
 // endDrift records what a drift check has found.
@@ -705,7 +783,7 @@ func forgetSchedules(dir string) error {
 		return nil
 	}
 	before := known
-	if known.unscheduled(false, false); known == before {
+	if known.unscheduled(false, false); known.same(before) {
 		return nil
 	}
 	return store.SaveJSON(dir, appliedFile, known)
@@ -715,7 +793,7 @@ func forgetSchedules(dir string) error {
 func (a *applies) keep(run *store.Run) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.runs = append(a.runs, run)
+	a.unfinished = append(a.unfinished, run)
 }
 
 // saveRest tries again to save whatever couldn't be saved. stateErr is about what a restart would forget, and runErr about the
@@ -726,7 +804,7 @@ func (a *applies) saveRest() (stateErr, runErr error) {
 	if a.unsaved {
 		stateErr = a.save()
 	}
-	a.runs = slices.DeleteFunc(a.runs, func(run *store.Run) bool {
+	a.unfinished = slices.DeleteFunc(a.unfinished, func(run *store.Run) bool {
 		err := run.SaveRest()
 		runErr = errors.Join(runErr, err)
 		return err == nil

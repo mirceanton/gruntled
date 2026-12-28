@@ -569,3 +569,54 @@ func TestOutputThatCannotBeRead(t *testing.T) {
 		t.Errorf("got %t and error %v", asks, err)
 	}
 }
+
+func TestMostAtOnce(t *testing.T) {
+	free := disk.Free
+	t.Cleanup(func() { disk.Free = free })
+	state := filepath.Join(t.TempDir(), "not", "there")
+	for _, test := range []struct {
+		free   uint64
+		wanted string
+		want   int
+	}{
+		// Each unit takes 9 MiB, and 16 MiB must be left.
+		{17 << 20, "", 1}, {25 << 20, "", 1}, {33 << 20, "", 1}, {34 << 20, "", 2}, {60 << 20, "", 4}, {61 << 20, "", 0},
+		{34 << 20, "1", 0}, {34 << 20, "2", 0}, {34 << 20, "3", 2}, {34 << 20, "many", 2},
+	} {
+		disk.Free = func(string) (uint64, error) { return test.free, nil }
+		if got := mostAtOnce(state, []string{"TG_PARALLELISM=" + test.wanted}, 5); got != test.want {
+			t.Errorf("%d MiB free, %q wanted: got %d, want %d", test.free>>20, test.wanted, got, test.want)
+		}
+	}
+}
+
+func TestOnlyLackedSpace(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		// failed holds what the stand-in recorded about each unit that failed.
+		failed []error
+		want   bool
+	}{
+		{"nothing failed", nil, false},
+		{"no space", []error{errNoSpace, errNoSpace}, true},
+		{"another problem too", []error{errNoSpace, errors.New("OpenTofu's apply failed")}, false},
+	} {
+		applies := t.TempDir()
+		found := []foundUnit{{name: "good", path: "good", report: reportEntry{Name: "good"}}, {name: "waits", path: "waits", report: reportEntry{Name: "waits"}}}
+		units := []Unit{{Name: "good", Applied: Succeeded}, {Name: "waits", Applied: "early exit"}}
+		for i, problem := range test.failed {
+			name := strconv.Itoa(i)
+			if err := os.Mkdir(filepath.Join(applies, name), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := saveRecord(filepath.Join(applies, name, planFile)+recordSuffix, problem); err != nil {
+				t.Fatal(err)
+			}
+			found = append(found, foundUnit{name: name, path: name, report: reportEntry{Name: name}})
+			units = append(units, Unit{Name: name, Applied: Failed})
+		}
+		if got := onlyLackedSpace(found, units, applies); got != test.want {
+			t.Errorf("%s: got %t", test.name, got)
+		}
+	}
+}
