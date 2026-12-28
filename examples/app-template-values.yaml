@@ -1,0 +1,131 @@
+# gruntled for one repo, as values for the app-template chart. docs/deployment.md says how to use this file.
+global:
+  createDefaultServiceAccount: false
+
+defaultPodOptions:
+  automountServiceAccountToken: false
+  # One minute more than GRUNTLED_SHUTDOWN_TIMEOUT, which is 15m by default.
+  terminationGracePeriodSeconds: 960
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    fsGroup: 1000
+    fsGroupChangePolicy: OnRootMismatch
+    seccompProfile: { type: RuntimeDefault }
+
+controllers:
+  gruntled:
+    # Two servers must never share a volume, not even during an update.
+    replicas: 1
+    strategy: Recreate
+
+    initContainers:
+      # The UI can only mount this directory once it exists.
+      results:
+        image: &image
+          repository: ghcr.io/mirceanton/gruntled
+          tag: v0.3.0
+        command: ["mkdir", "-p", "/data/results"]
+        securityContext: &securityContext
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities: { drop: [ALL] }
+
+    containers:
+      serve:
+        image: *image
+        args: [serve]
+        env:
+          GRUNTLED_REPO: owner/name
+          GRUNTLED_GITHUB_APP_ID: "12345"
+          # Where you open the UI. It is also in the links on GitHub.
+          GRUNTLED_PUBLIC_URL: &publicURL http://localhost:8080
+          # Everything outside of infrastructure/ that your units read.
+          GRUNTLED_INFRA_PATHS: root.hcl,modules/**
+          HOME: /tmp
+        probes:
+          liveness:
+            enabled: true
+            custom: true
+            spec:
+              exec: { command: [gruntled, health, serve] }
+              periodSeconds: 30
+              timeoutSeconds: 10
+        # Don't add a tight memory limit. Terragrunt runs many units at once, and the kernel would kill them or gruntled itself.
+        resources:
+          requests: { cpu: 100m, memory: 512Mi }
+        securityContext: *securityContext
+
+      ui:
+        image: *image
+        args: [ui]
+        env:
+          GRUNTLED_PUBLIC_URL: *publicURL
+          # It has no login, so only kubectl port-forward can reach it, and no other pod.
+          GRUNTLED_UI_ADDRESS: 127.0.0.1:8080
+        probes:
+          liveness: &uiProbe
+            enabled: true
+            custom: true
+            spec:
+              exec: { command: [gruntled, health, ui] }
+              periodSeconds: 30
+              timeoutSeconds: 10
+          readiness: *uiProbe
+        resources:
+          requests: { cpu: 10m, memory: 32Mi }
+          limits: { memory: 512Mi }
+        securityContext: *securityContext
+
+persistence:
+  data:
+    type: persistentVolumeClaim
+    accessMode: ReadWriteOnce
+    size: 10Gi
+    # Keeps the volume when the release is uninstalled.
+    retain: true
+    advancedMounts:
+      gruntled:
+        results:
+          - path: /data
+        serve:
+          - path: /data
+        # Neither secrets nor the rest of the volume.
+        ui:
+          - path: /data/results
+            subPath: results
+            readOnly: true
+  # Plan files hold secrets in plain text, so they stay in memory. With less than 256Mi free, each apply downloads the repo again.
+  scratch:
+    type: emptyDir
+    medium: Memory
+    sizeLimit: 512Mi
+    advancedMounts:
+      gruntled:
+        serve:
+          - path: /scratch
+  tmp:
+    type: emptyDir
+    advancedMounts:
+      gruntled:
+        serve:
+          - path: /tmp
+  # Holds private-key.pem.
+  github-app:
+    type: secret
+    name: gruntled-github-app
+    advancedMounts:
+      gruntled:
+        serve:
+          - path: /secrets/app
+            readOnly: true
+  # Holds one key for each environment variable of Terragrunt.
+  terragrunt:
+    type: secret
+    name: gruntled-terragrunt
+    advancedMounts:
+      gruntled:
+        serve:
+          - path: /secrets/terragrunt
+            readOnly: true

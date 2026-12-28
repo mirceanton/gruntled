@@ -44,3 +44,30 @@ access_key=gruntled-test
 secret_key=gruntled-test-fake-secret
 # shellcheck disable=SC2034 # Used by the scripts that start RustFS.
 s3_credentials=(--env AWS_ACCESS_KEY_ID="$access_key" --env AWS_SECRET_ACCESS_KEY="$secret_key")
+
+# documented <file> <text> <n>: prints the nth block of commands after the line with that text in a page of the docs. The heading after that
+# ends the search.
+documented() {
+  awk -v text="$2" -v n="$3" 'index($0, text) { on = 1; next } !on { next } /^##/ { exit }
+    /^ *```sh$/ { block++; inside = 1; next } /^ *```$/ { inside = 0; next } inside && block == n { sub(/^ {4}/, ""); print }' "$1"
+}
+
+# recovery <unit> [<commands>]: prints the README's commands that recover the state of a unit in the container of a server whose apply couldn't
+# save it. The storage is back, but the apply couldn't release its lock either. So the first push fails and says how to go on. What stands for a
+# value is all that is replaced. The commands run before the files are deleted and gruntled unblock ends the block.
+# shellcheck disable=SC2016 # The container's shell expands $unsaved.
+recovery() {
+  local readme here="### Recovering a state"
+  readme=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/README.md
+  cat <<EOF
+$(documented "$readme" "$here" 1)
+unsaved=\$(find /data/work/apply -name errored.tfstate)
+cd /data/work/apply/infrastructure/$1
+$(documented "$readme" "$here" 2 | sed 's|^file=.*|file=\$unsaved|')
+if TG_NO_COLOR=true $(documented "$readme" "$here" 3) 2>"\$dir/error"; then echo "FAIL: the state wasn't locked"; exit 1; fi
+terragrunt force-unlock -force "\$(sed -nE 's/^.* ID: +([0-9a-f-]+)\$/\1/p' "\$dir/error" | head -n 1)"
+$(documented "$readme" "$here" 3)
+${2:-}
+$(documented "$readme" "$here" 4)
+EOF
+}

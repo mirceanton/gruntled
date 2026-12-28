@@ -1,0 +1,68 @@
+# gruntled for one repo. docs/deployment.md says how to use this file. It needs Docker 28 and Docker Compose 2.26, or newer. With an older
+# Docker, other machines on your network can reach ports on 127.0.0.1, and the UI has no login.
+name: gruntled
+
+x-image: &image ghcr.io/mirceanton/gruntled:v0.3.0
+# Where you open the UI. It is also in the links on GitHub.
+x-public-url: &public-url http://localhost:8080
+
+services:
+  # The UI can only mount this directory once it exists.
+  prepare:
+    image: *image
+    entrypoint: ["mkdir", "-p", "/data/results"]
+    network_mode: none
+    volumes:
+      - data:/data
+
+  server:
+    image: *image
+    command: serve
+    # Two servers must never share a volume. With a fixed name, Compose can't start a second one.
+    container_name: gruntled
+    depends_on:
+      prepare:
+        condition: service_completed_successfully
+    environment:
+      GRUNTLED_REPO: owner/name
+      GRUNTLED_GITHUB_APP_ID: "12345"
+      GRUNTLED_PUBLIC_URL: *public-url
+      # Everything outside of infrastructure/ that your units read.
+      GRUNTLED_INFRA_PATHS: root.hcl,modules/**
+    volumes:
+      - data:/data
+      - ./secrets:/secrets:ro
+    # Plan files hold secrets in plain text, so they stay in memory.
+    tmpfs: /scratch
+    healthcheck:
+      test: ["CMD", "gruntled", "health", "serve"]
+    restart: unless-stopped
+    # One minute more than GRUNTLED_SHUTDOWN_TIMEOUT, which is 15m by default.
+    stop_grace_period: 16m
+
+  # It has no login, so only this machine can reach it. It gets the results, and neither secrets nor the rest of the volume.
+  ui:
+    image: *image
+    command: ui
+    depends_on:
+      prepare:
+        condition: service_completed_successfully
+    environment:
+      GRUNTLED_PUBLIC_URL: *public-url
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - type: volume
+        source: data
+        target: /data/results
+        read_only: true
+        volume:
+          subpath: results
+    healthcheck:
+      test: ["CMD", "gruntled", "health", "ui"]
+    read_only: true
+    cap_drop: [ALL]
+    restart: unless-stopped
+
+volumes:
+  data:

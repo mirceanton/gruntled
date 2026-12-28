@@ -34,6 +34,8 @@ jobs:
         run: internal/ui/build-css.sh --check
       - name: Test the example alert rules
         run: test/alerts.sh
+      - name: Check the example values for Kubernetes
+        run: test/values.sh
 
   level1:
     name: Level 1 tests
@@ -65,3 +67,13 @@ jobs:
         with:
           persist-credentials: false
       - run: test/level3.sh
+
+  compose:
+    name: Docker Compose example
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: test/compose.sh

@@ -439,11 +439,8 @@ wait_for_file stops /data/restart-again
 docker start "${prefix}stopping" >/dev/null
 # The rest takes over 5 minutes, because OpenTofu waits that long for a lock. It goes on during the next tests.
 
-# readme <text> <n>: prints the nth block of commands after the line with that text in the README. The heading after that ends the search.
-readme() {
-  awk -v text="$1" -v n="$2" 'index($0, text) { on = 1; next } !on { next } /^##/ { exit }
-    /^ *```sh$/ { block++; inside = 1; next } /^ *```$/ { inside = 0; next } inside && block == n { sub(/^ {4}/, ""); print }' "$root/README.md"
-}
+# readme <text> <n>: the same for the README.
+readme() { documented "$root/README.md" "$@"; }
 
 # Applies: a first start, a push, a state that can't be saved, and everything after that until it is recovered.
 docker network create "${prefix}network6" >/dev/null
@@ -460,22 +457,9 @@ if output=$(docker exec "${prefix}applying" gruntled unblock 2>&1) || [[ $output
   echo "FAIL: unblock ignored the unsaved state of an apply: $output" >&2
   exit 1
 fi
-# The failed apply couldn't release its lock either, so the first push fails and says how to go on.
-# shellcheck disable=SC2016 # The container's shell expands these.
-if ! output=$(docker exec --interactive "${prefix}applying" sh -e 2>&1 <<EOF
-$(readme '### Recovering a state' 1)
-unsaved=\$(find /data/work/apply -name errored.tfstate)
-cd /data/work/apply/infrastructure/database
-$(readme '### Recovering a state' 2 | sed 's|^file=.*|file=\$unsaved|')
-if TG_NO_COLOR=true $(readme '### Recovering a state' 3) 2>"\$dir/error"; then echo "FAIL: the state wasn't locked"; exit 1; fi
-terragrunt force-unlock -force "\$(sed -nE 's/^.* ID: +([0-9a-f-]+)\$/\1/p' "\$dir/error" | head -n 1)"
-$(readme '### Recovering a state' 3)
-# The server deletes the checkout as soon as applies aren't blocked any more.
-touch /data/recovered
-until [ -e /data/compared ]; do sleep 0.1; done
-$(readme '### Recovering a state' 4)
-EOF
-) || [[ $output != *"Applies can start again."*"doesn't apply that commit again"* ]]; then
+# The server deletes the checkout as soon as applies aren't blocked any more, so the tests look at it before that.
+commands=$(recovery database 'touch /data/recovered; until [ -e /data/compared ]; do sleep 0.1; done')
+if ! output=$(docker exec --interactive "${prefix}applying" sh -e 2>&1 <<<"$commands") || [[ $output != *"Applies can start again."*"doesn't apply that commit again"* ]]; then
   echo "FAIL: the README's recovery doesn't work in the server's container: $output" >&2
   exit 1
 fi

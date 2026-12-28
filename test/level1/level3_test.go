@@ -40,6 +40,16 @@ func secret(t *testing.T, name, value string) {
 // serveSecrets starts a GitHub for a server in another container, and creates the secrets that the container waits for.
 func serveSecrets(t *testing.T) *github.Server {
 	t.Helper()
+	// The UI container mounts this directory, so it must exist before the server creates it.
+	if err := os.Mkdir("/data/results", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return startGitHub(t)
+}
+
+// startGitHub is serveSecrets for a server whose volume the tests don't have.
+func startGitHub(t *testing.T) *github.Server {
+	t.Helper()
 	for _, dir := range []string{"/secrets/app", "/secrets/terragrunt"} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			t.Fatal(err)
@@ -54,10 +64,6 @@ func serveSecrets(t *testing.T) *github.Server {
 		t.Fatal(err)
 	}
 	hub.Push(t)
-	// The UI container mounts this directory, so it must exist before the server creates it.
-	if err := os.Mkdir("/data/results", 0o700); err != nil {
-		t.Fatal(err)
-	}
 	if err := os.WriteFile("/secrets/ready", nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -770,14 +776,14 @@ func onlyRun(t *testing.T, pr, file string) string {
 	return filepath.Join(found[0], file)
 }
 
-// TestApplies plays GitHub for a server that applies main. test/level3.sh runs gruntled unblock in its container.
-func TestApplies(t *testing.T) {
-	hub := serveSecrets(t)
+// unreliableStorage serves the storage of the states at http://github:9100 as well, but not while down is true.
+func unreliableStorage(t *testing.T) (down *atomic.Bool) {
+	t.Helper()
 	target, err := url.Parse(s3Endpoint)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var down atomic.Bool
+	down = new(atomic.Bool)
 	proxy := httputil.NewSingleHostReverseProxy(target)
 	storage := &http.Server{Addr: ":9100", ReadHeaderTimeout: time.Minute, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if down.Load() {
@@ -787,6 +793,13 @@ func TestApplies(t *testing.T) {
 	})}
 	go func() { _ = storage.ListenAndServe() }()
 	t.Cleanup(func() { _ = storage.Close() })
+	return down
+}
+
+// TestApplies plays GitHub for a server that applies main. test/level3.sh runs gruntled unblock in its container.
+func TestApplies(t *testing.T) {
+	hub := serveSecrets(t)
+	down := unreliableStorage(t)
 	signal := func(name string) {
 		t.Helper()
 		if err := os.WriteFile(filepath.Join("/data", name), nil, 0o600); err != nil {
@@ -939,6 +952,107 @@ resource "terraform_data" "replica" {`)
 	}
 	expect(killed, "failure", "Interrupted, and a state may not be saved")
 	if strings.Contains(hub.Received(), marker) || strings.Contains(hub.Received(), "terraform_data") {
+		t.Error("GitHub got something private")
+	}
+}
+
+// TestCompose plays GitHub for the Docker Compose example, which test/compose.sh runs. They share neither a volume nor secrets, so the
+// commands of the test's units ask this for what they need.
+func TestCompose(t *testing.T) {
+	down := unreliableStorage(t)
+	var applying, killStorage atomic.Bool
+	units := &http.Server{Addr: ":9300", ReadHeaderTimeout: time.Minute, Handler: http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		applying.Store(true)
+		if killStorage.Load() {
+			down.Store(true)
+			return
+		}
+		// Docker kills a container after 10 seconds, unless it is told to wait longer.
+		time.Sleep(25 * time.Second)
+	})}
+	go func() { _ = units.ListenAndServe() }()
+	t.Cleanup(func() { _ = units.Close() })
+	hub := startGitHub(t)
+
+	// turn lets test/compose.sh do something, and waits until it has.
+	turn := func(name string) {
+		t.Helper()
+		if err := os.WriteFile("/turns/"+name, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, name, func() bool { return exists("/turns/" + name + "-done") })
+	}
+	expect := func(commit, conclusion, title string) {
+		t.Helper()
+		waitFor(t, title+" on "+commit, func() bool { checks := hub.Checks(commit); return len(checks) == 1 && checks[0].Output.Title == title })
+		if check := hub.Checks(commit)[0]; check.Name != "gruntled apply" || check.Conclusion != conclusion {
+			t.Errorf("got %+v", check)
+		}
+	}
+	plan := func(number int, scenario, row string) {
+		t.Helper()
+		hub.Checkout(t, "change-"+scenario)
+		applyScenario(t, scenario, hub.Work)
+		commit := hub.Push(t)
+		hub.SetPullRequest(number, commit)
+		waitFor(t, "a plan", func() bool { return len(hub.Checks(commit)) == 1 })
+		check := hub.Checks(commit)[0]
+		if check.Name != "gruntled plan" || check.Conclusion != "success" || !strings.Contains(check.Output.Summary, row) {
+			t.Errorf("got %+v", check)
+		}
+		if !strings.HasPrefix(check.DetailsURL, "http://localhost:8080/runs/") {
+			t.Errorf("the check links to %s", check.DetailsURL)
+		}
+	}
+	mainFile := filepath.Join(hub.Work, "infrastructure/database/main.tf")
+
+	t.Log("the example as it is")
+	plan(1, "create", "| `database` | changes | 1 | 0 | 0 | 0 |")
+	// This is only planned because GRUNTLED_INFRA_PATHS has the modules.
+	plan(2, "edit-module", "| `app/api` | changes | 0 | 1 | 0 | 0 |")
+	hub.Checkout(t, "main")
+	touch(t, hub)
+	merged := hub.Push(t)
+	time.Sleep(5 * time.Second)
+	if checks := hub.Checks(merged); len(checks) > 0 {
+		t.Errorf("the example applied something: %+v", checks)
+	}
+	turn("turn-on")
+
+	t.Log("a stop during an apply")
+	edit(t, mainFile, `resource "random_id"`, `resource "terraform_data" "slow" {
+  triggers_replace = "first"
+  provisioner "local-exec" {
+    command = "wget -q -T 60 -O /dev/null http://github:9300"
+  }
+}
+
+resource "random_id"`)
+	stopped := hub.Push(t)
+	waitFor(t, "the slow apply", applying.Load)
+	turn("stop")
+	expect(stopped, "success", "Applied to 7 units")
+
+	t.Log("a state that can't be saved")
+	killStorage.Store(true)
+	edit(t, filepath.Join(hub.Work, "backend.hcl"), s3Endpoint, "http://github:9100")
+	edit(t, mainFile, `"first"`, `"second"`)
+	lost := hub.Push(t)
+	expect(lost, "failure", "Not every unit was applied")
+	down.Store(false)
+	turn("recover")
+
+	t.Log("the next commit")
+	touch(t, hub)
+	next := hub.Push(t)
+	expect(next, "success", "Applied to 7 units")
+	if summary := hub.Checks(next)[0].Output.Summary; !strings.Contains(summary, "7 units had no changes.") {
+		t.Errorf("the state wasn't recovered, so the next apply changed something:\n%s", summary)
+	}
+	if state := pullState(t, hub.Work, "database"); !strings.Contains(state, `"second"`) {
+		t.Errorf("the recovered state isn't there:\n%s", state)
+	}
+	if received := hub.Received(); strings.Contains(received, marker) || strings.Contains(received, "terraform_data") {
 		t.Error("GitHub got something private")
 	}
 }

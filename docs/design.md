@@ -207,19 +207,20 @@ cleanup of old runs only touches `runs` in the results directory, never a state 
 
 ### Deployment
 
-The app needs environment variables, a secrets directory, a persistent volume and a memory-backed scratch directory.
+The app needs environment variables, a secrets directory, a persistent volume and a memory-backed scratch directory. [deployment.md](deployment.md) says how
+to use the examples for both, which plan only.
 
 | Need | Docker Compose | Kubernetes |
 |---|---|---|
 | Two containers | Two services | One pod, two containers |
-| Persistent volume | Named volume. A bind mount works on Linux, but not for `/data/state` in Docker Desktop | `openebs-zfs` PVC |
+| Persistent volume | Named volume. A bind mount works on Linux, but not for `/data/state` in Docker Desktop | PVC |
 | Scratch | `tmpfs` | Memory `emptyDir` |
-| Secrets | Read-only directory mount | ExternalSecret mounted as a directory |
+| Secrets | Read-only directory mount | Secret mounted as a directory, such as one from an ExternalSecret |
 | Single instance | Fixed container name | One replica, `Recreate` |
-| Time to shut down | `stop_grace_period: 15m` | `terminationGracePeriodSeconds: 900` |
+| Time to shut down | `stop_grace_period: 16m` | `terminationGracePeriodSeconds: 960` |
 | Restart after a crash | `restart: unless-stopped` | Default |
-| Health checks | `gruntled health serve` and `gruntled health ui` as `--health-cmd` or `healthcheck` | HTTP probes of `/healthz` |
-| UI access | Published on `127.0.0.1`, or behind a proxy with login | OIDC at the ingress, plus a NetworkPolicy |
+| Health checks | `gruntled health serve` and `gruntled health ui` as `--health-cmd` or `healthcheck` | The same commands as exec probes, or HTTP probes of `/healthz` |
+| UI access | Published on `127.0.0.1`, or behind a proxy with login | `kubectl port-forward`, or OIDC at the ingress plus a NetworkPolicy |
 
 The runner also takes an exclusive lock on the file `runner.lock` in `/data/state` at startup, before it touches anything
 else, and exits with an error if another runner holds it or the file can't be locked. The kernel holds the lock (`flock`) and
@@ -1135,7 +1136,7 @@ The same issue is updated and reopened each time. It is found by an invisible ma
 nobody else's is changed. If somebody closes it, the next check that isn't clean opens it again. A new result replaces one that couldn't be
 posted, and posting is tried again like that of a check. If an apply has started since, the result isn't posted any more, and the issue stays as it is until the next check.
 
-**GitHub App permissions:** Metadata read, Contents read, Checks write, Pull requests write, and Issues write only when the drift issue is enabled.
+[deployment.md](deployment.md#before-you-start) lists the permissions that the GitHub App needs.
 
 ## 8. Security model
 
@@ -1355,9 +1356,9 @@ Two things aren't covered:
 
 More signals to `gruntled` change nothing. A plan changes nothing, so it is killed 5 seconds after an interrupt.
 
-Set the container's stop timeout above the longest normal apply, starting with 15 minutes. Docker's default is only 10 seconds. A hook that ignores
-signals makes a stop take about 30 seconds longer, because Terragrunt waits that long before it kills the hook. That comes out of the minute from step 3, so with such
-hooks the container's stop timeout should be a minute above `SHUTDOWN_TIMEOUT`.
+Set `SHUTDOWN_TIMEOUT` at least a minute above the longest normal apply, starting with 15 minutes, and the container's stop timeout a minute above that. Docker's default is only 10 seconds. A hook that ignores
+signals makes a stop take about 30 seconds longer, because Terragrunt waits that long before it kills the hook. That comes out of the minute from step 3, so the
+container gets a minute more.
 
 ### Crash recovery
 
@@ -1477,8 +1478,7 @@ All variables use the `GRUNTLED_` prefix.
 | `REPO` | required | `owner/name` |
 | `GITHUB_APP_ID` | required | ID of the GitHub App. Its key is a secret, see section 8 |
 | `BRANCH` | `main` | Branch to apply, and that PRs must target to be planned. Elsewhere, this document calls it `main` |
-| `WORKING_DIR` | `infrastructure` | Where Terragrunt runs |
-| `INFRA_PATHS` | `root.hcl,infrastructure/**` | Paths that trigger runs, separated by commas and relative to the root of the repo. `*` stands for part of a name and `**`, between slashes, for any number of directories. Braces, exclusions with `!` and `[!...]` aren't supported and stop the server at startup. `[^...]` is. `WORKING_DIR` always counts, see section 5 |
+| `INFRA_PATHS` | `root.hcl,infrastructure/**` | Paths that trigger runs, separated by commas and relative to the root of the repo. `*` stands for part of a name and `**`, between slashes, for any number of directories. Braces, exclusions with `!` and `[!...]` aren't supported and stop the server at startup. `[^...]` is. The working directory always counts, see section 5 |
 | `POLL_INTERVAL` | `1m` | GitHub polling |
 | `PUBLIC_URL` | required by `serve` | Base URL for links. `ui` answers to this host too, see section 8. If the URL has a path, all its pages are under that path, and a reverse proxy has to pass the path on. `/healthz` stays where it is |
 | `UI_ADDRESS` | `127.0.0.1:8080`, or `:8080` in the image | Where `gruntled ui` listens |
@@ -1494,7 +1494,7 @@ All variables use the `GRUNTLED_` prefix.
 | `RETAIN_APPLIES` | `90d` | How long to keep applies |
 | `RETAIN_RUNS` | `30d` | How long to keep other runs |
 | `HEARTBEAT_URL` | empty | Called with GET after each successful poll, see section 11, for at most 10 seconds. It never delays a poll |
-| `SHUTDOWN_TIMEOUT` | `15m` | Must match the container's stop timeout |
+| `SHUTDOWN_TIMEOUT` | `15m` | How long the server may take to stop. The container's stop timeout must be a minute longer, see section 9 |
 | `SECRETS_DIR` | `/secrets` | Where secret files are read from |
 | `RESULTS_DIR` | `/data/results` in the image, see section 4 | Where runs are saved |
 | `SCRATCH_DIR` | `/scratch` in the image, see section 4 | Where saved plans and plan JSON are kept during a run |
@@ -1503,6 +1503,8 @@ All variables use the `GRUNTLED_` prefix.
 | `STATE_DIR` | `/data/state`. For the CLI see section 4 | Where the server keeps its lock and what it has applied, and where the blocks are |
 | `GITHUB_API_URL` | `https://api.github.com` | Lets tests use a fake GitHub |
 | `GIT_URL` | from `REPO` | Lets tests use a local git remote |
+
+The working directory, where Terragrunt runs, is always `infrastructure`. A setting for it doesn't exist yet.
 
 Periods are a number of days, such as `90d`, or a duration such as `12h`. The latest run for each open PR is always kept, and so are
 the other runs listed in section 4.
@@ -1835,6 +1837,10 @@ They also run in CI. Level 3 must cover:
   drift check.
 - A failed drift check while a drift issue is open.
 - A sensitive marker value in the fixtures, which must never reach the fake GitHub API, container logs or public summary.
+
+The examples are tested next to the levels. `test/compose.sh` runs the Compose file itself, with an image that it builds, against the fake GitHub: a plan,
+a stop during an apply, and a block from the lost state to the next apply with the commands of the docs. `test/values.sh` renders the values with the
+chart version in the docs, and checks the result against the schemas of Kubernetes and for everything in the table of section 4.
 
 Level 5 never applies and never posts to GitHub, and its output stays on the machine running it. So the first apply by
 the server on each real repo remains the first true test of applying with that repo's providers.
