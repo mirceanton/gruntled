@@ -102,7 +102,7 @@ fi
 if [[ $(docker inspect --format '{{.HostConfig.CapDrop}} {{.HostConfig.ReadonlyRootfs}}' "${prefix}example-ui-1") != "[ALL] true" ]]; then
   fail "the UI has capabilities, or can write to its container"
 fi
-if ! docker exec "${prefix}example-server" grep --quiet '^tmpfs /scratch tmpfs ' /proc/mounts; then
+if ! docker exec "${prefix}example-server" grep -q '^tmpfs /scratch tmpfs ' /proc/mounts; then
   fail "the plan files aren't in memory"
 fi
 if docker exec "${prefix}example-server" touch /secrets/terragrunt/new 2>/dev/null; then
