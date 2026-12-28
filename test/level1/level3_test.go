@@ -956,10 +956,17 @@ func TestStops(t *testing.T) {
 	// else gets the lock just before.
 	var hold, locked atomic.Bool
 	var take atomic.Pointer[func()]
+	// If holdAnswer is set, the next one who asks who has the lock never gets an answer. OpenTofu itself asks too, to release it.
+	var holdAnswer, asked atomic.Bool
 	proxy := httputil.NewSingleHostReverseProxy(target)
 	storage := &http.Server{Addr: ":9100", ReadHeaderTimeout: time.Minute, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		for hold.Load() && locked.Load() && strings.HasSuffix(r.URL.Path, strings.TrimSuffix(lock, ".tflock")) && r.Context().Err() == nil {
 			time.Sleep(50 * time.Millisecond)
+		}
+		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, lock) && holdAnswer.CompareAndSwap(true, false) {
+			asked.Store(true)
+			<-r.Context().Done()
+			return
 		}
 		if r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, lock) {
 			if take := take.Swap(nil); take != nil {
@@ -1114,9 +1121,9 @@ resource "terraform_data" "database" {`)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for n, hook := range []struct{ kind, command string }{{"before_hook", "plan"}, {"after_hook", "apply"}} {
-		t.Logf("a server that is killed during a hook of the %s", hook.command)
-		name := "hook-" + hook.command
+	// hook pushes a hook that runs a script. The script applies something whose provisioner runs a command.
+	hook := func(name, kind, during, tofu, provisioner string) (commit string) {
+		t.Helper()
 		if err := os.WriteFile(filepath.Join(project, "infrastructure", "side.sh"), fmt.Appendf(nil, `set -e
 mkdir /data/%[1]s-files
 cd /data/%[1]s-files
@@ -1127,9 +1134,9 @@ resource "terraform_data" "side" {
   }
 }
 EOF
-tofu init
-tofu apply -auto-approve
-`, name, slow(name)), 0o600); err != nil {
+%[3]s init
+%[3]s apply -auto-approve || true
+`, name, provisioner, tofu), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		hooked := fmt.Appendf(slices.Clone(unhooked), `
@@ -1139,11 +1146,24 @@ terraform {
     execute  = ["sh", "${get_repo_root()}/infrastructure/side.sh"]
   }
 }
-`, hook.kind, hook.command)
+`, kind, during)
 		if err := os.WriteFile(filepath.Join(project, network), hooked, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		lost := hub.Push(t)
+		return hub.Push(t)
+	}
+	withoutHook := func() {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(project, network), unhooked, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		applied(hub.Push(t))
+	}
+	const unsafeTitle = "Interrupted, and a state may not be saved"
+	for n, test := range []struct{ kind, command string }{{"before_hook", "plan"}, {"after_hook", "apply"}} {
+		t.Logf("a server that is killed during a hook of the %s", test.command)
+		name := "hook-" + test.command
+		lost := hook(name, test.kind, test.command, "tofu", slow(name))
 		waitFor(t, "the hook", signalled(name+"-started"))
 		// The word in the repo already makes the server careful, so this is what shows that the command was recorded.
 		saved := strings.Count(journal(), "\nsaved ")
@@ -1153,7 +1173,7 @@ terraform {
 		signal(name)
 		// test/level3.sh kills the server, starts it again and runs gruntled unblock.
 		waitFor(t, "the check", func() bool { return latest(lost).Conclusion != "" })
-		if check := latest(lost); check.Conclusion != "failure" || check.Output.Title != "Interrupted, and a state may not be saved" {
+		if check := latest(lost); check.Conclusion != "failure" || check.Output.Title != unsafeTitle {
 			t.Errorf("got check %+v", check)
 		}
 		waitFor(t, "the end of the block", signalled(name+"-unblocked"))
@@ -1161,10 +1181,60 @@ terraform {
 			t.Errorf("got %q", why)
 		}
 	}
-	if err := os.WriteFile(filepath.Join(project, network), unhooked, 0o600); err != nil {
-		t.Fatal(err)
+	withoutHook()
+
+	t.Log("a hook of the plan whose OpenTofu is killed, although the hook goes on")
+	before := pullState(t, project, "database")
+	edit(t, filepath.Join(project, main), `"kill"`, `"after the hook"`)
+	broken := hook("hook-killed", "before_hook", "plan", "tofu", "kill -9 $PPID")
+	waitFor(t, "the check", func() bool { return latest(broken).Conclusion != "" })
+	if check := latest(broken); check.Conclusion != "failure" || strings.Contains(check.Output.Title, "Applied") {
+		t.Errorf("got check %+v", check)
 	}
-	applied(hub.Push(t))
+	if now := pullState(t, project, "database"); now != before {
+		t.Errorf("a unit was applied after that:\n%s", now)
+	}
+	signal("hook-killed")
+	waitFor(t, "the end of the block", signalled("hook-killed-unblocked"))
+	shell(t, project, "find . -name .terragrunt-cache -prune -exec rm -r {} + ; find . -name .terraform -prune -exec rm -r {} +")
+	withoutHook()
+
+	t.Log("a stop while the stand-in asks for the ID of its lock")
+	signal("swap")
+	waitFor(t, "the server that has little time", signalled("swapped"))
+	before = pullState(t, project, "database")
+	shell(t, project, "find . -name .terragrunt-cache -prune -exec rm -r {} + ; find . -name .terraform -prune -exec rm -r {} +")
+	holdAnswer.Store(true)
+	edit(t, filepath.Join(project, main), `"after the hook"`, `"asked"`)
+	late := hub.Push(t)
+	waitFor(t, "the question", asked.Load)
+	signal("asking")
+	waitFor(t, "the end of the server", signalled("asked"))
+	if now := pullState(t, project, "database"); now != before {
+		t.Errorf("it was approved after the stop:\n%s", now)
+	}
+	shell(t, project, "find . -name .terragrunt-cache -prune -exec rm -r {} + ; find . -name .terraform -prune -exec rm -r {} +")
+	signal("ask-again")
+	applied(late)
+
+	t.Log("a stop during a hook that nothing records")
+	hidden := hook("hook-hidden", "after_hook", "apply", "/usr/local/bin/tofu", slow("hook-hidden"))
+	waitFor(t, "the hook", signalled("hook-hidden-started"))
+	if began, saved := strings.Count(journal(), "\napplies "), strings.Count(journal(), "\nsaved "); began != saved {
+		t.Errorf("got journal\n%s", journal())
+	}
+	signal("hook-hidden")
+	waitFor(t, "the check", func() bool { return latest(hidden).Conclusion != "" })
+	if check := latest(hidden); check.Conclusion != "failure" || check.Output.Title != unsafeTitle {
+		t.Errorf("got check %+v", check)
+	}
+	// The next attempt would come after a second.
+	count := len(runs(t, "apply"))
+	time.Sleep(5 * time.Second)
+	if now := len(runs(t, "apply")); now != count {
+		t.Errorf("the commit was applied again: got %d applies, want %d", now, count)
+	}
+	withoutHook()
 
 	t.Log("someone in the same container locks a state while the apply is running")
 	// It has the same owner and operation, and it is from after the start of the run.
@@ -1180,7 +1250,7 @@ terraform {
 	}
 	locked.Store(false)
 	take.Store(&operator)
-	edit(t, filepath.Join(project, main), `"kill"`, `"foreign"`)
+	edit(t, filepath.Join(project, main), `"asked"`, `"foreign"`)
 	foreign := hub.Push(t)
 	waitFor(t, "the lock", locked.Load)
 	signal("locked-again")

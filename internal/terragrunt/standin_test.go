@@ -37,6 +37,8 @@ func TestStandInKeepsTheJournal(t *testing.T) {
 		env              string
 		// lock is what is known about the state's lock while OpenTofu waits for approval.
 		lock string
+		// stop is when gruntled stops the applies while the stand-in asks about the lock.
+		stop bool
 		safe bool
 		left bool
 	}{
@@ -51,7 +53,14 @@ func TestStandInKeepsTheJournal(t *testing.T) {
 		{name: "the stand-in is killed before it answers", tofu: strings.Replace(asks, "read", "while ! grep -q locked \"$JOURNAL\"; do sleep 0.01; done; "+killed+"read", 1), lock: aboutLock, safe: true, left: true},
 		{name: "a script during the plan", args: hook, onPath: true, planning: true, safe: true},
 		{name: "a script is killed during the plan", tofu: killed, args: hook, onPath: true, planning: true},
-		{name: "a script that fails during the plan", tofu: "exit 1", args: hook, onPath: true, planning: true},
+		{name: "a script that fails during the plan", tofu: "exit 1", args: hook, onPath: true, planning: true, safe: true},
+		{name: "a script that can't save its state during the plan", tofu: "echo 'Error: Failed to save state' >&2; exit 1", args: hook, onPath: true, planning: true},
+		{name: "a script whose OpenTofu is killed during the plan", tofu: "kill -9 $$", args: hook, onPath: true, planning: true},
+		{name: "a workspace that exists already", tofu: "exit 1", args: "workspace new default", onPath: true, planning: true, safe: true},
+		{name: "a state that can't be edited", tofu: "exit 1", args: "state rm a.b", onPath: true, safe: true},
+		{name: "a command that fails and isn't known", tofu: "exit 1", args: "refactor", onPath: true, planning: true},
+		{name: "a test that fails", tofu: "exit 1", args: "test", onPath: true, planning: true},
+		{name: "a stop before the answer", tofu: asks + "touch approved", lock: aboutLock, stop: true, safe: true},
 		{name: "a script is killed during the apply", tofu: killed, args: hook, onPath: true},
 		{name: "an apply inside of another", args: hook, onPath: true, env: standInMarker + "=1", safe: true},
 		{name: "an apply inside of another is killed", tofu: killed, args: hook, onPath: true, env: standInMarker + "=1"},
@@ -80,12 +89,16 @@ func TestStandInKeepsTheJournal(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			remove := filepath.Join(dir, "nothing")
+			if test.stop {
+				remove = filepath.Join(scratch, permitFile)
+			}
 			files := map[string]string{
-				filepath.Join(bin, "tofu"): "#!/bin/sh\n[ \"$1\" != force-unlock ] || { cat '" + dir + "/lock' >&2; exit 1; }\n" +
-					"JOURNAL='" + filepath.Join(state, "apply-journal") + "'\n" + test.tofu,
+				filepath.Join(bin, "tofu"): "#!/bin/sh\n[ \"$1\" != force-unlock ] || { rm -f '" + remove + "'; cat '" + dir + "/lock' >&2; exit 1; }\n" +
+					"[ \"$1\" != apply ] || { now=$(date -u '+%Y-%m-%d %H:%M:%S'); sed -i.bak \"s/CREATED/$now.999999999 +0000 UTC/\" '" + dir + "/lock'; sleep 1; }\nJOURNAL='" + filepath.Join(state, "apply-journal") + "'\n" + test.tofu,
 				filepath.Join(bin, "terragrunt"):                      "#!/bin/sh\nwhile [ \"$1\" != --out ]; do shift; done\necho '{}' >\"$2\"\n",
 				filepath.Join(cwd, ".terraform", "terraform.tfstate"): `{"backend": {"type": "s3", "config": {"use_lockfile": true}}}`,
-				filepath.Join(dir, "lock"):                            strings.Replace(test.lock, "2026-12-27", "2126-12-27", 1),
+				filepath.Join(dir, "lock"):                            strings.Replace(test.lock, "2026-12-27 22:58:42.128985221 +0000 UTC", "CREATED", 1),
 			}
 			if !test.planning {
 				files[filepath.Join(scratch, runningFile)], files[filepath.Join(scratch, permitFile)] = "", ""
@@ -134,6 +147,13 @@ func TestStandInKeepsTheJournal(t *testing.T) {
 			cmd.Dir = cwd
 			cmd.Env = append(handOver(env), test.env)
 			output, _ := cmd.CombinedOutput()
+			if _, err := os.Stat(filepath.Join(cwd, "approved")); test.stop && err == nil {
+				t.Errorf("it was approved after the stop:\n%s", output)
+			}
+			blocked, err := block.List(state)
+			if err != nil || !test.left && (len(blocked) == 0) != test.safe {
+				t.Errorf("got blocks %v and error %v, want some: %t", blocked, err, !test.safe)
+			}
 			left, err := block.CloseJournal(state, "run")
 			if (err == nil) != test.safe || test.left != (len(left) == 1 && left[0] == block.Lock{Unit: "dns", ID: aLock}) || !test.left && len(left) > 0 {
 				t.Errorf("got locks %q and error %v, want no loss: %t, and a lock: %t. It printed:\n%s", left, err, test.safe, test.left, output)

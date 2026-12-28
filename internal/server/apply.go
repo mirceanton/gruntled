@@ -295,7 +295,7 @@ func (s *server) applyCommit(ctx context.Context, item queue.Item) {
 	_, wanted, _ := s.applies.next(s.config.comparison(), false)
 	s.backlog.end(toApply(head), !wanted)
 	switch {
-	case ctx.Err() != nil && err != nil && !errors.Is(err, run.ErrBlocked):
+	case ctx.Err() != nil && err != nil && !errors.Is(err, run.ErrBlocked) && !errors.Is(err, run.ErrHidden):
 		s.log.Info("the apply was cancelled", "commit", head)
 		return
 	case err != nil:
@@ -417,6 +417,10 @@ func (s *server) apply(ctx context.Context, head string) (id string, err error) 
 		s.log.Info("applied", "commit", head, "run", id)
 		s.remembered(s.applies.succeed(head, id))
 		return id, nil
+	case errors.Is(err, run.ErrHidden):
+		s.remembered(s.applies.fail(head, true))
+		return id, reason.Wrap("the server had to interrupt it, and the repo has hooks, run_cmd or something else that can apply something unnoticed. "+
+			"It isn't applied again. Check the states that those change, then push a new commit", err)
 	case ctx.Err() != nil:
 		return id, cmp.Or(err, ctx.Err())
 	case errors.Is(err, errNoSpace):

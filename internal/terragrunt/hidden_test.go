@@ -25,16 +25,37 @@ func TestHidesChanges(t *testing.T) {
 		{"a large file", "large.hcl", strings.Repeat(" ", 3<<20), false},
 		{"documentation", "docs/README.md", "after_hook", false},
 		{"git's files", ".git/config", "after_hook", false},
-		{"a stack in the repo", "terragrunt.stack.hcl", "unit \"dns\" {\n  source = \"../standalone\"\n  path = \"dns\"\n}", false},
-		{"a stack by its root", "terragrunt.stack.hcl", "unit \"dns\" {\n  source = \"${get_repo_root()}/units/dns\"\n}", false},
+		{"a stack in the repo", "terragrunt.stack.hcl", "unit \"dns\" {\n  source = \"./standalone\"\n  path = \"dns\"\n}", false},
+		{"a stack by its root", "terragrunt.stack.hcl", "unit \"dns\" {\n  source = \"${get_repo_root()}/standalone\"\n}", false},
 		{"a stack that is downloaded", "terragrunt.stack.hcl", "unit \"dns\" {\n  source = \"git::https://example.invalid/units.git//dns\"\n}", true},
+		{"a stack with a comment", "terragrunt.stack.hcl", "unit \"dns\" {\n  source /* here */ = \"./standalone\"\n}", true},
+		{"a stack that leaves the repo", "terragrunt.stack.hcl", "unit \"dns\" {\n  source = \"../outside\"\n}", true},
+		{"a stack that isn't in the repo", "terragrunt.stack.hcl", "unit \"dns\" {\n  source = \"./gone\"\n}", true},
+		{"a stack of an absolute path", "terragrunt.stack.hcl", "unit \"dns\" {\n  source = \"/units/dns\"\n}", true},
+		{"a stack that uses git's files", "terragrunt.stack.hcl", "unit \"dns\" {\n  source = \"./.git/units\"\n}", true},
+		{"a stack in a stack", "terragrunt.stack.hcl", "stack \"dns\" {\n  source = \"./standalone\"\n}", true},
+		{"a stack that includes something", "terragrunt.stack.hcl", "include \"x\" {\n  path = \"../../units.hcl\"\n}", true},
+		{"a unit in one line", "terragrunt.stack.hcl", "unit \"dns\" { source = \"./standalone\" }", true},
+		{"a file that a stack includes", "units.hcl", "unit \"dns\" {\n  source = \"git::https://example.invalid/units.git\"\n}", true},
+		{"a label without quotes", "units.hcl", "unit dns {\n}", true},
+		{"a comment before the label", "units.hcl", "unit /* x */ \"dns\" {\n}", true},
+		{"a quote in the label", "units.hcl", "unit \"d\\\"ns\" {\n}", true},
+		{"what Terragrunt adds to a stack", "terragrunt.autoinclude.stack.hcl", "stack \"dns\" {\n}", true},
+		{"a stack in JSON", "units.json", `{"unit": {"dns": {}}}`, true},
+		{"the word in other files", "dashboard.json", `{"unit": "ms", "title": "the stack"}`, false},
+		{"a variable of that name", "main.tf", "variable \"unit\" {\n  description = \"the unit\"\n}", false},
 		{"a stack from anywhere", "terragrunt.stack.hcl", "unit \"dns\" {\n  source = local.source\n}", true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			dir := t.TempDir()
+			dir := filepath.Join(t.TempDir(), "repo")
 			file := filepath.Join(dir, test.file)
 			if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
 				t.Fatal(err)
+			}
+			for _, unit := range []string{"standalone", ".git/units", "../outside"} {
+				if err := os.MkdirAll(filepath.Join(dir, unit), 0o700); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if err := os.WriteFile(file, []byte(strings.ReplaceAll(test.text, `\\u`, `\u`)), 0o600); err != nil {
 				t.Fatal(err)

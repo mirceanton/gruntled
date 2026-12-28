@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/mattn/go-shellwords"
 )
@@ -121,11 +122,19 @@ func StandIn(args []string) error {
 	if inside != "" && dir != os.Getenv(standInDirVariable) || len(inside) > 9 {
 		return errStandInLoop
 	}
-	// Inside of another command, only the outer one knows whether anything may be applied.
-	if len(args) > 1 && args[1] == "apply" && inside == "" {
-		return runApply(scratch, tofu, args[2:])
+	if mayChangeState(args[1:]) {
+		project, err := readApplyContext(scratch)
+		// Without a context, nothing is being applied, only planned.
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		// Only a run with a journal cares about more than the applies that Terragrunt starts.
+		_, noApply := os.Stat(filepath.Join(scratch, runningFile))
+		if project.Blocks.Journal || args[1] == "apply" && inside == "" && noApply == nil {
+			return runApply(scratch, tofu, args[1:])
+		}
 	}
-	return runOther(scratch, tofu, args[1:])
+	return syscall.Exec(tofu, append([]string{tofu}, args[1:]...), standInEnvironment())
 }
 
 // standInMarker is a variable that is set for whatever the stand-in runs. It is longer for each one inside of another.

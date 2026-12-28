@@ -277,10 +277,12 @@ docker kill "${prefix}stopping" >/dev/null
 docker exec "${prefix}stops" touch /data/killed
 wait_for_file stops /data/restart
 docker start "${prefix}stopping" >/dev/null
-for hook in hook-plan hook-apply; do
+for hook in hook-plan hook-apply hook-killed; do
   wait_for_file stops "/data/$hook" stopping
-  docker kill "${prefix}stopping" >/dev/null
-  docker start "${prefix}stopping" >/dev/null
+  if [[ $hook != hook-killed ]]; then
+    docker kill "${prefix}stopping" >/dev/null
+    docker start "${prefix}stopping" >/dev/null
+  fi
   # Until the server has found out what happened, it is too early for this.
   until docker exec "${prefix}stops" grep -q '"gave_up": true' /data/state/last-applied.json; do sleep 0.5; done
   if ! output=$(docker exec "${prefix}stopping" gruntled unblock 2>&1); then
@@ -289,6 +291,20 @@ for hook in hook-plan hook-apply; do
   fi
   docker exec "${prefix}stops" touch "/data/$hook-unblocked"
 done
+# The server that interrupts an apply after 10 seconds takes over for a while.
+wait_for_file stops /data/swap stopping
+docker stop --time 120 "${prefix}stopping" >/dev/null
+docker start "${prefix}hurried" >/dev/null
+docker exec "${prefix}stops" touch /data/swapped
+wait_for_file stops /data/asking hurried
+docker stop --time 20 "${prefix}hurried" >/dev/null
+expect_stop hurried
+docker exec "${prefix}stops" touch /data/asked
+wait_for_file stops /data/ask-again
+docker start "${prefix}hurried" >/dev/null
+wait_for_file stops /data/hook-hidden hurried
+docker stop --time 20 "${prefix}hurried" >/dev/null
+docker start "${prefix}stopping" >/dev/null
 wait_for_file stops /data/locked-again stopping
 docker kill "${prefix}stopping" >/dev/null
 docker exec "${prefix}stops" touch /data/killed-again

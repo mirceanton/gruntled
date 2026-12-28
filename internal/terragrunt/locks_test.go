@@ -28,22 +28,25 @@ const aLock = "2507a5a7-b038-38a1-d98d-451f58508d03"
 
 func TestHeldLock(t *testing.T) {
 	at := time.Date(2026, 12, 27, 22, 58, 42, 0, time.UTC)
+	later := at.Add(time.Second)
 	for _, test := range []struct {
 		name, text, identity string
-		started              time.Time
+		started, had         time.Time
 		want                 string
 	}{
-		{"ours", aboutLock, "root@runner", at, aLock},
-		{"nobody holds it", "\nError: Failed to unlock state: failed to retrieve s3 lock info: NoSuchKey\n", "root@runner", at, ""},
-		{"someone else", aboutLock, "root@runner-2", at, ""},
-		{"a name that isn't known", strings.Replace(aboutLock, "root@runner", "", 1), "", at, ""},
-		{"from before OpenTofu started", aboutLock, "root@runner", at.Add(time.Second), ""},
-		{"another command", strings.Replace(aboutLock, "OperationTypeApply", "OperationTypePlan", 1), "root@runner", at, ""},
-		{"no time", strings.Replace(aboutLock, "2026-12-27 22:58:42.128985221 +0000 UTC", "yesterday", 1), "root@runner", at, ""},
-		{"two locks", aboutLock + aboutLock, "root@runner", at, ""},
+		{"ours", aboutLock, "root@runner", at, later, aLock},
+		{"nobody holds it", "\nError: Failed to unlock state: failed to retrieve s3 lock info: NoSuchKey\n", "root@runner", at, later, ""},
+		{"someone else", aboutLock, "root@runner-2", at, later, ""},
+		{"a name that isn't known", strings.Replace(aboutLock, "root@runner", "", 1), "", at, later, ""},
+		{"from before OpenTofu started", aboutLock, "root@runner", at.Add(time.Second), later, ""},
+		{"another command", strings.Replace(aboutLock, "OperationTypeApply", "OperationTypePlan", 1), "root@runner", at, later, ""},
+		{"no time", strings.Replace(aboutLock, "2026-12-27 22:58:42.128985221 +0000 UTC", "yesterday", 1), "root@runner", at, later, ""},
+		{"two locks", aboutLock + aboutLock, "root@runner", at, later, ""},
+		{"taken from OpenTofu while it planned", aboutLock, "root@runner", at, at.Add(100 * time.Millisecond), ""},
+		{"OpenTofu printed nothing", aboutLock, "root@runner", at, time.Time{}, ""},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			if got := heldLock(test.text, test.identity, test.started); got != test.want {
+			if got := heldLock(test.text, test.identity, test.started, test.had); got != test.want {
 				t.Errorf("got %q, want %q", got, test.want)
 			}
 		})

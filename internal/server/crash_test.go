@@ -428,6 +428,70 @@ func TestStopDuringAHookThatApplies(t *testing.T) {
 	remove(t, hold)
 }
 
+// The hook goes on as if nothing had happened, but its OpenTofu can't have saved anything.
+func TestHookWhoseOpenTofuIsKilled(t *testing.T) {
+	for _, during := range []string{"broken", "broken-apply"} {
+		t.Run(during, func(t *testing.T) {
+			e := applying(t)
+			e.started(t)
+			write(t, filepath.Join(e.calls, "stand-in"), "")
+			write(t, filepath.Join(e.calls, "kill-hook"), "")
+			write(t, filepath.Join(e.github.Work, "infrastructure", "with-hook"), "")
+			write(t, filepath.Join(e.calls, during), "if [ -e with-hook ]; then tofu apply -hook || true; fi")
+			commit := e.push(t, "network", create)
+			if check := e.check(t, commit); check.Conclusion != "failure" {
+				t.Errorf("got check %+v", check)
+			}
+			if blocks, err := block.List(e.state()); err != nil || len(blocks) == 0 {
+				t.Errorf("got blocks %v, %v", blocks, err)
+			}
+			eventually(t, "the end", func() bool { return e.applyAttempts(t).GaveUp })
+			if exists(filepath.Join(e.calls, "started-change")) || exists(filepath.Join(e.calls, "started-apply")) != (during == "broken-apply") {
+				t.Error("a unit was applied after that")
+			}
+			if applies := e.of(t, "apply"); len(applies) != 1 || applies[0]["state_unsaved"] != true {
+				t.Errorf("got applies %v", applies)
+			}
+		})
+	}
+}
+
+// Nothing tells whether such a hook was changing something when the server had to stop it.
+func TestStopDuringAHookThatIsHidden(t *testing.T) {
+	for _, test := range []struct{ hold, started string }{{"hold", "started"}, {"hold-apply", "started-apply"}} {
+		t.Run(test.hold, func(t *testing.T) {
+			e := applying(t)
+			e.started(t)()
+			t.Setenv("GRUNTLED_SHUTDOWN_TIMEOUT", "2s")
+			stop := e.start(t)
+			remove(t, filepath.Join(e.calls, "started"))
+			hold := filepath.Join(e.calls, test.hold)
+			write(t, hold, "")
+			write(t, filepath.Join(e.github.Work, "infrastructure", "root.hcl"), `terraform { before_hook "x" { execute = ["./apply.sh"] } }`)
+			lost := e.push(t, "network", create)
+			eventually(t, "the apply", func() bool { return exists(filepath.Join(e.calls, test.started)) })
+			stop()
+			remove(t, hold)
+			if blocks, err := block.List(e.state()); err != nil || len(blocks) != 0 {
+				t.Errorf("got blocks %v, %v", blocks, err)
+			}
+			if strings.Contains(e.log.String(), "the apply was cancelled") || !strings.Contains(e.log.String(), "It isn't applied again") {
+				t.Error("the log doesn't say that it isn't applied again")
+			}
+			e.start(t)
+			if check := e.check(t, lost); check.Conclusion != "failure" || check.Output.Title != "Interrupted, and a state may not be saved" {
+				t.Errorf("got check %+v", check)
+			}
+			e.waitForPoll(t)
+			e.waitForPoll(t)
+			if applies, attempts := e.of(t, "apply"), e.applyAttempts(t); len(applies) != 1 || !attempts.GaveUp {
+				t.Errorf("got applies %v and attempts %+v", applies, attempts)
+			}
+			e.waitForApplied(t, e.push(t, "", ""))
+		})
+	}
+}
+
 // The check mustn't sound as if something may have changed.
 func TestStopDuringThePlanOfAnApply(t *testing.T) {
 	e := applying(t)

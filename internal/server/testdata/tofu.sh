@@ -8,6 +8,7 @@ case $1 in
     if [ "$2" = -hook ]; then
       # A hook of a test runs this.
       touch "@CALLS@/started-hook"
+      if [ -e "@CALLS@/kill-hook" ]; then kill -9 $$; fi
       while [ -e "@CALLS@/hold-hook" ]; do sleep 0.05; done
       exit
     fi

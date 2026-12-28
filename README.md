@@ -333,15 +333,24 @@ Nothing in the UI can change anything. The pages also work without JavaScript.
     set the limit higher than your longest apply. It covers the plan before the apply too.
   - When it is stopped, it lets a running apply finish. Set the container's stop timeout and `GRUNTLED_SHUTDOWN_TIMEOUT` (`15m`) to the same
     value, above your longest apply. One minute before it is over, or after half of it if that is later, the server interrupts the apply so that OpenTofu can
-    save its state. The next server applies the commit again.
+    save its state. The next server applies the commit again, except with hooks, see below.
   - If it is killed during an apply, the next server applies the commit again only if every state is certainly saved. Otherwise
     applies are blocked, or the log says that the commit isn't applied again. Then check the state and push a new commit.
   - **With hooks or `run_cmd`, that is never certain,** because a script can apply something without `gruntled` noticing. So if any file in
     the repo except Markdown contains `before_hook`, `after_hook`, `error_hook` or `run_cmd`, a commit whose apply was killed isn't applied again,
-    not even if it was killed during the plan. The same goes for stacks whose units aren't in the repo. Restarting the server normally isn't affected.
-  - After a crash, it clears a lock in S3 only if it knows for sure that the killed apply held this very one. Any other stays, also one that
-    the killed apply took but was still planning with. The next apply then fails after 5 minutes, and its private log says who holds the lock. If
-    nobody is applying, remove it with `terragrunt force-unlock <ID>`.
+    not even if it was killed during the plan. The same goes if you stop the server and it has to interrupt the apply before it ends. An apply that
+    finishes in time isn't affected. Stacks count like hooks too, unless their `terragrunt.stack.hcl` has only plain `unit` blocks with the path of a directory in the repo.
+    Then check the states that your hooks change, and push a new commit. Do that after an apply that took too long as well.
+  - **After a crash, you often have to remove a lock yourself.** The server clears one in S3 only if it knows for sure that the killed apply held
+    this very one. In tests, that wasn't so in about a third of the crashes, mostly because the apply was still planning. The next apply then
+    fails after 5 minutes, and the unit's private error says the `ID` of the lock and `Who` holds it. If that is the `lock_identity` in the
+    `run.json` of the killed run and nobody is applying, open a shell in the container and load the secrets as described [here](#recovering-a-state). Then run this, and push a new
+    commit if the last attempt has failed:
+
+    ```sh
+    cd /data/work/apply/infrastructure/<unit>
+    terragrunt force-unlock <ID>
+    ```
   - Going back to an older commit counts as a new push, even if that commit was applied or given up before.
   - Changing `GRUNTLED_BRANCH` applies the new branch at once if its infrastructure files differ from what was applied last.
   - As long as the server can't apply at all, for example because a secret is missing or a volume is full, the commit gets no check. Only the

@@ -739,7 +739,7 @@ start.
 | Every unit was applied | Empty. `commit` and `run` are the new ones | Nothing |
 | The attempt failed | Not `running`. `wait`, or `gave_up` after the last attempt | Starts an attempt after the wait, or nothing until the next push |
 | It took too long, or a state may be lost | `gave_up` | Nothing until the next push |
-| The server is stopped normally | `count` is one lower, not `running` | The next server starts an attempt |
+| The server is stopped normally | `count` is one lower, not `running`. If the journal says `hidden`, `gave_up` | The next server starts an attempt, or nothing until the next push |
 | The server is killed while `running`, before `run` is set | The next server treats it as a failed attempt, or sets `gave_up` if there is a block or an `errored.tfstate` | As after a failed attempt |
 | The server is killed once `run` is set, and the journal proves that every state is saved | As in the row above. `left_locks` has the locks that it held, until an apply succeeds | As after a failed attempt |
 | The server is killed once `run` is set, and anything is unclear | `gave_up` | Nothing until the next push |
@@ -1145,7 +1145,8 @@ were never finished. That is long, because on Docker Desktop the host can't see 
 start of B, or before it waits, are too early. The stand-in starts OpenTofu without automatic approval. OpenTofu then locks the state,
 plans, prints its question and waits. At this point, the stand-in checks for blocks and for any `errored.tfstate` once more, writes
 its record and answers. If another run's apply of the same unit is just ending, it waits until that has saved its state or not. If a
-check fails, or if it can't read what OpenTofu prints, it closes the input. OpenTofu then gives up without a change and releases the
+check fails, or if it can't read what OpenTofu prints, it closes the input. The very last check is whether `gruntled` is stopping the applies,
+because the others take time. So nothing is approved after an interrupt or the time limit. OpenTofu then gives up without a change and releases the
 lock, and that leaves no block. OpenTofu doesn't ask if there is nothing to change, and then
 nothing can be created twice. It never asks for anything else, because `TF_INPUT=0` is set.
 
@@ -1232,7 +1233,8 @@ with `--output full`. If a record is damaged or its checkout is gone for good, t
 1. On SIGTERM, stop polling and taking new work. Cancel a running plan.
 2. Let a running apply finish. Terragrunt runs in its own process group so it doesn't receive the container's signal.
 3. One minute before `SHUTDOWN_TIMEOUT` ends, stop the apply as described below, so OpenTofu can stop and save state. If the timeout is
-   shorter than two minutes, this happens after half of it. The run is `interrupted`, and the next server applies the commit again.
+   shorter than two minutes, this happens after half of it. The run is `interrupted`, and the next server applies the commit again, unless something in the repo
+   can apply things unnoticed, see "Crash recovery".
 
 Meanwhile the server is healthy, so nothing restarts it. The check of the apply is posted by the next server.
 
@@ -1252,7 +1254,7 @@ log says that this happened, and has what OpenTofu printed.
 
 Two things aren't covered:
 
-- OpenTofu that a hook runs itself during a plan, or without the stand-in. `gruntled` doesn't wait for it before it stops Terragrunt, and
+- OpenTofu that a hook runs itself during a plan, or without the stand-in. After an interrupt, a commit with such a hook isn't applied again. `gruntled` doesn't wait for it before it stops Terragrunt, and
   it can be killed before it has saved its state. Only the server's applies put the stand-in on the `PATH`, see "Crash recovery".
 - Processes that a provisioner leaves in the background. They are killed when OpenTofu ends.
 
@@ -1283,24 +1285,35 @@ look like that too. So the server's applies write `apply-journal` in the state d
 
 **Hooks and the journal.** During the server's applies and the plans before them, the stand-in comes first in Terragrunt's `PATH`, as `tofu`, and as
 `terraform` if there is a real one. So a hook or a script that runs either of them is recorded too. The stand-in counts every command as an apply
-unless it is known to change no state, and `init` with `-migrate-state` or `-force-copy` counts as well. Outside of a unit's apply, the
-state is only known to be saved if the command succeeds.
+unless it is known to change no state, and `init` with `-migrate-state` or `-force-copy` counts as well. Each such command
+gets a record like a unit's apply, also during the plan. If its OpenTofu is killed, the record stays, no further unit is approved, and applies are
+blocked, whether or not the hook goes on. An ordinary error of a command that OpenTofu itself would report a lost state for, or that only edits a
+state, is no risk, such as `workspace new` for one that exists. After an error of any other command, `gruntled` assumes the worst.
 
 A script can still get round this with an absolute path or a `PATH` of its own. So before anything runs, the server searches every file in the checkout
 except Markdown for `before_hook`, `after_hook`, `error_hook` and `run_cmd`. If it finds one, the journal says `hidden` and never proves
-anything, so a commit whose apply was killed isn't applied again. The same goes for a file that can't be read, a link that leads out of
-the checkout, a stack whose units may not be in the repo, and JSON that writes letters as escapes. It doesn't ask Terragrunt, because that
-would run some of these commands. A word that is only in a comment counts too, because the mistake is harmless.
+anything, so a commit whose apply was killed isn't applied again. The same goes if the server had to interrupt the apply, because the hook can
+have been stopped before it saved a state. No block is added then, because nothing says that this has happened. A file that can't be read, a link
+that leads out of the checkout and JSON that writes letters as escapes count like a hook.
+
+Stacks do too, except for the simplest. A `unit` or `stack` block in any file other than a `terragrunt.stack.hcl` is enough. That file must
+have nothing but plain `unit` blocks, each with a `source` on a line of its own that is a literal path to a directory in the checkout, relative or
+after `${get_repo_root()}/`. Any other use of the words `unit`, `stack`, `source` or `include` in it, even in a comment, counts like a hook.
+
+The search doesn't ask Terragrunt, because that would run some of these commands. A word that is only in a comment counts too, because the mistake is harmless.
 
 What an external data source or a provider runs with an absolute path isn't found, nor what the operator's `TG_*` settings run.
 
-If the server stops in time but has to kill something that the journal says was changing a state, a block is added, because nothing else would say so.
+After the plan and after the apply, an entry in the journal that began and wasn't saved adds a block, however the run ended.
 
 **Leftover locks.** The owner of a lock proves nothing: whoever runs OpenTofu in the same container has the same `user@host`, and OpenTofu can wait for
 their lock when it is killed. So a lock is only cleared if the killed apply is known to have held this very one. OpenTofu asks for approval only
 while it holds the lock, but doesn't say its ID. So at that point, the stand-in finds it out with a `tofu force-unlock` for an ID that no lock has, which
 fails and names the lock. If the owner is the run's `lock_identity`, the operation is an apply and it was created after this OpenTofu
-started, the ID goes into the journal before the approval.
+started and before it first printed something, the ID goes into the journal before the approval.
+
+OpenTofu prints something once it plans, so the last condition rules out someone in the same container who removes the lock by force during the plan and
+takes it. Only in the moment between the lock and that first output would their lock still be taken for OpenTofu's own.
 
 The next server takes over the IDs of applies that hadn't saved their state yet. If no state was lost, those had not been approved. Before OpenTofu
 starts for such a unit, the stand-in runs `tofu force-unlock` with exactly that ID, which does nothing if someone else has the lock by now. The
@@ -1679,7 +1692,9 @@ They also run in CI. Level 3 must cover:
 
 - A container killed mid-apply, one stopped normally mid-apply, and one that can't wait for the apply when it is stopped.
 - A lock that a killed apply is proven to have held, and one that someone else in the same container took while the apply was running.
-- A server that is killed while a hook runs a plain `tofu apply`, during the plan and during the apply.
+- A server that is killed while a hook runs a plain `tofu apply`, during the plan and during the apply, a hook whose OpenTofu is killed, and a stop during
+  a hook that nothing records.
+- A stop while the stand-in asks for the ID of its lock.
 - A second container on the same volume, and one that starts after another was killed.
 - A plan that is outdated, and one that never ends.
 - A PR that crashes the server at each attempt, and one with links that would need more memory than the server has.

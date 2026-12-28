@@ -220,6 +220,10 @@ func (o *Outcome) Locked() bool {
 	return slices.ContainsFunc(o.Units, func(u terragrunt.Unit) bool { return u.Lock != nil })
 }
 
+// ErrHidden means that a run was interrupted, and that something in it, such as a hook, may have lost a state then without gruntled noticing.
+// So the same commit must not be applied again.
+var ErrHidden = errors.New("a hook may have been stopped before it could save a state")
+
 // ErrTimeLimit means that a run was stopped because the deadline of its context had passed.
 var ErrTimeLimit = errors.New("the run was stopped at its time limit")
 
@@ -248,6 +252,8 @@ func Execute(ctx context.Context, config Config, kind result.Kind) (*Outcome, er
 
 	done, tools, err := runUnits(ctx, config, kind, saved)
 	units, applied := done.Units, done.Started
+	// A hook can have been stopped before it could save a state, without a trace.
+	hidden := kind == result.KindApply && config.Journal && errors.Is(ctx.Err(), context.Canceled) && block.Hides(config.State, saved.ID)
 	unsaved := done.Unsaved.Possible || errors.Is(err, terragrunt.ErrUnsavedByHook) || errors.Is(err, errFoundUnsaved)
 	if unsaved {
 		saved.MarkUnsaved()
@@ -275,6 +281,12 @@ func Execute(ctx context.Context, config Config, kind result.Kind) (*Outcome, er
 		}
 		if errors.Is(err, context.Canceled) {
 			outcome.Status, err = store.Interrupted, errors.New("interrupted")
+			if hidden {
+				err = errors.Join(err, ErrHidden)
+				saved.MarkUnsaved()
+				saved.SetNotPlanned(result.KilledUnsafely)
+				outcome.Summary.NotPlanned = result.KilledUnsafely
+			}
 		}
 		err = errors.Join(err, config.notSaved(saved.SaveResults(units, outcome.Summary)))
 		if err == nil && outcome.Summary.Result == result.Complete {
@@ -292,7 +304,11 @@ func Execute(ctx context.Context, config Config, kind result.Kind) (*Outcome, er
 			break
 		}
 		err = errors.New("interrupted")
-		if kind == result.KindApply {
+		if hidden {
+			err = errors.Join(err, ErrHidden)
+			saved.MarkUnsaved()
+			saved.SetNotPlanned(result.KilledUnsafely)
+		} else if kind == result.KindApply {
 			saved.SetNotPlanned(result.KilledEarly)
 		}
 	case err == nil:
@@ -468,17 +484,17 @@ func runUnits(ctx context.Context, config Config, kind result.Kind, saved *store
 			return done, tools, unusable(resultsSetting, err)
 		}
 	}
-	// interrupted reports whether the run was stopped, and something that it ran can have changed a state without saving it. Then
-	// nothing else would say so, because it was killed before it could.
-	interrupted := func() bool {
-		if ctx.Err() == nil || !blocks.Journal || !block.Unsaved(config.State, saved.ID) {
+	// unsaved reports whether something that the run has started may have changed a state without saving it. OpenTofu itself may have had
+	// no chance to say so. By now, nothing of the run is running any more.
+	unsaved := func() bool {
+		if !blocks.Journal || !block.Unsaved(config.State, saved.ID) {
 			return false
 		}
-		fmt.Fprintln(log, "Something in this run, such as a hook, was changing a state when the run was stopped. Nobody knows whether that was saved.")
+		fmt.Fprintln(log, "This run has started something that can change a state, such as a tofu command in a hook, and nothing says that the state is saved.")
 		return true
 	}
 	units, err := terragrunt.PlanAll(ctx, dir, config.Env, scratch, blocks, missing, kind != result.KindApply, log)
-	if !errors.Is(err, terragrunt.ErrUnsavedByHook) && (leftState(config, dir, file, &short, log) || interrupted()) {
+	if !errors.Is(err, terragrunt.ErrUnsavedByHook) && (leftState(config, dir, file, &short, log) || unsaved()) {
 		err = errors.Join(err, terragrunt.ErrUnsavedByHook)
 	}
 	if errors.Is(err, terragrunt.ErrUnsavedByHook) {
@@ -511,7 +527,7 @@ func runUnits(ctx context.Context, config Config, kind result.Kind, saved *store
 		done.Unsaved.Possible, done.Complete = true, false
 		err = errors.Join(err, errors.New("a state couldn't be saved, or may not have been"), unusable(scratchSetting, lostErr))
 	}
-	if done.Started && !done.Unsaved.Possible && interrupted() {
+	if done.Started && !done.Unsaved.Possible && unsaved() {
 		done.Unsaved.Possible, done.Complete = true, false
 		err = errors.Join(err, errors.New("a state couldn't be saved, or may not have been"))
 	}

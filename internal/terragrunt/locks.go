@@ -32,9 +32,9 @@ var (
 	lockCreated   = regexp.MustCompile(`(?m)^[^\w\n]*Created:[ \t]+(\S.*?)[ \t]*$`)
 )
 
-// heldLock returns the ID of the lock that text is about, or nothing if that can't be the one of an apply that started at a time and has
-// an identity.
-func heldLock(text, identity string, started time.Time) string {
+// heldLock returns the ID of the lock that text is about, or nothing if that can't be the one of an apply that has an identity, started at a
+// time and had its lock at another.
+func heldLock(text, identity string, started, had time.Time) string {
 	var fields []string
 	for _, field := range []*regexp.Regexp{lockIDField, lockOwner, lockOperation, lockCreated} {
 		found := field.FindAllStringSubmatch(text, -1)
@@ -44,16 +44,17 @@ func heldLock(text, identity string, started time.Time) string {
 		fields = append(fields, found[0][1])
 	}
 	created, err := time.Parse("2006-01-02 15:04:05.999999999 -0700 MST", fields[3])
-	if err != nil || created.Before(started) || identity == "" || fields[1] != identity || fields[2] != "OperationTypeApply" {
+	if err != nil || created.Before(started) || !created.Before(had) || identity == "" || fields[1] != identity || fields[2] != "OperationTypeApply" {
 		return ""
 	}
 	return fields[0]
 }
 
 // ownLock returns the ID of the lock that OpenTofu holds, or nothing if it can't tell. Call it only while OpenTofu, which has started at
-// a time, waits for approval. It asks for that only while it has the lock, and nobody else can have it then. At any other time, the lock
-// could be of someone else in the same container, who has the same identity.
-func ownLock(ctx context.Context, tofu, identity string, started time.Time) string {
+// a time and planned already at another, waits for approval. It asks for that only while it has the lock, and nobody else can have it then
+// unless they have removed that one by force. Whoever did that after OpenTofu began to plan has a newer lock. At any other time, the
+// lock could be of someone else in the same container, who has the same identity.
+func ownLock(ctx context.Context, tofu, identity string, started, planned time.Time) string {
 	if !asksAboutLocks() {
 		return ""
 	}
@@ -61,7 +62,7 @@ func ownLock(ctx context.Context, tofu, identity string, started time.Time) stri
 	defer cancel()
 	// It always fails.
 	text, _ := unlock(ctx, tofu, askingID)
-	return heldLock(string(text), identity, started)
+	return heldLock(string(text), identity, started, planned)
 }
 
 // clearLeftLocks removes the locks of a unit's state that an apply left behind. Any other lock stays, because it has another ID, and then

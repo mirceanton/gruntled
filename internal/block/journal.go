@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
@@ -181,6 +182,18 @@ func CloseJournal(state, runID string) (left []Lock, err error) {
 		left = append(left, found.locks[id])
 	}
 	return left, nil
+}
+
+// Hides reports whether something in a run could apply something without the journal. It counts an error as yes, but not that the run never
+// got as far as its journal, because then it can't have applied anything.
+func Hides(state, runID string) bool {
+	file, text, err := lockJournal(state, runID)
+	if err != nil {
+		return !errors.Is(err, errOtherRun) && !errors.Is(err, fs.ErrNotExist)
+	}
+	defer func() { _ = file.Close() }()
+	found, err := parseJournal(text)
+	return err != nil || found.hidden
 }
 
 // Unsaved reports whether something that the journal knows about may not have saved its state. It counts an error as yes.

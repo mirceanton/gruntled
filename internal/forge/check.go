@@ -61,7 +61,7 @@ var whyUnplanned = map[result.NotPlanned]unplanned{
 	},
 	result.KilledUnsafely: {
 		conclusion: "failure", title: "Interrupted, and a state may not be saved", hasRun: true,
-		text: "gruntled was killed during this apply, and nobody knows whether every state was saved. An operator has to check that first. " +
+		text: "gruntled was stopped during this apply, and nobody knows whether every state was saved. An operator has to check that first. " +
 			"This commit isn't applied again, only the next push.",
 	},
 	result.KilledLate: {

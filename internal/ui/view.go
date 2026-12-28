@@ -204,7 +204,7 @@ var notPlanned = map[result.NotPlanned]struct{ title, attention, text string }{
 	result.KilledSafely: {"Interrupted", "was interrupted",
 		"gruntled was killed during the apply, so some units may not be applied. Every state is saved."},
 	result.KilledUnsafely: {"State may not be saved", "may have left an unsaved state",
-		"gruntled was killed during the apply, and nobody knows whether every state was saved. This commit isn’t applied again, only the next push."},
+		"gruntled was stopped during the apply, and nobody knows whether every state was saved. This commit isn’t applied again, only the next push."},
 	result.KilledLate: {"Details lost", "lost its details", "Every unit was applied, but gruntled was stopped before it could save the details."},
 	result.ResultLost: {"Result lost", "lost its result", "gruntled was stopped before it could save how the apply ended. Nothing is known about its units."},
 }
