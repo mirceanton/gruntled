@@ -349,9 +349,10 @@ schedule_stops=$!
 docker network create "${prefix}network7" >/dev/null
 docker network connect --alias rustfs "${prefix}network7" "${prefix}rustfs"
 start_tests stops 7 Stops
+# A crash or an interrupt doesn't use up the only attempt. After one that has failed, nothing takes a lock any more.
 start_stopping() {
   start_runner "$1" 7 --memory 2g --memory-swap 2g --env GRUNTLED_APPLY_ON_PUSH=true --env GRUNTLED_RETRY_INITIAL_BACKOFF=1s \
-    --env GRUNTLED_RETRY_MAX_ATTEMPTS=2 "${@:2}"
+    --env GRUNTLED_RETRY_MAX_ATTEMPTS=1 "${@:2}"
 }
 start_stopping stopping
 wait_for_file stops /data/stop-started stopping
