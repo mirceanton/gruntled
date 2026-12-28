@@ -78,6 +78,11 @@ type applyAttempts struct {
 	// has to prove that no state is lost, even if there is no block any more.
 	Applying bool   `json:"applying,omitempty"`
 	Run      string `json:"run,omitempty"`
+	// Journaled means that this version of gruntled began the attempt, which sets Run before something can change. An older one didn't, so
+	// then Run says nothing.
+	Journaled bool `json:"journaled,omitempty"`
+	// TooLong means that the attempt that is running has reached the time limit. So it isn't repeated, whatever happens while it ends.
+	TooLong bool `json:"too_long,omitempty"`
 	// Crashes is how many attempts were taken back because the server was killed and nothing was lost.
 	Crashes int `json:"crashes,omitempty"`
 	// GaveUp means that this commit isn't applied again. Only another one is, unless a schedule may repeat it. Why says for which
@@ -126,9 +131,15 @@ func (k applyAttempts) repeatable() bool {
 // takeBack makes an attempt that is running one that never was.
 func (k *applyAttempts) takeBack(known *applied) {
 	if k.Running {
-		k.Count, k.Running, k.Applying, k.Run = k.Count-1, false, false, ""
+		k.Count--
+		k.over()
 		k.wantAgain(known)
 	}
+}
+
+// over forgets what is only about an attempt that is running.
+func (k *applyAttempts) over() {
+	k.Running, k.Applying, k.Run, k.Journaled, k.TooLong = false, false, "", false, false
 }
 
 // tryNow ends the wait, unless the commit may be the reason for it.
@@ -311,6 +322,8 @@ func (a *applies) load(examine func(applyAttempts) crash) (crashed *crash, err e
 		if attempts.Crashes++; found.lost {
 			// This commit must not be applied again, not even after gruntled unblock.
 			a.end(&a.saved, attempts, lostState)
+		} else if attempts.TooLong {
+			a.end(&a.saved, attempts, tooSlow)
 		} else if attempts.Crashes < result.MaxAttempts {
 			a.wait(&a.saved, attempts)
 		} else {
@@ -363,7 +376,8 @@ func now() time.Time { return time.Now().UTC().Round(0) }
 
 // end ends an attempt that counts. why is empty if another one is worth it.
 func (a *applies) end(known *applied, attempts *applyAttempts, why gaveUpFor) {
-	attempts.Running, attempts.Applying, attempts.Run, attempts.Postponed = false, false, "", false
+	attempts.over()
+	attempts.Postponed = false
 	if why == "" && attempts.Count >= a.retry.Attempts {
 		why = allAttempts
 	}
@@ -635,7 +649,8 @@ func (a *applies) begin(head string) (number int, err error) {
 		attempts = applyAttempts{Head: head}
 	}
 	attempts.Began = now()
-	attempts.Count, attempts.Running, attempts.Applying, attempts.Run, attempts.Blocked, attempts.Postponed = attempts.Count+1, true, false, "", false, false
+	attempts.over()
+	attempts.Count, attempts.Running, attempts.Journaled, attempts.Blocked, attempts.Postponed = attempts.Count+1, true, true, false, false
 	// Another time that passes from now on asks for another apply.
 	attempts.Scheduled, a.saved.ApplyDue = before.ApplyDue, false
 	a.saved.Attempts = attempts
@@ -658,6 +673,15 @@ func (a *applies) started(head string) error {
 	return a.updateAttempts(head, func(known *applied, attempts *applyAttempts) {
 		attempts.Applying = true
 		known.partial(attempts.Began)
+	})
+}
+
+// tooLong records that the attempt that is running has reached the time limit.
+func (a *applies) tooLong(head string) error {
+	return a.update(func(known *applied) {
+		if attempts := &known.Attempts; attempts.Head == head && attempts.Running {
+			attempts.TooLong = true
+		}
 	})
 }
 

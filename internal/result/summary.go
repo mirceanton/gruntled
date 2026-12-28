@@ -46,8 +46,8 @@ const (
 	GaveUp NotPlanned = "gave_up"
 )
 
-// These are for an apply that never said how it ended, because gruntled was killed or couldn't save it. They say what the next server
-// knows about it.
+// These are for an apply that was stopped, or that never said how it ended, because gruntled was killed or couldn't save it. Then they say
+// what the next server knows about it.
 const (
 	// KilledEarly means that no unit was being applied yet. An apply that is stopped then has this too.
 	KilledEarly NotPlanned = "killed_early"
@@ -61,7 +61,7 @@ const (
 	ResultLost NotPlanned = "result_lost"
 )
 
-// ApplyEnds holds the reasons that only an interrupted apply can have.
+// ApplyEnds holds the reasons that only an interrupted apply can have. One that was stopped at its time limit can have KilledUnsafely too.
 var ApplyEnds = []NotPlanned{KilledEarly, KilledSafely, KilledUnsafely, KilledLate, ResultLost}
 
 // MaxAttempts is how often one commit is tried before GaveUp.

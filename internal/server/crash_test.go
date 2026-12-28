@@ -372,7 +372,7 @@ func TestApplyThatIsKilledDuringItsPlanIsRepeated(t *testing.T) {
 
 // These are the moments between the first record of an apply and the first thing that it could change.
 func TestApplyThatIsKilledBeforeItsPlan(t *testing.T) {
-	for _, moment := range []string{"before the journal", "after the journal", "after its run is known"} {
+	for _, moment := range []string{"before the journal", "after the journal", "after its run is known", "by an older version"} {
 		t.Run(moment, func(t *testing.T) {
 			e := applying(t)
 			e.started(t)()
@@ -381,10 +381,12 @@ func TestApplyThatIsKilledBeforeItsPlan(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			run := ""
+			run := `, "journaled": true`
 			switch moment {
+			case "by an older version":
+				run = ""
 			case "after its run is known":
-				run = `, "run": "` + killed.ID + `"`
+				run += `, "run": "` + killed.ID + `"`
 				fallthrough
 			case "after the journal":
 				if err := block.StartJournal(e.state(), killed.ID, false); err != nil {
@@ -394,6 +396,15 @@ func TestApplyThatIsKilledBeforeItsPlan(t *testing.T) {
 			saved := strings.Replace(e.lastApplied(t), `"schema": 1`, `"schema": 1, "attempts": {"head": "`+head+`", "count": 1, "running": true`+run+`}`, 1)
 			write(t, filepath.Join(e.state(), "last-applied.json"), saved)
 			e.start(t)
+			if moment == "by an older version" {
+				// That one planned without saying which run it was, and a hook could have applied something.
+				if check := e.check(t, head); check.Output.Title != "Interrupted, and a state may not be saved" {
+					t.Errorf("got check %+v", check)
+				}
+				e.waitForPoll(t)
+				e.expectLost(t, head)
+				return
+			}
 			e.waitForApplied(t, head)
 			if applies := e.of(t, "apply"); len(applies) != 2 || applies[0]["not_planned"] != "killed_early" || applies[1]["attempt"] != 1.0 {
 				t.Errorf("got applies %v", applies)
@@ -986,5 +997,178 @@ touch network/apply-fails`)
 	e.waitForApplied(t, commit)
 	if applies := e.of(t, "apply"); applies[len(applies)-1]["attempt"] != 1.0 {
 		t.Errorf("got applies %v", applies)
+	}
+}
+
+// windsDown makes every apply go on after it was told to stop, until release is called. Then no unit is applied.
+func (e *environment) windsDown(t *testing.T) (told func() bool, release func()) {
+	t.Helper()
+	interrupted, end := filepath.Join(e.calls, "interrupted"), filepath.Join(e.calls, "end")
+	write(t, filepath.Join(e.calls, "broken-apply"),
+		fmt.Sprintf("trap 'touch %q' INT TERM; while ! [ -e %q ]; do sleep 0.05; done; touch network/apply-fails", interrupted, end))
+	release = func() { t.Helper(); write(t, end, "") }
+	// Otherwise the server would wait for it after a failure too.
+	t.Cleanup(release)
+	return func() bool { return exists(interrupted) }, release
+}
+
+// Once an apply has reached the time limit, it isn't repeated, whatever happens while it ends.
+func TestTimeLimitBeforeAStop(t *testing.T) {
+	for _, hook := range []bool{false, true} {
+		for _, then := range []string{"it ends", "the server has to interrupt it", "the server is killed"} {
+			t.Run(fmt.Sprintf("%s, with a hook: %t", then, hook), func(t *testing.T) {
+				e := applying(t)
+				e.started(t)()
+				t.Setenv("GRUNTLED_RUN_TIMEOUT", "3s")
+				t.Setenv("GRUNTLED_SHUTDOWN_TIMEOUT", "2s")
+				told, release := e.windsDown(t)
+				start := e.start
+				if then == "the server is killed" {
+					start = e.startKillable
+				}
+				stop := start(t)
+				if hook {
+					write(t, filepath.Join(e.github.Work, "infrastructure", "root.hcl"), `terraform { before_hook "x" { execute = ["./apply.sh"] } }`)
+				}
+				commit := e.push(t, "network", create)
+				eventually(t, "the time limit", told)
+				switch then {
+				case "it ends":
+					release()
+					eventually(t, "the end", func() bool { return !e.applyAttempts(t).Running })
+					stop()
+				case "the server has to interrupt it":
+					ended := make(chan struct{})
+					go func() { stop(); close(ended) }()
+					eventually(t, "the interrupt", func() bool { return strings.Contains(e.log.String(), "is almost over") })
+					release()
+					<-ended
+				case "the server is killed":
+					eventually(t, "the time limit on disk", func() bool { return strings.Contains(e.lastApplied(t), `"too_long": true`) })
+					stop()
+					release()
+					e.waitForTerragrunt(t)
+				}
+				remove(t, filepath.Join(e.calls, "broken-apply"))
+				if then != "the server is killed" {
+					if attempts := e.applyAttempts(t); !attempts.GaveUp || attempts.Count != 1 {
+						t.Errorf("got attempts %+v", attempts)
+					}
+					if strings.Contains(e.log.String(), "the apply was cancelled") || !strings.Contains(e.log.String(), "it took longer than GRUNTLED_RUN_TIMEOUT") {
+						t.Error("the log doesn't say that it took too long")
+					}
+					if applies := e.of(t, "apply"); applies[0]["status"] != "failed" || (applies[0]["state_unsaved"] == true) != hook {
+						t.Errorf("got applies %v", applies)
+					}
+				}
+				e.start(t)
+				e.check(t, commit)
+				const unsafe = "Interrupted, and a state may not be saved"
+				eventually(t, "the check", func() bool {
+					check := e.github.Checks(commit)[0]
+					return check.Conclusion == "failure" && (check.Output.Title == unsafe) == hook
+				})
+				e.waitForPoll(t)
+				e.waitForPoll(t)
+				if applies, attempts := e.of(t, "apply"), e.applyAttempts(t); len(applies) != 1 || !attempts.GaveUp {
+					t.Errorf("got applies %v and attempts %+v", applies, attempts)
+				}
+				if !hook {
+					if saved := e.lastApplied(t); !strings.Contains(saved, `"gave_up_for": "time_limit"`) || strings.Contains(saved, "lost_state") {
+						t.Errorf("got %s", saved)
+					}
+					e.waitForApplied(t, e.push(t, "", ""))
+					return
+				}
+				// Not even a push of the same commit applies it again.
+				e.expectLost(t, commit)
+				e.push(t, "", "")
+				eventually(t, "the next commit", func() bool { return len(e.of(t, "apply")) == 2 && !e.applyAttempts(t).Running })
+			})
+		}
+	}
+}
+
+// Then a push back to the commit applies nothing, unlike after a time limit without a hook.
+func TestPushBackAfterTimeLimitWithAHook(t *testing.T) {
+	e := applying(t)
+	e.started(t)()
+	t.Setenv("GRUNTLED_RUN_TIMEOUT", "3s")
+	e.start(t)
+	write(t, filepath.Join(e.github.Work, "infrastructure", "root.hcl"), `terraform { before_hook "x" { execute = ["./apply.sh"] } }`)
+	hold := filepath.Join(e.calls, "hold")
+	write(t, hold, "")
+	lost := e.push(t, "network", create)
+	eventually(t, "the end of the attempt", func() bool { return e.applyAttempts(t).GaveUp })
+	next := e.push(t, "other", create)
+	eventually(t, "the end of the next attempt", func() bool { got := e.applyAttempts(t); return got.Head == next && got.GaveUp })
+	remove(t, hold)
+	e.force(t, lost)
+	e.waitForHead(t, lost)
+	e.waitForPoll(t)
+	e.waitForPoll(t)
+	if applies := e.of(t, "apply"); len(applies) != 2 {
+		t.Errorf("got applies %v", applies)
+	}
+	e.waitForApplied(t, e.push(t, "", ""))
+}
+
+// The journal can prove that every state is saved, and something else can still say the opposite. Once that is gone, the commit must not be
+// applied again either.
+func TestCrashWithAnyRiskIsNotRepeated(t *testing.T) {
+	for name, add := range map[string]func(t *testing.T, e *environment) (gone func()){
+		"a block": func(t *testing.T, e *environment) func() {
+			e.block(t)
+			return func() { e.unblocked(t) }
+		},
+		"something that is still applying": func(t *testing.T, e *environment) func() {
+			other, err := block.Prepare(e.state(), block.Block{RunID: "other", Unit: "other", Dir: t.TempDir()})
+			if err == nil {
+				err = other.Start()
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			return func() {
+				if err := other.Finish(true, false); err != nil {
+					t.Fatal(err)
+				}
+			}
+		},
+		"an unsaved state": func(t *testing.T, e *environment) func() {
+			file := filepath.Join(e.work, "apply", "infrastructure", "network", "errored.tfstate")
+			write(t, file, "{}")
+			return func() { remove(t, file) }
+		},
+		"a directory that can't be searched": func(t *testing.T, e *environment) func() {
+			if os.Getuid() == 0 {
+				t.Skip("root can read everything")
+			}
+			dir := filepath.Join(e.work, "apply", "secret")
+			if err := os.Mkdir(dir, 0); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+			return func() { _ = os.Chmod(dir, 0o700) }
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := applying(t)
+			write(t, filepath.Join(e.calls, "stand-in"), "")
+			commit := e.killedWhile(t, "hold-change", "started-change")
+			e.waitForSaved(t)
+			gone := add(t, e)
+			e.start(t)
+			if check := e.check(t, commit); check.Output.Title != "Interrupted, and a state may not be saved" {
+				t.Errorf("got check %+v", check)
+			}
+			gone()
+			e.waitForPoll(t)
+			e.waitForPoll(t)
+			if applies, attempts := e.of(t, "apply"), e.applyAttempts(t); len(applies) != 1 || !attempts.GaveUp {
+				t.Errorf("got applies %v and attempts %+v", applies, attempts)
+			}
+			e.expectLost(t, commit)
+		})
 	}
 }

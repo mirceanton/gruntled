@@ -1,8 +1,10 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"math/rand/v2"
 	"os"
@@ -15,6 +17,7 @@ import (
 	"github.com/mirceanton/gruntled/internal/cron"
 	"github.com/mirceanton/gruntled/internal/result"
 	"github.com/mirceanton/gruntled/internal/run"
+	"github.com/mirceanton/gruntled/internal/store"
 	"github.com/mirceanton/gruntled/internal/terragrunt"
 )
 
@@ -481,7 +484,7 @@ func goThrough(t *testing.T, c config, random *rand.Rand) (steps []string, broke
 			w.touched = true
 		}
 		applying := random.IntN(2) == 0
-		kind := random.IntN(12)
+		kind := random.IntN(13)
 		if !run(applying || kind < 4) {
 			continue
 		}
@@ -540,6 +543,16 @@ func goThrough(t *testing.T, c config, random *rand.Rand) (steps []string, broke
 			lose()
 			restart()
 			step("interrupted with hidden hooks")
+		case 12:
+			// The time limit is on disk, unless there was no space for that. Then the next server can't know about it.
+			ok := save(a.tooLong(head))
+			crashes()
+			if ok {
+				end(tooSlow)
+			} else {
+				takeBack(true)
+			}
+			step("killed after the time limit, which is saved: %t", ok)
 		}
 	}
 	return steps, broken
@@ -818,5 +831,63 @@ func TestServerWithoutAppliesKeepsLocks(t *testing.T) {
 	}
 	if known, _ := loaded(t, c).about(); known.ApplyDue || len(known.Left) != 1 || known.Left[0].RunID != "run" {
 		t.Errorf("got %+v", known)
+	}
+}
+
+// A server that stops takes back only what it stopped itself. Whatever had happened before that counts.
+func TestEndOfAnApplyWhileTheServerStops(t *testing.T) {
+	failed := &run.Outcome{Status: store.Failed, Summary: result.PublicSummary{Result: result.Incomplete}}
+	complete := &run.Outcome{Status: store.Failed, Summary: result.PublicSummary{Result: result.Complete}}
+	broken := errors.New("broken")
+	for name, test := range map[string]struct {
+		outcome *run.Outcome
+		err     error
+		why     gaveUpFor
+		// count is how many attempts there are then.
+		count            int
+		stopped, blocked bool
+	}{
+		"interrupted":                          {failed, run.ErrInterrupted, "", 0, true, false},
+		"interrupted during the plan":          {nil, run.ErrInterrupted, "", 0, true, false},
+		"stopped before the run":               {nil, broken, "", 0, true, false},
+		"too little space before the apply":    {nil, errNoSpace, "", 0, true, false},
+		"too little space for a unit":          {&run.Outcome{Status: store.Failed, NoSpace: true}, nil, "", 0, true, false},
+		"a failure before the interrupt":       {failed, nil, "", 1, false, false},
+		"another failure before the interrupt": {failed, broken, "", 1, false, false},
+		"only the cleanup failed":              {complete, broken, afterwards, 1, false, false},
+		"the time limit":                       {failed, run.ErrTimeLimit, tooSlow, 1, false, false},
+		"the time limit during the plan":       {nil, run.ErrTimeLimit, tooSlow, 1, false, false},
+		"the time limit before the apply":      {nil, errors.Join(run.ErrTimeLimit, errNoSpace), tooSlow, 1, false, false},
+		"the time limit with a hook":           {failed, errors.Join(run.ErrTimeLimit, run.ErrHidden), lostState, 1, false, false},
+		"interrupted with a hook":              {failed, errors.Join(run.ErrInterrupted, run.ErrHidden), lostState, 1, false, false},
+		"a block":                              {nil, run.ErrBlocked, "", 0, false, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := config{stateDir: t.TempDir(), workDir: t.TempDir(), applyOnPush: true, retry: run.Retry{Attempts: 3, First: time.Minute, Longest: time.Minute}}
+			a := loaded(t, c)
+			seeing(t, a, worldCommits[0])
+			seeing(t, a, worldCommits[1])
+			if _, err := a.begin(worldCommits[1]); err != nil {
+				t.Fatal(err)
+			}
+			s := &server{config: c, applies: a, log: slog.New(slog.DiscardHandler)}
+			ctx, stop := context.WithCancel(t.Context())
+			stop()
+			err := s.endApply(ctx, worldCommits[1], "run", test.outcome, test.err)
+			attempts := a.saved.Attempts
+			if err == nil || errors.Is(err, errStopped) != test.stopped || attempts.Running != test.stopped {
+				t.Errorf("got error %v and attempts %+v", err, attempts)
+			}
+			if test.stopped {
+				// This is what applyCommit does then.
+				if err := a.cancel(worldCommits[1]); err != nil {
+					t.Fatal(err)
+				}
+				attempts = a.saved.Attempts
+			}
+			if attempts.Count != test.count || attempts.Why != test.why || attempts.GaveUp != (test.why != "") || attempts.Blocked != test.blocked {
+				t.Errorf("got attempts %+v", attempts)
+			}
+		})
 	}
 }

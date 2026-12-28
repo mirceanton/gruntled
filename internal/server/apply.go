@@ -1,7 +1,6 @@
 package server
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -75,7 +74,7 @@ func (s *server) blockedApplies() *store.Blocked {
 // if the journal of that apply says so and nothing else says the opposite. The operator can have run gruntled unblock before this server
 // started, so a missing block proves nothing. This can take long.
 func (s *server) examineCrash(attempts applyAttempts) crash {
-	found := crash{attempts: attempts, lost: attempts.Applying && attempts.Run == ""}
+	found := crash{attempts: attempts, lost: attempts.Run == "" && (attempts.Applying || !attempts.Journaled)}
 	var locks []block.Lock
 	if attempts.Run != "" {
 		var err error
@@ -204,10 +203,10 @@ func (s *server) afterGivingUp(attempts applyAttempts) string {
 	return "isn't tried again until the branch changes"
 }
 
-// watchSchedules saves what is due as soon as its time comes, until ctx is cancelled. It needs neither a poll nor GitHub, so a restart
-// at any time loses nothing.
-func (s *server) watchSchedules(ctx context.Context) {
-	for ctx.Err() == nil {
+// watchSchedules saves what is due as soon as its time comes, until worked is closed. That is when nothing runs any more, because a server
+// that finishes an apply before it stops is only busy. It needs neither a poll nor GitHub, so a restart at any time loses nothing.
+func (s *server) watchSchedules(worked <-chan struct{}) {
+	for {
 		_ = s.askSchedules()
 		// The clock can be changed, so this never sleeps for long.
 		wait := s.config.pollInterval
@@ -217,12 +216,13 @@ func (s *server) watchSchedules(ctx context.Context) {
 			}
 		}
 		select {
-		case <-ctx.Done():
+		case <-worked:
+			// No poll comes after this one.
+			s.remembered(s.askSchedules())
+			return
 		case <-time.After(wait):
 		}
 	}
-	// No poll comes after this one.
-	s.remembered(s.askSchedules())
 }
 
 // askSchedules saves what has to be done because its time has come. If that fails, the next poll reports it and tries again. It is safe
@@ -395,7 +395,7 @@ func (s *server) applyCommit(ctx context.Context, item queue.Item) {
 	_, wanted, _ := s.applies.next(s.config.comparison(), false)
 	s.backlog.end(toApply(head), !wanted)
 	switch {
-	case ctx.Err() != nil && err != nil && !errors.Is(err, run.ErrBlocked) && !errors.Is(err, run.ErrHidden):
+	case errors.Is(err, errStopped):
 		s.log.Info("the apply was cancelled", "commit", head)
 		return
 	case errors.Is(err, errOutdated):
@@ -410,7 +410,10 @@ func (s *server) applyCommit(ctx context.Context, item queue.Item) {
 	}
 }
 
-// apply returns the ID of the run, if there is one. The attempt has ended when it returns, unless ctx was cancelled.
+// errStopped means that an attempt was stopped before it was over, only because the server stops.
+var errStopped = errors.New("the server stops")
+
+// apply returns the ID of the run, if there is one. The attempt has ended when it returns, unless the error is errStopped.
 func (s *server) apply(ctx context.Context, head string) (id string, err error) {
 	config := s.config.run
 	config.Repo, config.Commit = s.applyDir(), head
@@ -418,12 +421,7 @@ func (s *server) apply(ctx context.Context, head string) (id string, err error) 
 		id = started
 		s.history.SetRunning(started)
 	}
-	postpone := func(err error) (string, error) {
-		if ctx.Err() == nil {
-			s.remembered(s.applies.postpone(head))
-		}
-		return id, err
-	}
+	postpone := func(err error) (string, error) { return id, s.postponeApply(ctx, head, err) }
 	// Until the attempt begins, only the server can be to blame.
 	if config.Env, err = s.prepare(ctx); err != nil {
 		return postpone(err)
@@ -510,34 +508,67 @@ func (s *server) apply(ctx context.Context, head string) (id string, err error) 
 	}
 	config.Unsaved = s.applies.keep
 	s.backlog.start(toApply(head))
+	// The server can be killed while the apply ends.
+	saved := make(chan struct{})
+	forget := context.AfterFunc(limited, func() {
+		defer close(saved)
+		if errors.Is(limited.Err(), context.DeadlineExceeded) {
+			// If this can't be saved, the next poll tries again.
+			_ = s.applies.tooLong(head)
+		}
+	})
 	outcome, err := run.Execute(limited, config, result.KindApply)
+	if !forget() {
+		<-saved
+	}
+	return id, s.endApply(ctx, head, id, outcome, err)
+}
+
+// postponeApply ends an attempt that says nothing about the commit.
+func (s *server) postponeApply(ctx context.Context, head string, err error) error {
+	if ctx.Err() != nil {
+		return errors.Join(errStopped, err)
+	}
+	s.remembered(s.applies.postpone(head))
+	return err
+}
+
+// endApply records how an attempt has ended, from what run.Execute returned. ctx only says whether the server stops. An attempt that had
+// ended before that, in whatever way, counts like any other.
+func (s *server) endApply(ctx context.Context, head, id string, outcome *run.Outcome, err error) error {
+	tooLong := errors.Is(err, run.ErrTimeLimit)
 	switch {
 	case run.MayHaveLostState(outcome, err):
-		// This attempt must not be repeated, even if the server is stopping.
 		s.remembered(s.applies.fail(head, lostState))
-		return id, reason.Wrap("a state may not have been saved, so applies are blocked. Recover it, then run gruntled unblock", errors.Join(run.ErrBlocked, err))
+		return reason.Wrap("a state may not have been saved, so applies are blocked. Recover it, then run gruntled unblock", errors.Join(run.ErrBlocked, err))
 	case err == nil && outcome.Status == store.Succeeded:
 		s.log.Info("applied", "commit", head, "run", id)
 		s.remembered(s.applies.succeed(head, id))
-		return id, nil
+		return nil
 	case errors.Is(err, run.ErrHidden):
 		s.remembered(s.applies.fail(head, lostState))
-		return id, reason.Wrap("the server had to interrupt it, and the repo has hooks, run_cmd or something else that can apply something unnoticed. "+
+		why := "the server had to interrupt it"
+		if tooLong {
+			why = "it took longer than GRUNTLED_RUN_TIMEOUT"
+		}
+		return reason.Wrap(why+", and the repo has hooks, run_cmd or something else that can apply something unnoticed. "+
 			"It isn't applied again. Check the states that those change, then push a new commit", err)
-	case ctx.Err() != nil:
-		return id, cmp.Or(err, ctx.Err())
-	case errors.Is(err, errNoSpace):
-		return postpone(err)
-	case err == nil && outcome.NoSpace:
-		return postpone(reason.Wrap("there was too little space to apply every unit", errors.New("see run "+id)))
 	case errors.Is(err, run.ErrBlocked):
 		s.remembered(s.applies.block(head))
-		return id, reason.Wrap("applies are blocked. Recover the state, then run gruntled unblock", err)
+		return reason.Wrap("applies are blocked. Recover the state, then run gruntled unblock", err)
+	case tooLong:
+		// Whatever else went wrong, another attempt would take as long.
+	case errors.Is(err, run.ErrInterrupted) || outcome == nil && ctx.Err() != nil:
+		return errors.Join(errStopped, err)
+	case errors.Is(err, errNoSpace):
+		return s.postponeApply(ctx, head, err)
+	case err == nil && outcome.NoSpace:
+		return s.postponeApply(ctx, head, reason.Wrap("there was too little space to apply every unit", errors.New("see run "+id)))
 	}
 	why := gaveUpFor("")
 	switch {
 	case run.MayBeTemporary(outcome, err):
-	case errors.Is(err, run.ErrTimeLimit):
+	case tooLong:
 		why = tooSlow
 	case outcome != nil && outcome.Summary.Result == result.Complete:
 		why = afterwards
@@ -545,21 +576,21 @@ func (s *server) apply(ctx context.Context, head string) (id string, err error) 
 		why = lostState
 	}
 	s.remembered(s.applies.fail(head, why))
-	known, _ = s.applies.about()
+	known, _ := s.applies.about()
 	next := "is tried again"
 	if known.of(head).GaveUp {
 		next = s.afterGivingUp(known.of(head))
 	}
 	what := "a unit wasn't applied"
 	switch {
-	case errors.Is(err, run.ErrTimeLimit):
+	case tooLong:
 		what = "it took longer than GRUNTLED_RUN_TIMEOUT"
 	case err != nil:
 		what = "the apply failed"
 	case outcome.Locked():
 		what = "the state of a unit is locked, and the run's page says by whom. gruntled clears only locks that its own applies certainly left"
 	}
-	return id, reason.Wrap(what+". It "+next, errors.Join(errors.New("see run "+id), err))
+	return reason.Wrap(what+". It "+next, errors.Join(errors.New("see run "+id), err))
 }
 
 // plentyForApply is how much space applies should have. Terragrunt applies many units at once, and block reserves 9 MiB for each.

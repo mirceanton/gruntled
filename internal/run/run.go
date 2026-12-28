@@ -220,8 +220,12 @@ func (o *Outcome) Locked() bool {
 	return slices.ContainsFunc(o.Units, func(u terragrunt.Unit) bool { return u.Lock != nil })
 }
 
-// ErrHidden means that a run was interrupted, and that something in it, such as a hook, may have lost a state then without gruntled noticing.
-// So the same commit must not be applied again.
+// ErrInterrupted means that a run was stopped because its context was cancelled. A run that had reached its time limit before that has
+// ErrTimeLimit instead.
+var ErrInterrupted = errors.New("interrupted")
+
+// ErrHidden means that a run was interrupted or stopped at its time limit, and that something in it, such as a hook, may have lost a state
+// then without gruntled noticing. So the same commit must not be applied again.
 var ErrHidden = errors.New("a hook may have been stopped before it could save a state")
 
 // ErrTimeLimit means that a run was stopped because the deadline of its context had passed.
@@ -252,8 +256,9 @@ func Execute(ctx context.Context, config Config, kind result.Kind) (*Outcome, er
 
 	done, tools, err := runUnits(ctx, config, kind, saved)
 	units, applied := done.Units, done.Started
+	tooLong := errors.Is(err, ErrTimeLimit)
 	// A hook can have been stopped before it could save a state, without a trace.
-	hidden := kind == result.KindApply && config.Journal && errors.Is(ctx.Err(), context.Canceled) && block.Hides(config.State, saved.ID)
+	hidden := kind == result.KindApply && config.Journal && (tooLong || errors.Is(ctx.Err(), context.Canceled)) && block.Hides(config.State, saved.ID)
 	unsaved := done.Unsaved.Possible || errors.Is(err, terragrunt.ErrUnsavedByHook) || errors.Is(err, errFoundUnsaved)
 	if unsaved {
 		saved.MarkUnsaved()
@@ -272,21 +277,26 @@ func Execute(ctx context.Context, config Config, kind result.Kind) (*Outcome, er
 		LogFile: saved.LogFile(),
 	}
 	outcome.Summary.RemovedUnits = config.RemovedUnits
-	tooLong := errors.Is(err, ErrTimeLimit)
+	mayHaveLost := func() {
+		if hidden {
+			err = errors.Join(err, ErrHidden)
+			saved.MarkUnsaved()
+			saved.SetNotPlanned(result.KilledUnsafely)
+			outcome.Summary.NotPlanned = result.KilledUnsafely
+		}
+	}
 	switch {
 	case applied:
 		// Something may have changed, so what is known must be saved whatever else happened.
 		if !done.Complete {
 			outcome.Summary.Result = result.Incomplete
 		}
-		if errors.Is(err, context.Canceled) {
-			outcome.Status, err = store.Interrupted, errors.New("interrupted")
-			if hidden {
-				err = errors.Join(err, ErrHidden)
-				saved.MarkUnsaved()
-				saved.SetNotPlanned(result.KilledUnsafely)
-				outcome.Summary.NotPlanned = result.KilledUnsafely
-			}
+		switch {
+		case tooLong:
+			mayHaveLost()
+		case errors.Is(err, context.Canceled):
+			outcome.Status, err = store.Interrupted, ErrInterrupted
+			mayHaveLost()
 		}
 		err = errors.Join(err, config.notSaved(saved.SaveResults(units, outcome.Summary)))
 		if err == nil && outcome.Summary.Result == result.Complete {
@@ -295,20 +305,21 @@ func Execute(ctx context.Context, config Config, kind result.Kind) (*Outcome, er
 	case errors.Is(err, ErrBlocked):
 		outcome.Status = store.RunBlocked
 	case tooLong:
+		if unsaved && kind == result.KindApply {
+			saved.SetNotPlanned(result.KilledUnsafely)
+		} else {
+			mayHaveLost()
+		}
 	case errors.Is(ctx.Err(), context.Canceled):
 		outcome.Status = store.Interrupted
 		if unsaved && kind == result.KindApply {
 			// It isn't over with the interrupt.
-			err = errors.Join(errors.New("interrupted"), terragrunt.ErrUnsavedByHook)
+			err = errors.Join(ErrInterrupted, terragrunt.ErrUnsavedByHook)
 			saved.SetNotPlanned(result.KilledUnsafely)
 			break
 		}
-		err = errors.New("interrupted")
-		if hidden {
-			err = errors.Join(err, ErrHidden)
-			saved.MarkUnsaved()
-			saved.SetNotPlanned(result.KilledUnsafely)
-		} else if kind == result.KindApply {
+		err = ErrInterrupted
+		if mayHaveLost(); !hidden && kind == result.KindApply {
 			saved.SetNotPlanned(result.KilledEarly)
 		}
 	case err == nil:

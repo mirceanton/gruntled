@@ -351,6 +351,7 @@ interval late.
 - A time that passes while no server is running is skipped. The next one counts.
 - A time that passes while the server is busy or GitHub is unavailable is kept. If several pass until then, they count as one. So at most
   one apply and one drift check wait, and the apply goes first.
+- A server that finishes an apply before it stops is busy too. It keeps the times that pass until the apply has ended, and the next server does the work.
 - What is due is saved in `last-applied.json` when its time comes, without waiting for a poll or GitHub, so a restart doesn't lose it.
 - A time that passes during a run of the same kind counts too: the run began before it, so there is another one afterwards.
 - If a schedule is turned off, the next start forgets what it had asked for.
@@ -420,6 +421,11 @@ a restart loses none and tries them right away. The waits between attempts to pl
 - An apply that reaches the limit is stopped as described in "Shutdown", its run has `failed`, and the commit isn't applied again. Another
   attempt would take as long, and create again whatever this one was stopped at. So the limit has to be longer than the longest apply,
   including the plan before it.
+- Once an apply has reached the limit, nothing that happens while it ends changes that, such as a signal, an interrupt or too little space. The server
+  notes the limit in `last-applied.json` right away, so the next one knows about it even after a crash. If it is also uncertain whether a state was
+  lost, that comes first.
+- If the repo has hooks, an apply that reached the limit counts as one that may have lost a state, like one that had to be interrupted. See "Crash
+  recovery".
 - If the plan failed before the limit, the server's check whether it is to blame itself gets the same limit again. Otherwise
   the check could be cut short, and the server would blame itself.
 
@@ -1204,7 +1210,7 @@ After a restart, an attempt that never ended is repeated only if it is certain t
 but a commit is given up after 5 crashes. A missing block doesn't prove that nothing was lost, because the operator can have run `gruntled unblock` before the server started again. So
 `last-applied.json` names the run before that can change anything, `gruntled unblock` changes neither that nor the journal, and the server reads
 both before it asks GitHub for anything. If the server is stopped normally and has to interrupt an apply, as described in "Shutdown", the
-attempt doesn't count.
+attempt doesn't count. One that had failed or reached `RUN_TIMEOUT` before the interrupt does.
 
 ### Blocked applies
 
@@ -1372,6 +1378,8 @@ look like that too. So the server's applies write `apply-journal` in the state d
 - The next server closes it, after which nothing that outlived the last one can begin an apply. No state was lost only if the journal
   is complete, belongs to the run in `last-applied.json`, and each apply that began has saved its state, and if there is neither a block nor
   an `errored.tfstate`. Damage or a missing line can only take proof away.
+- `last-applied.json` also says that the attempt has a journal at all. The first versions didn't have one, so an attempt that is still marked as running
+  in their file isn't repeated, whether or not the repo has hooks.
 
 **Hooks and the journal.** During the server's applies and the plans before them, the stand-in comes first in Terragrunt's `PATH`, as `tofu`, and as
 `terraform` if there is a real one. So a hook or a script that runs either of them is recorded too. The stand-in counts every command as an apply
@@ -1382,8 +1390,8 @@ state, is no risk, such as `workspace new` for one that exists. After an error o
 
 A script can still get round this with an absolute path or a `PATH` of its own. So before anything runs, the server searches every file in the checkout
 except Markdown for `before_hook`, `after_hook`, `error_hook` and `run_cmd`. If it finds one, the journal says `hidden` and never proves
-anything, so a commit whose apply was killed isn't applied again. The same goes if the server had to interrupt the apply, because the hook can
-have been stopped before it saved a state. No block is added then, because nothing says that this has happened. A file that can't be read, a link
+anything, so a commit whose apply was killed isn't applied again. The same goes if the server had to interrupt the apply or stopped it at
+`RUN_TIMEOUT`, because the hook can have been stopped before it saved a state. No block is added then, because nothing says that this has happened. A file that can't be read, a link
 that leads out of the checkout and JSON that writes letters as escapes count like a hook.
 
 Stacks do too, except for the simplest. A `unit` or `stack` block in any file other than a `terragrunt.stack.hcl` is enough. That file must
@@ -1421,7 +1429,8 @@ run's private log names each lock that was cleared. This leaves some locks behin
 The operator removes such a lock in a checkout of their own, which the README explains. The server's checkout is gone once an attempt ends, and a later one
 is only there while it runs. The clone is only read for that, and the lock's ID keeps the command from removing any other lock.
 
-**What the run and its check say.** `not_planned` in `run.json` holds what is known about an apply that was interrupted. If its units were saved,
+**What the run and its check say.** `not_planned` in `run.json` holds what is known about an apply that was interrupted. One that was stopped at
+`RUN_TIMEOUT` can only have `killed_unsafely`. If its units were saved,
 they say more, and only `killed_unsafely` replaces what the check says about them:
 
 | Value | Meaning | Check |
@@ -1805,6 +1814,7 @@ They also run in CI. Level 3 must cover:
 - A server that is killed while a hook runs a plain `tofu apply`, during the plan and during the apply, a hook whose OpenTofu is killed, and a stop during
   a hook that nothing records.
 - A stop while the stand-in asks for the ID of its lock.
+- A stop while an apply that has reached the time limit still can't save its state, with and without a hook in the repo.
 - A second container on the same volume, and one that starts after another was killed.
 - A plan that is outdated, and one that never ends.
 - A PR that crashes the server at each attempt, and one with links that would need more memory than the server has.

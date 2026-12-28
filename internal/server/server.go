@@ -202,7 +202,7 @@ func (s *server) run(ctx context.Context) {
 		working.Go(func() { s.sendHeartbeats(ctx) })
 	}
 	if s.config.applySchedule != nil || s.config.driftSchedule != nil {
-		working.Go(func() { s.watchSchedules(ctx) })
+		working.Go(func() { s.watchSchedules(worked) })
 	}
 	s.watch(ctx)
 	working.Wait()

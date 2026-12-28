@@ -339,7 +339,8 @@ func (r *SavedRun) readRecord(now time.Time) (Status, error) {
 	switch {
 	case saved.NotPlanned == "":
 	case slices.Contains(result.ApplyEnds, saved.NotPlanned):
-		if saved.Status != Interrupted || r.Kind != result.KindApply {
+		tooLong := saved.Status == Failed && saved.NotPlanned == result.KilledUnsafely
+		if saved.Status != Interrupted && !tooLong || r.Kind != result.KindApply {
 			return "", errors.New("run.json contradicts itself")
 		}
 		r.NotPlanned = saved.NotPlanned

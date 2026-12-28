@@ -1151,3 +1151,58 @@ func TestDriftCheckThatCannotBeRecordedAnyMore(t *testing.T) {
 		}
 	}
 }
+
+// A server that finishes an apply before it stops is busy and not down, so the next one does what comes due meanwhile. One of each kind is
+// enough.
+func TestTimesDuringAStop(t *testing.T) {
+	e, nextDay := scheduled(t, "GRUNTLED_APPLY_SCHEDULE", "GRUNTLED_DRIFT_SCHEDULE")
+	stop := e.started(t)
+	hold := filepath.Join(e.calls, "hold-apply")
+	write(t, hold, "")
+	// Otherwise the server would wait for it after a failure too.
+	t.Cleanup(func() { _ = os.Remove(hold) })
+	e.waitForHead(t, e.push(t, "network", create))
+	nextDay()
+	eventually(t, "the apply", func() bool { return exists(filepath.Join(e.calls, "started-apply")) })
+	// This one is from before the stop.
+	e.waitForPoll(t)
+	ended := make(chan struct{})
+	go func() { stop(); close(ended) }()
+	eventually(t, "the stop", func() bool { return strings.Contains(e.log.String(), "the server finishes the apply that is running") })
+	time.Sleep(200 * time.Millisecond)
+	if saved := e.lastApplied(t); strings.Contains(saved, `"apply_due": true`) {
+		t.Fatalf("it is due too early: %s", saved)
+	}
+	for range 2 {
+		nextDay()
+		time.Sleep(100 * time.Millisecond)
+	}
+	eventually(t, "the times on disk", func() bool {
+		saved := e.lastApplied(t)
+		return strings.Contains(saved, `"apply_due": true`) && strings.Contains(saved, `"pending": true`)
+	})
+	remove(t, hold)
+	<-ended
+	// This time has passed while no server runs, and changes nothing.
+	nextDay()
+	e.start(t)
+	e.waitForRuns(t, "apply", 2)
+	e.waitForDrift(t, 2)
+}
+
+// Without a push, nothing on the commit says that a scheduled apply waits for the end of a block. So it doesn't even begin.
+func TestScheduledApplyWaitsForABlock(t *testing.T) {
+	e, nextDay := scheduled(t, "GRUNTLED_APPLY_SCHEDULE")
+	e.started(t)
+	e.block(t)
+	nextDay()
+	eventually(t, "the time on disk", func() bool { return strings.Contains(e.lastApplied(t), `"apply_due": true`) })
+	for range 5 {
+		e.waitForPoll(t)
+	}
+	if saved := e.lastApplied(t); !strings.Contains(saved, `"apply_due": true`) || strings.Contains(saved, `"attempts"`) || strings.Contains(e.log.String(), "could not apply") {
+		t.Errorf("it began: %s", saved)
+	}
+	e.unblocked(t)
+	e.waitForRuns(t, "apply", 1)
+}

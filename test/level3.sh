@@ -8,7 +8,7 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 # shellcheck source=test/common.sh
 source "$root/test/common.sh"
-remove_on_exit runner second bound-first bound-second ui level3 crashing crashes rustfs network network2 secrets secrets2 data data2 downloads killed network3 secrets3 data3 filled small network4 secrets4 data4 tight tiny network5 secrets5 data5 applies applying applying-ui network6 secrets6 data6 stops stopping hurried network7 secrets7 data7 schedules scheduled scheduled-often scheduled-again scheduled-ui network8 secrets8 data8 schedule-stops timed-rare timed-often network9 secrets9 data9 image
+remove_on_exit runner second bound-first bound-second ui level3 crashing crashes rustfs network network2 secrets secrets2 data data2 downloads killed network3 secrets3 data3 filled small network4 secrets4 data4 tight tiny network5 secrets5 data5 applies applying applying-ui network6 secrets6 data6 stops stopping hurried network7 secrets7 data7 schedules scheduled scheduled-often scheduled-again scheduled-ui network8 secrets8 data8 schedule-stops timed-rare timed-often network9 secrets9 data9 limit-stops limited network10 secrets10 data10 image
 
 start_rustfs &
 docker build --quiet --tag "${prefix}image" "$root" >/dev/null
@@ -345,6 +345,32 @@ run_schedule_stops() {
 run_schedule_stops &
 schedule_stops=$!
 
+# run_limit_stops: a server that is stopped while an apply that has reached the time limit still can't save its state, without a hook in the
+# repo and with one.
+run_limit_stops() {
+  local round=0 repo stop
+  docker network create "${prefix}network10" >/dev/null
+  docker network connect --alias rustfs "${prefix}network10" "${prefix}rustfs"
+  start_tests limit-stops 10 LimitStops
+  start_runner limited 10 --memory 2g --memory-swap 2g --env GRUNTLED_APPLY_ON_PUSH=true --env GRUNTLED_RETRY_INITIAL_BACKOFF=1s \
+    --env GRUNTLED_RUN_TIMEOUT=60s --env GRUNTLED_SHUTDOWN_TIMEOUT=10s
+  for repo in plain hooked; do
+    wait_for_file limit-stops "/data/$repo-held" limited
+    docker stop --time 60 "${prefix}limited" >/dev/null &
+    stop=$!
+    wait_for_log limited "GRUNTLED_SHUTDOWN_TIMEOUT is almost over" $((++round))
+    sleep 2
+    docker exec "${prefix}limit-stops" touch "/data/$repo-release"
+    wait "$stop"
+    expect_stop limited
+    docker start "${prefix}limited" >/dev/null
+    docker exec "${prefix}limit-stops" touch "/data/$repo-restarted"
+  done
+  expect_tests limit-stops limited
+}
+run_limit_stops &
+limit_stops=$!
+
 # Applies during which the server is stopped or killed.
 docker network create "${prefix}network7" >/dev/null
 docker network connect --alias rustfs "${prefix}network7" "${prefix}rustfs"
@@ -518,6 +544,7 @@ fi
 # The tests that ran in the background.
 wait "$schedules"
 wait "$schedule_stops"
+wait "$limit_stops"
 
 # A server that is killed must not keep the next one from starting.
 docker start "${prefix}runner" >/dev/null

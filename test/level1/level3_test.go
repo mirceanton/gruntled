@@ -1330,6 +1330,113 @@ terraform {
 	}
 }
 
+// TestLimitStops plays GitHub for a server that test/level3.sh stops while an apply that has reached the time limit is still ending.
+func TestLimitStops(t *testing.T) {
+	// This is GRUNTLED_RUN_TIMEOUT of the server.
+	const limit = time.Minute
+	hub := serveSecrets(t)
+	project := hub.Work
+	target, err := url.Parse(s3Endpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// While hold is set, the state of a unit can't be saved.
+	var hold, held atomic.Bool
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	storage := &http.Server{Addr: ":9100", ReadHeaderTimeout: time.Minute, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		for r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/database/terraform.tfstate") && hold.Load() && r.Context().Err() == nil {
+			held.Store(true)
+			time.Sleep(50 * time.Millisecond)
+		}
+		proxy.ServeHTTP(w, r)
+	})}
+	go func() { _ = storage.ListenAndServe() }()
+	t.Cleanup(func() { _ = storage.Close() })
+	waitFor(t, "a clean drift check", func() bool {
+		response, err := http.Get("http://runner:8081/metrics")
+		if err != nil {
+			return false
+		}
+		_ = response.Body.Close()
+		return strings.Contains(metrics(t, "runner"), `gruntled_units{kind="drift",status="no_changes"} 7`)
+	})
+
+	edit(t, filepath.Join(project, "backend.hcl"), s3Endpoint, "http://github:9100")
+	const main, network = "infrastructure/database/main.tf", "infrastructure/network/terragrunt.hcl"
+	fast, err := os.ReadFile(filepath.Join(project, main))
+	if err != nil {
+		t.Fatal(err)
+	}
+	unhooked, err := os.ReadFile(filepath.Join(project, network))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for n, test := range []struct {
+		name, hook, why string
+		unsafe          bool
+	}{
+		{"plain", "", "time_limit", false},
+		// It does nothing, but gruntled can't know that.
+		{"hooked", `terraform {
+  before_hook "side" {
+    commands = ["apply"]
+    execute  = ["true"]
+  }
+}
+`, "lost_state", true},
+	} {
+		file := func(what string) string { return "/data/" + test.name + "-" + what }
+		slow := fmt.Appendf(slices.Clone(fast), `
+resource "terraform_data" "slow" {
+  triggers_replace = "%s"
+  provisioner "local-exec" {
+    command = "touch %s && while :; do sleep 0.1; done"
+  }
+}
+`, test.name, file("started"))
+		if err := os.WriteFile(filepath.Join(project, main), slow, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(project, network), append(slices.Clone(unhooked), "\n"+test.hook...), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		held.Store(false)
+		hold.Store(true)
+		commit := hub.Push(t)
+		waitFor(t, "the apply", func() bool { return exists(file("started")) })
+		// OpenTofu can save the state during an apply too. After this, the limit is over in any case.
+		time.Sleep(limit)
+		waitFor(t, "the state", held.Load)
+		if err := os.WriteFile(file("held"), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// The script stops the server now. Only once that has interrupted the apply can the state be saved.
+		waitFor(t, "the interrupt", func() bool { return exists(file("release")) })
+		hold.Store(false)
+		waitFor(t, "the next server", func() bool { return exists(file("restarted")) })
+		waitFor(t, "the check", func() bool { return len(hub.Checks(commit)) > 0 && hub.Checks(commit)[0].Conclusion != "" })
+		// Another attempt would begin at once.
+		time.Sleep(10 * time.Second)
+		if found := runs(t, "apply"); len(found) != n+1 {
+			t.Errorf("%s: the commit was applied again: got %q", test.name, found)
+		}
+		check := hub.Checks(commit)[0]
+		if check.Conclusion != "failure" || (check.Output.Title == "Interrupted, and a state may not be saved") != test.unsafe {
+			t.Errorf("%s: got check %+v", test.name, check)
+		}
+		if saved, err := os.ReadFile("/data/state/last-applied.json"); err != nil || !strings.Contains(string(saved), `"gave_up_for": "`+test.why+`"`) {
+			t.Errorf("%s: got %s, %v", test.name, saved, err)
+		}
+	}
+	if err := errors.Join(os.WriteFile(filepath.Join(project, main), fast, 0o600), os.WriteFile(filepath.Join(project, network), unhooked, 0o600)); err != nil {
+		t.Fatal(err)
+	}
+	last := hub.Push(t)
+	waitFor(t, "the next commit", func() bool {
+		return len(hub.Checks(last)) > 0 && hub.Checks(last)[0].Output.Title == "Applied to 7 units"
+	})
+}
+
 // TestSchedules plays GitHub for servers that check for drift every minute. test/level3.sh starts them one after another, and only the
 // second one applies.
 func TestSchedules(t *testing.T) {

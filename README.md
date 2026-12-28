@@ -368,7 +368,8 @@ The deployment of `gruntled serve` isn't documented yet. This is how to watch it
     changes infrastructure files, and shows the result as the check `gruntled apply` on the commit. Then it plans the open pull requests again.
   - A failed apply is tried again, as described [above](#applying). A newer push replaces it.
   - One that takes longer than `GRUNTLED_RUN_TIMEOUT` (`30m`) is stopped and not tried again, because it would only take as long again. So
-    set the limit higher than your longest apply. It covers the plan before the apply too.
+    set the limit higher than your longest apply. It covers the plan before the apply too. This also holds if the server is stopped or killed while
+    that apply is still ending.
   - When it is stopped, it lets a running apply finish. Set the container's stop timeout and `GRUNTLED_SHUTDOWN_TIMEOUT` (`15m`) to the same
     value, above your longest apply. One minute before it is over, or after half of it if that is later, the server interrupts the apply so that OpenTofu can
     save its state. The next server applies the commit again, except with hooks, see below. A hook that ignores the interrupt is killed after about 30 seconds,
@@ -379,9 +380,9 @@ The deployment of `gruntled serve` isn't documented yet. This is how to watch it
     state and push a new commit.
   - **With hooks or `run_cmd`, that is never certain,** because a script can apply something without `gruntled` noticing. So if any file in
     the repo except Markdown contains `before_hook`, `after_hook`, `error_hook` or `run_cmd`, a commit whose apply was killed isn't applied again,
-    not even if it was killed during the plan. The same goes if you stop the server and it has to interrupt the apply before it ends. An apply that
-    finishes in time isn't affected. Stacks count like hooks too, unless their `terragrunt.stack.hcl` has only plain `unit` blocks with the path of a directory in the repo.
-    Then check the states that your hooks change, for example in [a checkout of your own](#a-checkout-in-the-servers-container), and push a new commit. Do that after an apply that took too long as well.
+    not even if it was killed during the plan. The same goes if you stop the server and it has to interrupt the apply before it ends, and if an
+    apply takes longer than `GRUNTLED_RUN_TIMEOUT`. An apply that finishes in time isn't affected. Stacks count like hooks too, unless their `terragrunt.stack.hcl` has only plain `unit` blocks with the path of a directory in the repo.
+    Then check the states that your hooks change, for example in [a checkout of your own](#a-checkout-in-the-servers-container), and push a new commit.
   - **After a crash, you often have to remove a lock yourself.** The server clears one in S3 only if it knows for sure that the killed apply held
     this very one. In tests, that wasn't so in about a third of the crashes, mostly because the apply was still planning. The next apply then
     fails after 5 minutes, and the unit's private error says the `ID` of the lock and `Who` holds it. If that is the `lock_identity` in the
@@ -404,10 +405,10 @@ The deployment of `gruntled serve` isn't documented yet. This is how to watch it
   without `GRUNTLED_APPLY_ON_PUSH`.
   - It applies a commit again after all attempts have failed, but never one that may have lost a state.
   - A single apply that takes longer than `GRUNTLED_RUN_TIMEOUT` stops scheduled applies until the next push. The metric
-    `gruntled_apply_gave_up` is 1 then.
+    `gruntled_apply_gave_up` is 1 then. With hooks or `run_cmd`, only another commit starts them again, as above.
   - While applies are blocked, a scheduled apply waits. So `gruntled unblock` can start an apply right away.
-  - A time that passes while the server isn't running is skipped. One that passes while it is busy or GitHub is down is made up for once. So is
-    an apply that is interrupted because the server stops, or killed without losing a state.
+  - A time that passes while the server isn't running is skipped. One that passes while it is busy or GitHub is down is made up for once, also while
+    it finishes an apply before it stops. So is an apply that is interrupted because the server stops, or killed without losing a state.
 - `GRUNTLED_DRIFT_SCHEDULE`, such as `0 */6 * * *`, checks for drift at fixed times. Both schedules are in the time zone of `TZ`, or UTC.
   - It compares with what the server applied last, so new commits don't count as drift. If the server applies nothing, it always compares with the
     newest commit, so a change that is merged but not applied yet shows up as drift.
