@@ -310,7 +310,15 @@ func TestTwoAppliesOfAUnit(t *testing.T) {
 		t.Run("locks: "+strconv.FormatBool(locks), func(t *testing.T) {
 			t.Parallel()
 			project := appliedProject(t)
-			if !locks {
+			if locks {
+				// Both applies would reach these at about the same time. If a lock in S3 is released just when OpenTofu asks who holds it, OpenTofu
+				// gives up instead of waiting.
+				for _, dependent := range []string{"app", "dns"} {
+					if err := os.RemoveAll(filepath.Join(project, "infrastructure", dependent)); err != nil {
+						t.Fatal(err)
+					}
+				}
+			} else {
 				edit(t, filepath.Join(project, "root.hcl"), "use_lockfile                = true", "use_lockfile                = false")
 			}
 			applyScenario(t, "slow-apply", project)
