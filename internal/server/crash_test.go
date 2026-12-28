@@ -6,12 +6,15 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/mirceanton/gruntled/internal/block"
 	"github.com/mirceanton/gruntled/internal/disk"
+	"github.com/mirceanton/gruntled/internal/result"
 	"github.com/mirceanton/gruntled/internal/server"
 	"github.com/mirceanton/gruntled/internal/store"
 )
@@ -73,8 +76,16 @@ func remove(t *testing.T, files ...string) {
 }
 
 // killedWhile pushes a commit and kills the server while hold keeps Terragrunt from going on: "hold" during the plan of the apply
-// and "hold-apply" once it applies. started is the file that says that it has come so far.
+// and "hold-apply" once it applies. started is the file that says that it has come so far. What the server started goes on and ends.
 func (e *environment) killedWhile(t *testing.T, hold, started string) (commit string) {
+	t.Helper()
+	commit, release := e.heldWhileKilled(t, hold, started, nil)
+	release()
+	return commit
+}
+
+// heldWhileKilled is killedWhile, but what the server started goes on only after a call of release. before is called before the kill.
+func (e *environment) heldWhileKilled(t *testing.T, hold, started string, before func()) (commit string, release func()) {
 	t.Helper()
 	kill := e.startKillable(t)
 	e.waitForDrift(t, 1)
@@ -83,10 +94,11 @@ func (e *environment) killedWhile(t *testing.T, hold, started string) (commit st
 	write(t, hold, "")
 	commit = e.push(t, "network", create)
 	eventually(t, "the apply", func() bool { return exists(filepath.Join(e.calls, started)) })
+	if before != nil {
+		before()
+	}
 	kill()
-	// What it started goes on and ends.
-	remove(t, hold)
-	return commit
+	return commit, func() { t.Helper(); remove(t, hold) }
 }
 
 // unblocked does what gruntled unblock does after someone has recovered every state.
@@ -117,7 +129,7 @@ func TestKilledApplyIsNotRepeated(t *testing.T) {
 			e := applying(t)
 			write(t, filepath.Join(e.calls, "stand-in"), "")
 			lost := e.killedWhile(t, "hold-change", "started-change")
-			eventually(t, "the end of what outlived the server", func() bool { return !e.isApplying(t) })
+			e.waitForSaved(t)
 			// What outlived the server has saved the state after all. In a container, it would have been killed too.
 			e.block(t)
 			e.notSaved(t)
@@ -161,7 +173,7 @@ func TestKilledApplyWithoutAnotherOne(t *testing.T) {
 			e := applying(t)
 			write(t, filepath.Join(e.calls, "stand-in"), "")
 			e.killedWhile(t, "hold-change", "started-change")
-			eventually(t, "the end of what outlived the server", func() bool { return !e.isApplying(t) })
+			e.waitForSaved(t)
 			if test.what == "lost" {
 				e.notSaved(t)
 			}
@@ -175,66 +187,144 @@ func TestKilledApplyWithoutAnotherOne(t *testing.T) {
 	}
 }
 
-// isApplying reports whether something from a server that was killed is still running.
-func (e *environment) isApplying(t *testing.T) bool {
+// waitForSaved waits until what outlived the server has recorded that its state is saved.
+func (e *environment) waitForSaved(t *testing.T) {
 	t.Helper()
-	blocks, err := block.List(e.state())
+	eventually(t, "the end of what outlived the server", func() bool { return strings.Contains(e.journal(t), "\nsaved ") })
+}
+
+func (e *environment) journal(t *testing.T) string {
+	t.Helper()
+	text, err := os.ReadFile(filepath.Join(e.state(), "apply-journal"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	return len(blocks) > 0
+	return string(text)
 }
 
 // notSaved makes the journal look as if the state of the last unit had never been saved.
 func (e *environment) notSaved(t *testing.T) {
 	t.Helper()
 	file := filepath.Join(e.state(), "apply-journal")
-	text, err := os.ReadFile(file)
-	if err != nil {
-		t.Fatal(err)
-	}
-	before, _, found := strings.Cut(string(text), "saved ")
+	text := e.journal(t)
+	before, _, found := strings.Cut(text, "saved ")
 	if !found {
 		t.Fatalf("got journal %q", text)
 	}
 	write(t, file, before)
 }
 
-// If every apply that began has saved its state, the same commit is applied again, and a lock of the killed apply doesn't stop that.
+// If every apply that began has saved its state, the same commit is applied again. A lock that the killed apply left doesn't stop that, but
+// only if it is certain that it had that lock.
 func TestKilledApplyThatLostNothingIsRepeated(t *testing.T) {
-	e := applying(t)
-	write(t, filepath.Join(e.calls, "stand-in"), "")
-	commit := e.killedWhile(t, "hold-tofu", "started-tofu")
-	// The stand-in that outlived the server isn't allowed to start the change any more.
-	started := e.of(t, "apply")[0]
-	write(t, filepath.Join(e.calls, "lock"), fmt.Sprintf(`
+	const held = "2507a5a7-b038-38a1-d98d-451f58508d03"
+	for _, known := range []bool{true, false} {
+		t.Run(fmt.Sprintf("its lock is known: %t", known), func(t *testing.T) {
+			e := applying(t)
+			write(t, filepath.Join(e.calls, "stand-in"), "")
+			lock := func() {
+				write(t, filepath.Join(e.calls, "lock"), fmt.Sprintf(`
 Error: Failed to unlock state: lock id "gruntled-asks" from s3 does not match existing lock
 Lock Info:
-  ID:        2507a5a7-b038-38a1-d98d-451f58508d03
+  ID:        %s
   Operation: OperationTypeApply
   Who:       %s
   Created:   %s
-`, started["lock_identity"], time.Now().UTC().Format("2006-01-02 15:04:05.999999999 -0700 MST")))
+`, held, e.of(t, "apply")[0]["lock_identity"], time.Now().UTC().Format("2006-01-02 15:04:05.999999999 -0700 MST")))
+			}
+			var commit, unlocked string
+			if known {
+				// The stand-in waits for the end of this before it answers OpenTofu.
+				other, err := block.Prepare(e.state(), block.Block{RunID: "other", Unit: "network", Dir: t.TempDir()})
+				if err != nil {
+					t.Fatal(err)
+				}
+				commit, _ = e.heldWhileKilled(t, "hold-tofu", "started-tofu", func() {
+					lock()
+					if err := other.Start(); err != nil {
+						t.Fatal(err)
+					}
+					remove(t, filepath.Join(e.calls, "hold-tofu"))
+					eventually(t, "the lock in the journal", func() bool { return strings.Contains(e.journal(t), held+"\n") })
+				})
+				// In a container, this would have been killed too.
+				text, err := os.ReadFile(filepath.Join(e.calls, "started-tofu"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				standIn, err := strconv.Atoi(strings.TrimSpace(string(text)))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := syscall.Kill(standIn, syscall.SIGKILL); err != nil {
+					t.Fatal(err)
+				}
+				if err := other.Finish(true, false); err != nil {
+					t.Fatal(err)
+				}
+				e.start(t)
+				unlocked = "gruntled-asks\n" + held + "\ngruntled-asks\n"
+			} else {
+				var release func()
+				commit, release = e.heldWhileKilled(t, "hold-tofu", "started-tofu", nil)
+				// Someone else in the same container has it since, and OpenTofu was still waiting for it.
+				lock()
+				e.start(t)
+				// The stand-in that outlived the server isn't allowed to start the change any more.
+				eventually(t, "the end of the journal", func() bool { return strings.Contains(e.journal(t), "\nclosed\n") })
+				release()
+			}
+			e.waitForApplied(t, commit)
+			eventually(t, "the check of the last attempt", func() bool {
+				checks := e.github.Checks(commit)
+				return len(checks) == 1 && checks[0].Output.Title == "Applied to 1 unit"
+			})
+			applies := e.of(t, "apply")
+			if len(applies) != 2 || applies[0]["status"] != "interrupted" || applies[0]["not_planned"] != "killed_safely" || applies[1]["attempt"] != 2.0 {
+				t.Errorf("got applies %v", applies)
+			}
+			got, err := os.ReadFile(filepath.Join(e.calls, "unlocked"))
+			if err != nil || known && string(got) != unlocked || !known && strings.Contains(string(got), held) {
+				t.Errorf("unlocked %q, %v", got, err)
+			}
+			if !strings.Contains(e.log.String(), `found="every state is saved" next="it is tried again"`) {
+				t.Error("the log doesn't say what the server found")
+			}
+			// The locks are forgotten once an apply has succeeded.
+			if strings.Contains(e.lastApplied(t), "left_locks") {
+				t.Errorf("got\n%s", e.lastApplied(t))
+			}
+		})
+	}
+}
+
+// A lock must be cleared even if the server that found the crash couldn't save that, or applied nothing.
+func TestLeftLockIsNotForgotten(t *testing.T) {
+	e := applying(t)
+	e.started(t)()
+	saved := `{"schema": 1, "commit": "` + strings.Repeat("a", 40) + `", "attempts": {"head": "` + strings.Repeat("b", 40) +
+		`", "count": 1, "running": true, "applying": true, "run": "gone"}}`
+	write(t, filepath.Join(e.state(), "last-applied.json"), saved)
+	if err := block.StartJournal(e.state(), "gone", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := block.OpenJournal(e.state(), "gone").Locked(block.Lock{Unit: "dns", ID: "2507a5a7-b038-38a1-d98d-451f58508d03"}); err != nil {
+		t.Fatal(err)
+	}
+	e.github.SetDown(true)
+	t.Setenv("GRUNTLED_APPLY_ON_PUSH", "false")
+	stop := e.start(t)
+	eventually(t, "a poll", func() bool { return strings.Contains(e.log.String(), "GitHub is unavailable") })
+	stop()
+	writable := readOnly(t, e.state())
+	t.Setenv("GRUNTLED_APPLY_ON_PUSH", "true")
+	stop = e.start(t)
+	eventually(t, "the problem", func() bool { return strings.Contains(e.log.String(), "what was applied may be forgotten") })
+	stop()
+	writable()
+	// There is no record of that run, so nothing but the journal knows about it.
 	e.start(t)
-	e.waitForApplied(t, commit)
-	eventually(t, "the check of the last attempt", func() bool {
-		checks := e.github.Checks(commit)
-		return len(checks) == 1 && checks[0].Output.Title == "Applied to 1 unit"
-	})
-	applies := e.of(t, "apply")
-	if len(applies) != 2 || applies[0]["status"] != "interrupted" || applies[0]["not_planned"] != "killed_safely" || applies[1]["attempt"] != 2.0 {
-		t.Errorf("got applies %v", applies)
-	}
-	if unlocked, err := os.ReadFile(filepath.Join(e.calls, "unlocked")); err != nil || string(unlocked) != "gruntled-asks\n2507a5a7-b038-38a1-d98d-451f58508d03\n" {
-		t.Errorf("unlocked %q, %v", unlocked, err)
-	}
-	if !strings.Contains(e.log.String(), `found="every state is saved" next="it is tried again"`) {
-		t.Error("the log doesn't say what the server found")
-	}
-	// The locks are forgotten once an apply has succeeded.
-	if strings.Contains(e.lastApplied(t), "left_locks") {
-		t.Errorf("got\n%s", e.lastApplied(t))
-	}
+	eventually(t, "the lock", func() bool { return strings.Contains(e.lastApplied(t), "2507a5a7-b038-38a1-d98d-451f58508d03") })
 }
 
 // Before anything is applied, a crash can't lose a state, but it still counts.
@@ -246,9 +336,117 @@ func TestApplyThatIsKilledDuringItsPlanIsRepeated(t *testing.T) {
 	}
 	e.start(t)
 	e.waitForApplied(t, commit)
-	if applies := e.of(t, "apply"); len(applies) != 2 || applies[1]["attempt"] != 2.0 {
+	if applies := e.of(t, "apply"); len(applies) != 2 || applies[1]["attempt"] != 2.0 || applies[0]["not_planned"] != "killed_early" {
 		t.Errorf("got applies %v", applies)
 	}
+}
+
+// These are the moments between the first record of an apply and the first thing that it could change.
+func TestApplyThatIsKilledBeforeItsPlan(t *testing.T) {
+	for _, moment := range []string{"before the journal", "after the journal", "after its run is known"} {
+		t.Run(moment, func(t *testing.T) {
+			e := applying(t)
+			e.started(t)()
+			head := e.push(t, "network", create)
+			killed, err := store.Start(e.results, result.KindApply, head[:7], &store.PullRequest{Head: head}, time.Now().Add(-time.Minute))
+			if err != nil {
+				t.Fatal(err)
+			}
+			run := ""
+			switch moment {
+			case "after its run is known":
+				run = `, "run": "` + killed.ID + `"`
+				fallthrough
+			case "after the journal":
+				if err := block.StartJournal(e.state(), killed.ID, false); err != nil {
+					t.Fatal(err)
+				}
+			}
+			saved := strings.Replace(e.lastApplied(t), `"schema": 1`, `"schema": 1, "attempts": {"head": "`+head+`", "count": 1, "running": true`+run+`}`, 1)
+			write(t, filepath.Join(e.state(), "last-applied.json"), saved)
+			e.start(t)
+			e.waitForApplied(t, head)
+			if applies := e.of(t, "apply"); len(applies) != 2 || applies[0]["not_planned"] != "killed_early" || applies[1]["attempt"] != 2.0 {
+				t.Errorf("got applies %v", applies)
+			}
+		})
+	}
+}
+
+// A hook can apply something with the tofu on the PATH, or hide that. So being killed during the plan isn't always harmless.
+func TestApplyThatIsKilledDuringAHook(t *testing.T) {
+	for _, hook := range []string{"that is recorded", "that isn't"} {
+		t.Run(hook, func(t *testing.T) {
+			e := applying(t)
+			hold, started := "hold", "started"
+			if hook == "that is recorded" {
+				write(t, filepath.Join(e.calls, "broken"), "if [ -e plan-hook ]; then tofu apply -hook; fi")
+				write(t, filepath.Join(e.github.Work, "infrastructure", "plan-hook"), "")
+				hold, started = "hold-hook", "started-hook"
+			} else {
+				write(t, filepath.Join(e.github.Work, "infrastructure", "root.hcl"), `terraform { before_hook "x" { execute = ["./apply.sh"] } }`)
+			}
+			lost, release := e.heldWhileKilled(t, hold, started, nil)
+			e.start(t)
+			if check := e.check(t, lost); check.Conclusion != "failure" || check.Output.Title != "Interrupted, and a state may not be saved" {
+				t.Errorf("got check %+v", check)
+			}
+			release()
+			e.waitForPoll(t)
+			e.waitForPoll(t)
+			if applies, attempts := e.of(t, "apply"), e.applyAttempts(t); len(applies) != 1 || !attempts.GaveUp {
+				t.Errorf("got applies %v and attempts %+v", applies, attempts)
+			}
+			e.waitForApplied(t, e.push(t, "", ""))
+		})
+	}
+}
+
+// The same goes if the server stops in time but the hook can't end.
+func TestStopDuringAHookThatApplies(t *testing.T) {
+	e := applying(t)
+	stop := e.started(t)
+	write(t, filepath.Join(e.calls, "broken"), "if [ -e plan-hook ]; then tofu apply -hook; fi")
+	write(t, filepath.Join(e.github.Work, "infrastructure", "plan-hook"), "")
+	hold := filepath.Join(e.calls, "hold-hook")
+	write(t, hold, "")
+	t.Setenv("GRUNTLED_SHUTDOWN_TIMEOUT", "2s")
+	stop()
+	stop = e.start(t)
+	e.push(t, "network", create)
+	eventually(t, "the hook", func() bool { return exists(filepath.Join(e.calls, "started-hook")) })
+	stop()
+	if blocks, err := block.List(e.state()); err != nil || len(blocks) == 0 {
+		t.Errorf("got blocks %v, %v", blocks, err)
+	}
+	if applies := e.of(t, "apply"); len(applies) != 1 || applies[0]["state_unsaved"] != true || applies[0]["not_planned"] != "killed_unsafely" || !e.applyAttempts(t).GaveUp {
+		t.Errorf("got applies %v and attempts %+v", applies, e.applyAttempts(t))
+	}
+	if strings.Contains(e.log.String(), "the apply was cancelled") {
+		t.Error("the log says that it was only cancelled")
+	}
+	remove(t, hold)
+}
+
+// The check mustn't sound as if something may have changed.
+func TestStopDuringThePlanOfAnApply(t *testing.T) {
+	e := applying(t)
+	stop := e.started(t)
+	remove(t, filepath.Join(e.calls, "started"))
+	hold := filepath.Join(e.calls, "hold")
+	write(t, hold, "")
+	t.Setenv("GRUNTLED_SHUTDOWN_TIMEOUT", "2s")
+	stop()
+	stop = e.start(t)
+	commit := e.push(t, "network", create)
+	eventually(t, "the plan", func() bool { return exists(filepath.Join(e.calls, "started")) })
+	stop()
+	if applies := e.of(t, "apply"); len(applies) != 1 || applies[0]["status"] != "interrupted" || applies[0]["not_planned"] != "killed_early" {
+		t.Errorf("got applies %v", applies)
+	}
+	remove(t, hold)
+	e.start(t)
+	e.waitForApplied(t, commit)
 }
 
 // The plan JSON has secrets in plain text, and the log can have the only copy of a state.
@@ -332,6 +530,23 @@ func TestStoppedApplyDoesNotCount(t *testing.T) {
 	}
 }
 
+// An apply can still succeed after the interrupt, and then nothing was cancelled.
+func TestInterruptedApplyThatSucceeds(t *testing.T) {
+	e := applying(t)
+	e.started(t)()
+	t.Setenv("GRUNTLED_SHUTDOWN_TIMEOUT", "2s")
+	interrupted := filepath.Join(e.calls, "interrupted")
+	write(t, filepath.Join(e.calls, "broken-apply"), fmt.Sprintf("trap 'touch %q' INT TERM; while ! [ -e %q ]; do sleep 0.05; done", interrupted, interrupted))
+	stop := e.start(t)
+	commit := e.push(t, "network", create)
+	eventually(t, "the apply", func() bool { return exists(filepath.Join(e.calls, "started-apply")) })
+	stop()
+	e.waitForApplied(t, commit)
+	if log := e.log.String(); !strings.Contains(log, "msg=applied commit="+commit) || strings.Contains(log, "the apply was cancelled") {
+		t.Errorf("got log\n%s", log)
+	}
+}
+
 // readOnly makes a directory read-only until the test ends or writable is called.
 func readOnly(t *testing.T, dir string) (writable func()) {
 	t.Helper()
@@ -353,7 +568,7 @@ func TestCrashThatCannotBeSaved(t *testing.T) {
 	e := applying(t)
 	write(t, filepath.Join(e.calls, "stand-in"), "")
 	lost := e.killedWhile(t, "hold-change", "started-change")
-	eventually(t, "the end of what outlived the server", func() bool { return !e.isApplying(t) })
+	e.waitForSaved(t)
 	e.notSaved(t)
 	writable := readOnly(t, e.state())
 	e.start(t)

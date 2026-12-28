@@ -213,6 +213,25 @@ func TestStopping(t *testing.T) {
 	}
 }
 
+// stoppedAfter is a context that is cancelled just after the first look at it.
+type stoppedAfter struct {
+	context.Context
+	stop func()
+}
+
+func (c stoppedAfter) Err() error {
+	defer c.stop()
+	return c.Context.Err()
+}
+
+// The stop can come at any moment, also when Run has just found out that there was none.
+func TestStopJustBeforeAnApply(t *testing.T) {
+	ctx, stop := context.WithCancel(t.Context())
+	q := queue.New(func(context.Context, queue.Item) { t.Error("the apply started") }, nil)
+	q.Add(apply("a"))
+	q.Run(stoppedAfter{ctx, stop}, t.Context())
+}
+
 // A plan that may crash the server lets every other one go first, but not a drift check.
 func TestLastPlan(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {

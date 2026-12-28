@@ -157,7 +157,7 @@ func Unended(root string) ([]*Run, error) {
 }
 
 // End records what is known about a run that never recorded an end itself. why is only for an apply. It doesn't matter if the units
-// were saved, because they say more. Nobody knows when the run ended, unless it is known to have applied everything.
+// were saved, because they say more, except that a state may be lost. Nobody knows when the run ended, unless it is known to have applied everything.
 func (r *Run) End(why result.NotPlanned) error {
 	r.record.Status = Interrupted
 	if r.record.Kind == result.KindApply {
@@ -172,6 +172,8 @@ func (r *Run) End(why result.NotPlanned) error {
 			return r.Finish(Succeeded, summary.ModTime())
 		}
 		if why == result.KilledUnsafely {
+			// The units can all look fine, for example if the run was killed after its end but before the server knew.
+			r.record.NotPlanned = why
 			r.MarkUnsaved()
 		}
 	}
@@ -354,6 +356,10 @@ func (r *Run) Summary() (result.PublicSummary, error) {
 	var summary result.PublicSummary
 	if err := json.Unmarshal(data, &summary); err != nil {
 		return summary, fmt.Errorf("summary.json of %s: %w", r.ID, err)
+	}
+	if r.record.NotPlanned == result.KilledUnsafely {
+		// The server only found this out after a crash.
+		summary.NotPlanned = result.KilledUnsafely
 	}
 	return summary, nil
 }

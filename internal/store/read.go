@@ -379,7 +379,7 @@ func (r *SavedRun) readSummary(succeeded bool) error {
 		return undecided("summary.json was written by another version of gruntled")
 	case saved.RunID != r.ID || saved.Kind != r.Kind || saved.PR != r.PR || saved.Commit != r.Commit:
 		return errors.New("summary.json belongs to another run")
-	case !slices.Equal(saved.RemovedUnits, r.RemovedUnits) || saved.NotPlanned != r.NotPlanned:
+	case !slices.Equal(saved.RemovedUnits, r.RemovedUnits) || saved.NotPlanned != r.NotPlanned && r.NotPlanned != result.KilledUnsafely:
 		return errors.New("summary.json and run.json don't agree")
 	}
 	var units []result.Unit

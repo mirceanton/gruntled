@@ -4,6 +4,8 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
+	"sync"
 	"testing"
 )
 
@@ -11,7 +13,7 @@ import (
 func journal(t *testing.T, steps ...func(j *Journal) error) (state string) {
 	t.Helper()
 	state = t.TempDir()
-	if err := StartJournal(state, "run"); err != nil {
+	if err := StartJournal(state, "run", false); err != nil {
 		t.Fatal(err)
 	}
 	for _, step := range steps {
@@ -22,8 +24,10 @@ func journal(t *testing.T, steps ...func(j *Journal) error) (state string) {
 	return state
 }
 
-func opened(unit string) func(*Journal) error {
-	return func(j *Journal) error { return j.Opened(unit) }
+const aLock, anotherLock = "2507a5a7-b038-38a1-d98d-451f58508d03", "a5ad480f-dcda-154f-6273-610f36d577a6"
+
+func holds(unit, id string) func(*Journal) error {
+	return func(j *Journal) error { return j.Locked(Lock{unit, id}) }
 }
 
 func applies(j *Journal) error { return j.Applies() }
@@ -60,11 +64,15 @@ func TestCloseJournal(t *testing.T) {
 		damage func(t *testing.T, file string)
 		run    string
 		safe   bool
-		units  []string
+		left   []Lock
 	}{
 		{name: "nothing began", safe: true},
-		{name: "one only planned", steps: []func(*Journal) error{opened("a b/dns")}, safe: true, units: []string{"a b/dns"}},
-		{name: "every state was saved", steps: []func(*Journal) error{opened("dns"), saved, saved}, safe: true, units: []string{"dns"}},
+		{name: "one waited for approval", steps: []func(*Journal) error{holds("a b/dns", aLock)}, safe: true, left: []Lock{{"a b/dns", aLock}}},
+		{name: "every state was saved", steps: []func(*Journal) error{saved, saved}, safe: true},
+		{name: "one that held a lock was saved", steps: []func(*Journal) error{
+			func(j *Journal) error { return errorsOf(j.Locked(Lock{"dns", aLock}), j.Applies(), j.Saved()) }}, safe: true},
+		{name: "one that never began is over", steps: []func(*Journal) error{func(j *Journal) error { return j.Saved() }}, safe: true},
+		{name: "hooks", damage: edit(func(text []byte) []byte { return append(text, "hidden\n"...) })},
 		{name: "one state wasn't saved", steps: []func(*Journal) error{saved, applies}},
 		{name: "another run", run: "run-2"},
 		{name: "missing", damage: func(t *testing.T, file string) {
@@ -75,6 +83,13 @@ func TestCloseJournal(t *testing.T) {
 		{name: "empty", damage: edit(func([]byte) []byte { return nil })},
 		{name: "a line that was cut", steps: []func(*Journal) error{saved}, damage: edit(func(text []byte) []byte { return append(text, "app"...) })},
 		{name: "a line that nobody knows", damage: edit(func(text []byte) []byte { return append(text, "x y\n"...) })},
+		// The volume was full for a moment, and then another unit went on.
+		{name: "a cut line and one of another unit", steps: []func(*Journal) error{saved}, damage: edit(func(text []byte) []byte {
+			return append(text[:len(text)-5], "applies ABCDEFGHIJKLMNOPQRSTUVWXYZ\n"...)
+		})},
+		{name: "a cut lock and one of another unit", steps: []func(*Journal) error{holds("dns", aLock)}, damage: edit(func(text []byte) []byte {
+			return append(text[:len(text)-5], "applies ABCDEFGHIJKLMNOPQRSTUVWXYZ\n"...)
+		})},
 		{name: "read-only", damage: func(t *testing.T, file string) {
 			if os.Getuid() == 0 {
 				t.Skip("root can write everywhere")
@@ -92,9 +107,9 @@ func TestCloseJournal(t *testing.T) {
 			if test.run == "" {
 				test.run = "run"
 			}
-			units, err := CloseJournal(state, test.run)
-			if safe := err == nil; safe != test.safe || !slices.Equal(units, test.units) {
-				t.Errorf("got units %q and error %v, want %q and no loss: %t", units, err, test.units, test.safe)
+			left, err := CloseJournal(state, test.run)
+			if safe := err == nil; safe != test.safe || !slices.Equal(left, test.left) {
+				t.Errorf("got locks %q and error %v, want %q and no loss: %t", left, err, test.left, test.safe)
 			}
 		})
 	}
@@ -107,14 +122,14 @@ func TestNothingBeginsAfterTheJournalIsClosed(t *testing.T) {
 	if _, err := CloseJournal(state, "run"); err != nil {
 		t.Fatal(err)
 	}
-	if late.Applies() == nil || late.Opened("dns") == nil {
+	if late.Applies() == nil || late.Locked(Lock{"dns", aLock}) == nil {
 		t.Error("an apply can still begin")
 	}
 	// A server that was killed right after that asks again.
 	if _, err := CloseJournal(state, "run"); err != nil {
 		t.Errorf("got error %v the second time", err)
 	}
-	if err := StartJournal(state, "next"); err != nil {
+	if err := StartJournal(state, "next", false); err != nil {
 		t.Fatal(err)
 	}
 	if late.Applies() == nil {
@@ -122,5 +137,35 @@ func TestNothingBeginsAfterTheJournalIsClosed(t *testing.T) {
 	}
 	if _, err := CloseJournal(state, "next"); err != nil {
 		t.Errorf("got error %v for the next run", err)
+	}
+}
+
+// Units are applied in parallel, by processes that know nothing of each other.
+func TestJournalOfUnitsInParallel(t *testing.T) {
+	state := journal(t)
+	var wait sync.WaitGroup
+	for i := range 50 {
+		wait.Go(func() {
+			// Every other one is still waiting for its approval at the end, and holds a lock.
+			j := OpenJournal(state, "run")
+			err := j.Locked(Lock{strconv.Itoa(i), aLock})
+			if i%2 == 0 {
+				err = errorsOf(err, j.Applies(), j.Saved())
+			}
+			if err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wait.Wait()
+	if Unsaved(state, "run") {
+		t.Error("something isn't saved")
+	}
+	if left, err := CloseJournal(state, "run"); err != nil || len(left) != 25 {
+		t.Errorf("got %d locks and error %v, want 25", len(left), err)
+	}
+	state = journal(t, saved, applies, holds("dns", anotherLock), saved)
+	if left, err := CloseJournal(state, "run"); err == nil || left != nil || !Unsaved(state, "run") {
+		t.Errorf("got %v and error %v, although one isn't saved", left, err)
 	}
 }

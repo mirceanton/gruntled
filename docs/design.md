@@ -734,14 +734,15 @@ start.
 | No infrastructure file differs | Empty. `unchanged` names the commit | Nothing |
 | Applies are blocked | `count` is one lower, `blocked` | Waits for `gruntled unblock`, then starts an attempt |
 | GitHub or the server is to blame, before the plan | `count` is one lower, `wait` | Starts an attempt after the wait |
-| The plan is done and the apply starts | `applying`, and `run` names it. `partial` is set too, until an apply succeeds | Applies. If this can't be saved, it doesn't |
+| The plan before the apply starts | `run` names the run, because a hook can apply something from now on | Plans. If this can't be saved, it doesn't |
+| The plan is done and the apply starts | `applying`. `partial` is set too, until an apply succeeds | Applies. If this can't be saved, it doesn't |
 | Every unit was applied | Empty. `commit` and `run` are the new ones | Nothing |
 | The attempt failed | Not `running`. `wait`, or `gave_up` after the last attempt | Starts an attempt after the wait, or nothing until the next push |
 | It took too long, or a state may be lost | `gave_up` | Nothing until the next push |
 | The server is stopped normally | `count` is one lower, not `running` | The next server starts an attempt |
-| The server is killed while `running` | The next server treats it as a failed attempt, or sets `gave_up` if there is a block or an `errored.tfstate` | As after a failed attempt |
-| The server is killed while `applying`, and the journal proves that every state is saved | As in the row above. `left_locks` says which locks it may have left, until an apply succeeds | As after a failed attempt |
-| The server is killed while `applying`, and anything is unclear | `gave_up` | Nothing until the next push |
+| The server is killed while `running`, before `run` is set | The next server treats it as a failed attempt, or sets `gave_up` if there is a block or an `errored.tfstate` | As after a failed attempt |
+| The server is killed once `run` is set, and the journal proves that every state is saved | As in the row above. `left_locks` has the locks that it held, until an apply succeeds | As after a failed attempt |
+| The server is killed once `run` is set, and anything is unclear | `gave_up` | Nothing until the next push |
 
 Going back to an earlier commit counts as a new push. GitHub can answer with an older commit for a while, though. That isn't one: its attempts
 don't replace those of the newest commit for good before a fetch has confirmed it. Otherwise the server would forget that it gave up a
@@ -1077,7 +1078,7 @@ infrastructure files gets no check. If every unit was applied and only the clean
 
 ### Secrets
 
-- `/secrets/terragrunt/`: one file per environment variable. Only these are passed to Terragrunt, along with `HOME`, `PATH` and fixed `TG_*` settings, which a secret can't replace. When the stand-in applies a unit, it adds `TF_INPUT=0`, which nothing can replace either, see section 9. Settings that section 5 removes are removed here too. OpenTofu gets the same, plus the marker `GRUNTLED_STAND_IN` when Terragrunt starts it. During an apply, Terragrunt gets a second copy of each, see section 5. One line end at the end of a file is ignored, and so are hidden files.
+- `/secrets/terragrunt/`: one file per environment variable. Only these are passed to Terragrunt, along with `HOME`, `PATH` and fixed `TG_*` settings, which a secret can't replace. When the stand-in applies a unit, it adds `TF_INPUT=0`, which nothing can replace either, see section 9. Settings that section 5 removes are removed here too. OpenTofu gets the same, plus the marker `GRUNTLED_STAND_IN` when Terragrunt starts it. During the server's applies, the stand-in's directory is first in the `PATH`, and `GRUNTLED_STAND_IN_DIR` names it. During an apply, Terragrunt gets a second copy of each, see section 5. One line end at the end of a file is ignored, and so are hidden files.
 - `/secrets/app/private-key.pem`: the GitHub App key. It is never placed in a child environment.
 - Files are re-read before every run. `cloud-terraform` replaces the TrueNAS and MikroTik state keys every 7 days, so a value read once at startup would stop working.
 - Mount the whole directory, not single files. Kubernetes `subPath` mounts and Docker single-file mounts can keep showing the old file after a secret is replaced.
@@ -1113,7 +1114,7 @@ operator has to look at the result first. A commit that only came while applies 
 
 After a restart, an attempt that never ended counts. It is repeated only if it is certain that no state was lost, see "Crash recovery". A
 missing block doesn't prove that, because the operator can have run `gruntled unblock` before the server started again. So
-`last-applied.json` says that the apply starts before it does, `gruntled unblock` changes neither that nor the journal, and the server reads
+`last-applied.json` names the run before that can change anything, `gruntled unblock` changes neither that nor the journal, and the server reads
 both before it asks GitHub for anything. If the server is stopped normally and has to interrupt an apply, as described in "Shutdown", the
 attempt doesn't count.
 
@@ -1165,7 +1166,8 @@ This leaves some gaps:
 - Applies only see each other's blocks and locked files if they share the state directory or the checkout. OpenTofu's lock says nothing about how the
   last apply ended. So a laptop and the server don't stop each other after a failure that still released the lock.
 - An apply that a hook runs may have a saved plan or its own arguments, so it is checked and recorded before it starts, not after it
-  has the lock. One that a hook runs during a plan, or without the stand-in, has no record. Only its `errored.tfstate` blocks.
+  has the lock. One that a hook runs during a plan, or without the stand-in, has no record. Only its `errored.tfstate` blocks, and on the
+  server the journal, see "Crash recovery".
 
 **Space.** OpenTofu may fail to write `errored.tfstate` for the same reason as the state. So 8 MiB are reserved for `.stderr`, where it prints the state, before
 it starts, and 1 MiB for `.stdout`, where the file system can do that, and the record already exists. No apply starts with less than 16 MiB left in the
@@ -1250,8 +1252,8 @@ log says that this happened, and has what OpenTofu printed.
 
 Two things aren't covered:
 
-- OpenTofu that a hook runs itself. It isn't the stand-in, so `gruntled` doesn't wait for it before it stops Terragrunt, and
-  it can be killed before it has saved its state.
+- OpenTofu that a hook runs itself during a plan, or without the stand-in. `gruntled` doesn't wait for it before it stops Terragrunt, and
+  it can be killed before it has saved its state. Only the server's applies put the stand-in on the `PATH`, see "Crash recovery".
 - Processes that a provisioner leaves in the background. They are killed when OpenTofu ends.
 
 More signals to `gruntled` change nothing. A plan changes nothing, so it is killed 5 seconds after an interrupt.
@@ -1264,33 +1266,56 @@ On startup, any `run.json` still marked `running` becomes `interrupted`. For an 
 
 1. If there is a block, or the work directory contains `errored.tfstate`, applies are blocked, so alert and stop here. The server
    can't clear a block itself: after a crash during an apply, nobody knows what OpenTofu saved.
-2. Otherwise, look for leftover locks before each unit's next apply. Clear a lock only if its recorded owner matches this app's previous run.
-3. If a lock belongs to anyone else, leave it. The apply waits for it as usual and then fails, and the log says why.
+2. Otherwise, clear leftover locks before each unit's next apply, but only those that this app's killed run is proven to have held.
+3. Leave any other lock. The apply waits for it as usual and then fails, and the log says why.
 4. Apply current `main`. The commit whose apply was killed is only applied again if it is certain that no state was lost.
 
 **The journal** gives that certainty. Something that is missing, such as a block, can't: `gruntled unblock`, a manual cleanup and a full volume all
 look like that too. So the server's applies write `apply-journal` in the state directory, and nothing starts if that fails:
 
-- The server replaces it by an empty one for the run before `last-applied.json` says `applying`.
-- The stand-in adds that a unit is opened before OpenTofu can lock its state, that an apply begins before it approves it, and that this
-  apply saved its state once its record is deleted. Each line is flushed to disk before the next step.
-- An OpenTofu command of a hook that goes through the stand-in and can change a state counts as an apply that never saves.
+- The server replaces it by an empty one for the run, and then names the run in `last-applied.json`. Both happen before Terragrunt plans,
+  because a hook can apply something during the plan already.
+- The stand-in adds three things about an apply: the lock that it is known to hold, that it begins, before the stand-in approves it, and that its
+  state is saved, once its record is deleted. Each line is flushed to disk before the next step.
 - The next server closes it, after which nothing that outlived the last one can begin an apply. No state was lost only if the journal
   is complete, belongs to the run in `last-applied.json`, and each apply that began has saved its state, and if there is neither a block nor
   an `errored.tfstate`. Damage or a missing line can only take proof away.
 
-OpenTofu that a hook runs itself, without the stand-in, isn't in the journal. Only an `errored.tfstate` shows that it lost a state.
+**Hooks and the journal.** During the server's applies and the plans before them, the stand-in comes first in Terragrunt's `PATH`, as `tofu`, and as
+`terraform` if there is a real one. So a hook or a script that runs either of them is recorded too. The stand-in counts every command as an apply
+unless it is known to change no state, and `init` with `-migrate-state` or `-force-copy` counts as well. Outside of a unit's apply, the
+state is only known to be saved if the command succeeds.
 
-**Leftover locks.** Before OpenTofu starts for a unit that the killed run had opened, the stand-in asks who holds the lock, with a
-`tofu force-unlock` for an ID that no lock has. It clears the lock by its exact ID if the owner is the run's `lock_identity`, the operation is an
-apply, and it was created between the start of that run and the start of the next server. This works for `s3` with a lock only. On other
-backends, the lock stays, and so it does if a state may be lost, because then the operator has to look first. The run's private log names each lock that was cleared.
+A script can still get round this with an absolute path or a `PATH` of its own. So before anything runs, the server searches every file in the checkout
+except Markdown for `before_hook`, `after_hook`, `error_hook` and `run_cmd`. If it finds one, the journal says `hidden` and never proves
+anything, so a commit whose apply was killed isn't applied again. The same goes for a file that can't be read, a link that leads out of
+the checkout, a stack whose units may not be in the repo, and JSON that writes letters as escapes. It doesn't ask Terragrunt, because that
+would run some of these commands. A word that is only in a comment counts too, because the mistake is harmless.
 
-**What the run and its check say.** `not_planned` in `run.json` holds what is known about an apply without an end:
+What an external data source or a provider runs with an absolute path isn't found, nor what the operator's `TG_*` settings run.
+
+If the server stops in time but has to kill something that the journal says was changing a state, a block is added, because nothing else would say so.
+
+**Leftover locks.** The owner of a lock proves nothing: whoever runs OpenTofu in the same container has the same `user@host`, and OpenTofu can wait for
+their lock when it is killed. So a lock is only cleared if the killed apply is known to have held this very one. OpenTofu asks for approval only
+while it holds the lock, but doesn't say its ID. So at that point, the stand-in finds it out with a `tofu force-unlock` for an ID that no lock has, which
+fails and names the lock. If the owner is the run's `lock_identity`, the operation is an apply and it was created after this OpenTofu
+started, the ID goes into the journal before the approval.
+
+The next server takes over the IDs of applies that hadn't saved their state yet. If no state was lost, those had not been approved. Before OpenTofu
+starts for such a unit, the stand-in runs `tofu force-unlock` with exactly that ID, which does nothing if someone else has the lock by now. The
+run's private log names each lock that was cleared. This leaves some locks behind, and then the apply fails and the log says so:
+
+- One from before the question, while OpenTofu was still planning. Nobody can prove whose it is.
+- Any on a backend other than `s3` with `use_lockfile`, or with a `dynamodb_table` too, or if the storage doesn't say within 30 seconds who holds it.
+- One of an apply that may have lost its state, because the operator has to look first.
+
+**What the run and its check say.** `not_planned` in `run.json` holds what is known about an apply that was interrupted. If its units were saved,
+they say more, and only `killed_unsafely` replaces what the check says about them:
 
 | Value | Meaning | Check |
 |---|---|---|
-| `killed_early` | Nothing was applied yet | `failure`, "Interrupted" |
+| `killed_early` | No unit was being applied yet. An apply that is stopped then says so too | `failure`, "Interrupted" |
 | `killed_safely` | Something may have been applied, and every state is saved | `failure`, "Interrupted" |
 | `killed_unsafely` | A state may not be saved | `failure`, "Interrupted, and a state may not be saved" |
 | `killed_late` | Every unit was applied, but the end couldn't be saved | `success`, "Applied to every unit" |

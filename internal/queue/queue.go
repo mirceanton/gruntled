@@ -130,11 +130,11 @@ func (q *Queue) Run(ctx, applies context.Context) {
 	}
 }
 
-// start takes the next item out of the queue, if there is one.
+// start takes the next item out of the queue, if there is one. Nothing starts after ctx was cancelled.
 func (q *Queue) start(ctx, applies context.Context) (Item, context.Context, bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if len(q.waiting) == 0 {
+	if ctx.Err() != nil || len(q.waiting) == 0 {
 		return Item{}, nil, false
 	}
 	next := 0

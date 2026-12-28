@@ -279,6 +279,20 @@ func TestEndOfKilledRuns(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// Everything was applied and saved, but then it turned out that a state may be lost.
+	unsafe := start(result.KindApply, &PullRequest{Head: head})
+	if err := unsafe.SaveResults(nil, result.Summarise(unsafe.ID, result.KindApply, 0, head[:7], terragrunt.Versions{}, units)); err != nil {
+		t.Fatal(err)
+	}
+	if err := unsafe.End(result.KilledUnsafely); err != nil {
+		t.Fatal(err)
+	}
+	if summary, err := unsafe.Summary(); err != nil || summary.NotPlanned != result.KilledUnsafely || len(summary.Units) != 1 {
+		t.Errorf("got summary %+v and error %v", summary, err)
+	}
+	if saved := readSaved(t, root, unsafe.ID); saved.Outcome() != WasInterrupted || saved.NotPlanned != result.KilledUnsafely || !saved.unsaved || len(saved.Units) != 1 {
+		t.Errorf("got %+v", saved)
+	}
 	for _, why := range result.ApplyEnds {
 		run := start(result.KindApply, &PullRequest{Head: head})
 		if err := run.End(why); err != nil {

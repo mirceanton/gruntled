@@ -58,8 +58,9 @@ type applyAttempts struct {
 	// count, unless it had started to plan.
 	Count   int  `json:"count"`
 	Running bool `json:"running,omitempty"`
-	// Applying means that something may have been applied since the attempt began, and Run is the one that did. gruntled unblock
-	// changes neither. So if the server is killed, the next one knows that a state may be lost, even if there is no block any more.
+	// Run is the run of this attempt, once it can have changed something: a hook can do that during the plan already. Applying means that
+	// the apply itself may have started. gruntled unblock changes neither. So if the server is killed, the next one knows that a state may
+	// be lost, even if there is no block any more.
 	Applying bool   `json:"applying,omitempty"`
 	Run      string `json:"run,omitempty"`
 	// GaveUp means that this commit isn't applied again. Only another one is.
@@ -101,8 +102,8 @@ type applies struct {
 	unread error
 	// unsaved means that the file lacks something that is in saved.
 	unsaved bool
-	// runs are applies of which something couldn't be saved.
-	runs []*store.Run
+	// unfinished are applies of which something couldn't be saved.
+	unfinished []*store.Run
 }
 
 func newApplies(stateDir string, retry run.Retry, shortest time.Duration) *applies {
@@ -312,10 +313,15 @@ func (a *applies) begin(head string) (number int, err error) {
 	return number, err
 }
 
-// started records that something may be applied from now on by a run. After an error, nothing may be.
-func (a *applies) started(head, id string) error {
+// runs records that a run may change something from now on. After an error, it must not.
+func (a *applies) runs(head, id string) error {
+	return a.updateAttempts(head, func(_ *applied, attempts *applyAttempts) { attempts.Run = id })
+}
+
+// started records that something may be applied from now on. After an error, nothing may be.
+func (a *applies) started(head string) error {
 	return a.updateAttempts(head, func(known *applied, attempts *applyAttempts) {
-		attempts.Applying, attempts.Run = true, id
+		attempts.Applying = true
 		// What a drift check would find now says nothing about the commit that was applied last.
 		known.Partial, known.Drift = true, firstDriftCheck{}
 	})
@@ -366,7 +372,7 @@ func (a *applies) succeed(head, id string) error {
 func (a *applies) keep(run *store.Run) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.runs = append(a.runs, run)
+	a.unfinished = append(a.unfinished, run)
 }
 
 // saveRest tries again to save whatever couldn't be saved. stateErr is about what a restart would forget, and runErr about the
@@ -377,7 +383,7 @@ func (a *applies) saveRest() (stateErr, runErr error) {
 	if a.unsaved {
 		stateErr = a.save()
 	}
-	a.runs = slices.DeleteFunc(a.runs, func(run *store.Run) bool {
+	a.unfinished = slices.DeleteFunc(a.unfinished, func(run *store.Run) bool {
 		err := run.SaveRest()
 		runErr = errors.Join(runErr, err)
 		return err == nil

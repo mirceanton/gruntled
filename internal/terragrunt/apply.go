@@ -75,6 +75,8 @@ type Blocks struct {
 	State, RunID string
 	// Journal means that block.StartJournal was called for the run, so the stand-in also records what it applies there.
 	Journal bool
+	// Identity is what LockIdentity returns for the run.
+	Identity string
 	// Left holds the locks that earlier runs may have left, and that the stand-in can clear.
 	Left []LeftLocks
 }
@@ -147,6 +149,11 @@ func ApplyAll(ctx context.Context, dir string, env []string, scratch string, blo
 	// Without this, Terragrunt reads the outputs of some dependencies in a way that terragrunt render can't, which checkMocks
 	// uses. It would also fill in the mocks of a stack's units one by one, which render doesn't show.
 	cmd.Env = append(withoutSettings(cmd.Env, applySettings), "TG_NO_DEPENDENCY_FETCH_OUTPUT_FROM_STATE=true")
+	if blocks.Journal {
+		if cmd.Env, err = putStandInFirst(cmd.Env, tofu); err != nil {
+			return Applied{}, errors.Join(private(ErrStandIn, err), removeDownloads())
+		}
+	}
 	cmd.Env = handOver(cmd.Env)
 	cmd.Stdout, cmd.Stderr = log, log
 	if err := private(errScratch, saveApplyContext(scratch, dir, downloads, blocks, cmd)); err != nil {

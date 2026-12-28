@@ -5,8 +5,14 @@ case $1 in
   --version) echo "OpenTofu v1.13.2" ;;
   show) echo "FAKE-SENSITIVE-MARKER-DO-NOT-PUBLISH" ;;
   apply)
+    if [ "$2" = -hook ]; then
+      # A hook of a test runs this.
+      touch "@CALLS@/started-hook"
+      while [ -e "@CALLS@/hold-hook" ]; do sleep 0.05; done
+      exit
+    fi
     # A test can keep it from asking, and from ending after the answer.
-    touch "@CALLS@/started-tofu"
+    echo $PPID >"@CALLS@/started-tofu"
     while [ -e "@CALLS@/hold-tofu" ]; do sleep 0.05; done
     echo "Only 'yes' will be accepted to approve."
     echo "Enter a value:"

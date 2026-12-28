@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/mirceanton/gruntled/internal/block"
@@ -12,7 +13,7 @@ import (
 
 // The stand-in for OpenTofu is this test's own binary under another name.
 func TestMain(m *testing.M) {
-	if filepath.Base(os.Args[0]) == StandInName {
+	if IsStandIn(os.Args) {
 		fmt.Fprintln(os.Stderr, StandIn(os.Args))
 		os.Exit(1)
 	}
@@ -20,30 +21,54 @@ func TestMain(m *testing.M) {
 }
 
 // Whatever kills the stand-in, the journal must say that something may be lost from the moment OpenTofu may change something until its
-// state is saved, and at no other time.
+// state is saved, and at no other time. It must also know the lock that OpenTofu then leaves, but only if it is certain whose it is.
 func TestStandInKeepsTheJournal(t *testing.T) {
 	const asks = "echo \"Only 'yes' will be accepted to approve.\"; echo 'Enter a value:'; read -r answer; [ \"$answer\" = yes ] || exit 1; "
+	const killed = "kill -9 $PPID; sleep 0.2; "
+	const hook = "apply -auto-approve"
 	for _, test := range []struct {
 		name string
-		// apply is what OpenTofu does.
-		apply string
+		// tofu is what OpenTofu does.
+		tofu string
 		// args replaces the arguments of a unit's apply.
-		args []string
+		args string
+		// onPath runs it like a script does, and planning does that during the plan.
+		onPath, planning bool
+		env              string
+		// lock is what is known about the state's lock while OpenTofu waits for approval.
+		lock string
 		safe bool
+		left bool
 	}{
-		{name: "a unit that is applied", apply: asks, safe: true},
-		{name: "a unit that fails", apply: asks + "exit 1", safe: true},
+		{name: "a unit that is applied", tofu: asks, lock: aboutLock, safe: true},
+		{name: "a unit that fails", tofu: asks + "exit 1", lock: aboutLock, safe: true},
 		{name: "a unit without changes", safe: true},
-		{name: "a unit whose state isn't saved", apply: asks + "echo 'Error: Failed to save state' >&2; exit 1"},
-		{name: "OpenTofu is killed", apply: asks + "kill -9 $$"},
-		{name: "the stand-in is killed", apply: asks + "kill -9 $PPID; sleep 0.2"},
-		{name: "the stand-in is killed before it answers", apply: "kill -9 $PPID; sleep 0.2", safe: true},
-		{name: "an apply of a hook", args: []string{"apply", "-auto-approve"}, safe: true},
-		{name: "an apply of a hook is killed", apply: "kill -9 $PPID", args: []string{"apply", "-auto-approve"}},
-		{name: "an import", args: []string{"import", "a.b", "c"}},
-		{name: "a changed state", args: []string{"-chdir=.", "state", "rm", "a.b"}},
-		{name: "a state that is only read", args: []string{"state", "pull"}, safe: true},
-		{name: "an output", args: []string{"output", "-json"}, safe: true},
+		{name: "a unit whose state isn't saved", tofu: asks + "echo 'Error: Failed to save state' >&2; exit 1"},
+		{name: "OpenTofu is killed", tofu: asks + "kill -9 $$"},
+		{name: "the stand-in is killed", tofu: asks + killed},
+		// OpenTofu has no lock before the question. Someone else can have it.
+		{name: "the stand-in is killed before the question", tofu: killed, lock: aboutLock, safe: true},
+		{name: "the stand-in is killed before it answers", tofu: strings.Replace(asks, "read", "while ! grep -q locked \"$JOURNAL\"; do sleep 0.01; done; "+killed+"read", 1), lock: aboutLock, safe: true, left: true},
+		{name: "a script during the plan", args: hook, onPath: true, planning: true, safe: true},
+		{name: "a script is killed during the plan", tofu: killed, args: hook, onPath: true, planning: true},
+		{name: "a script that fails during the plan", tofu: "exit 1", args: hook, onPath: true, planning: true},
+		{name: "a script is killed during the apply", tofu: killed, args: hook, onPath: true},
+		{name: "an apply inside of another", args: hook, onPath: true, env: standInMarker + "=1", safe: true},
+		{name: "an apply inside of another is killed", tofu: killed, args: hook, onPath: true, env: standInMarker + "=1"},
+		{name: "an apply of a hook", args: hook, safe: true},
+		{name: "an apply of a hook is killed", tofu: killed, args: hook},
+		{name: "an import", tofu: killed, args: "import a.b c"},
+		{name: "a changed state", tofu: killed, args: "-chdir=. state rm a.b"},
+		{name: "a moved state", tofu: killed, args: "init -migrate-state"},
+		{name: "a state moved by a variable", tofu: killed, args: "init", env: "TF_CLI_ARGS_init=-force-copy"},
+		{name: "a deleted workspace", tofu: killed, args: "workspace delete old"},
+		{name: "a new workspace", tofu: killed, args: "workspace new new"},
+		{name: "a test", tofu: killed, args: "test"},
+		{name: "a command that doesn't exist yet", tofu: killed, args: "refactor"},
+		{name: "a normal init", tofu: "exit 1", args: "init -input=false", safe: true},
+		{name: "a selected workspace", tofu: "exit 1", args: "workspace select old", safe: true},
+		{name: "a state that is only read", tofu: "exit 1", args: "state pull", safe: true},
+		{name: "an output", tofu: "exit 1", args: "output -json", safe: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -55,21 +80,25 @@ func TestStandInKeepsTheJournal(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			for file, text := range map[string]string{
-				filepath.Join(bin, "tofu"):                            "#!/bin/sh\n[ \"$1\" = apply ] || exit 0\n" + test.apply,
+			files := map[string]string{
+				filepath.Join(bin, "tofu"): "#!/bin/sh\n[ \"$1\" != force-unlock ] || { cat '" + dir + "/lock' >&2; exit 1; }\n" +
+					"JOURNAL='" + filepath.Join(state, "apply-journal") + "'\n" + test.tofu,
 				filepath.Join(bin, "terragrunt"):                      "#!/bin/sh\nwhile [ \"$1\" != --out ]; do shift; done\necho '{}' >\"$2\"\n",
 				filepath.Join(cwd, ".terraform", "terraform.tfstate"): `{"backend": {"type": "s3", "config": {"use_lockfile": true}}}`,
-				filepath.Join(scratch, runningFile):                   "",
-				filepath.Join(scratch, permitFile):                    "",
-			} {
+				filepath.Join(dir, "lock"):                            strings.Replace(test.lock, "2026-12-27", "2126-12-27", 1),
+			}
+			if !test.planning {
+				files[filepath.Join(scratch, runningFile)], files[filepath.Join(scratch, permitFile)] = "", ""
+			}
+			for file, text := range files {
 				if err := os.WriteFile(file, []byte(text), 0o700); err != nil {
 					t.Fatal(err)
 				}
 			}
 			t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
 			t.Setenv("TF_DATA_DIR", "")
-			blocks := Blocks{State: state, RunID: "run", Journal: true}
-			if err := block.StartJournal(state, "run"); err != nil {
+			blocks := Blocks{State: state, RunID: "run", Journal: true, Identity: "root@runner"}
+			if err := block.StartJournal(state, "run", false); err != nil {
 				t.Fatal(err)
 			}
 			if err := saveApplyContext(scratch, filepath.Dir(cwd), "", blocks, exec.Command("terragrunt")); err != nil {
@@ -79,18 +108,60 @@ func TestStandInKeepsTheJournal(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			args, unit := test.args, false
-			if args == nil {
-				args, unit = []string{"apply", "-auto-approve", plan}, true
+			env, err := putStandInFirst(os.Environ(), tofu)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if test.left {
+				// The stand-in waits for this before it answers.
+				other, err := block.Prepare(state, block.Block{RunID: "other", Unit: "dns", Dir: dir})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = other.Finish(true, false) }()
+				if err := other.Start(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			args := []string{"apply", "-auto-approve", plan}
+			if test.args != "" {
+				args = strings.Fields(test.args)
 			}
 			cmd := exec.Command(tofu, args...)
+			if test.onPath {
+				cmd.Args[0] = "tofu"
+			}
 			cmd.Dir = cwd
-			cmd.Env = handOver(os.Environ())
+			cmd.Env = append(handOver(env), test.env)
 			output, _ := cmd.CombinedOutput()
-			units, err := block.CloseJournal(state, "run")
-			if (err == nil) != test.safe || test.safe && unit != (len(units) == 1 && units[0] == "dns") {
-				t.Errorf("got units %q and error %v, want no loss: %t. It printed:\n%s", units, err, test.safe, output)
+			left, err := block.CloseJournal(state, "run")
+			if (err == nil) != test.safe || test.left != (len(left) == 1 && left[0] == block.Lock{Unit: "dns", ID: aLock}) || !test.left && len(left) > 0 {
+				t.Errorf("got locks %q and error %v, want no loss: %t, and a lock: %t. It printed:\n%s", left, err, test.safe, test.left, output)
 			}
 		})
+	}
+}
+
+// Scripts can call OpenTofu by its old name too, but only where that exists.
+func TestStandInUnderTheOldName(t *testing.T) {
+	for _, exists := range []bool{true, false} {
+		dir := t.TempDir()
+		tofu, err := createStandIn(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if exists {
+			if err := os.WriteFile(filepath.Join(dir, otherName), []byte("#!/bin/sh\n"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		env, err := putStandInFirst([]string{"PATH=" + dir}, tofu)
+		if err != nil {
+			t.Fatal(err)
+		}
+		found, err := lookPath(otherName, getenv(env, "PATH"), "")
+		if exists && found != filepath.Join(filepath.Dir(tofu), otherName) || !exists && err == nil {
+			t.Errorf("with a real one: %t, got %q and error %v", exists, found, err)
+		}
 	}
 }

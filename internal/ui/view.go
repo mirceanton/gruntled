@@ -200,7 +200,7 @@ var notPlanned = map[result.NotPlanned]struct{ title, attention, text string }{
 		"A hook in this plan may have applied something without saving its state. Applies are blocked, and this commit isn’t planned again. The log says more."},
 	result.GaveUp: {"Gave up", "couldn’t be planned", fmt.Sprintf(
 		"gruntled gave up after %d attempts. A new commit is tried again. The log and the earlier runs may say why.", result.MaxAttempts)},
-	result.KilledEarly: {"Interrupted", "was interrupted", "gruntled was killed before it applied anything."},
+	result.KilledEarly: {"Interrupted", "was interrupted", "gruntled was stopped before it started to apply any unit."},
 	result.KilledSafely: {"Interrupted", "was interrupted",
 		"gruntled was killed during the apply, so some units may not be applied. Every state is saved."},
 	result.KilledUnsafely: {"State may not be saved", "may have left an unsaved state",

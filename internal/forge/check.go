@@ -52,7 +52,7 @@ var whyUnplanned = map[result.NotPlanned]unplanned{
 	},
 	result.KilledEarly: {
 		conclusion: "failure", title: "Interrupted", hasRun: true,
-		text: "gruntled was killed before it applied anything. This commit is applied again, unless this was the last attempt or there is a newer commit.",
+		text: "gruntled was stopped before it started to apply any unit. This commit is applied again, unless this was the last attempt or there is a newer commit.",
 	},
 	result.KilledSafely: {
 		conclusion: "failure", title: "Interrupted", hasRun: true,

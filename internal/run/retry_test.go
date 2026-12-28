@@ -706,3 +706,10 @@ func TestNothingIsAppliedIfThatCannotBeRecorded(t *testing.T) {
 		t.Errorf("got error %v after %d applies", err, p.applies(t))
 	}
 }
+
+// Without the directory, nobody knows what was in it.
+func TestRiskOfAMissingDirectory(t *testing.T) {
+	if risk, err := FindRisk(t.TempDir(), filepath.Join(t.TempDir(), "gone")); err == nil {
+		t.Errorf("got %+v without an error", risk)
+	}
+}

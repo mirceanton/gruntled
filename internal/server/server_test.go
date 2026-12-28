@@ -79,7 +79,7 @@ func TestPullRequestsAreSaved(t *testing.T) {
 
 // The stand-in for Terragrunt runs this test in place of OpenTofu, like Terragrunt runs gruntled.
 func TestMain(m *testing.M) {
-	if filepath.Base(os.Args[0]) == terragrunt.StandInName {
+	if terragrunt.IsStandIn(os.Args) {
 		fmt.Fprintln(os.Stderr, terragrunt.StandIn(os.Args))
 		os.Exit(1)
 	}

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -74,20 +75,18 @@ func (s *server) blockedApplies() *store.Blocked {
 // if the journal of that apply says so and nothing else says the opposite. The operator can have run gruntled unblock before this server
 // started, so a missing block proves nothing. This can take long.
 func (s *server) examineCrash(attempts applyAttempts) crash {
-	found := crash{attempts: attempts}
-	var units []string
-	if attempts.Applying {
+	found := crash{attempts: attempts, lost: attempts.Applying && attempts.Run == ""}
+	var locks []block.Lock
+	if attempts.Run != "" {
 		var err error
 		// This also keeps anything that has outlived the server from applying something from now on.
-		units, err = block.CloseJournal(s.config.stateDir, attempts.Run)
-		found.lost = err != nil || attempts.Run == ""
+		locks, err = block.CloseJournal(s.config.stateDir, attempts.Run)
+		found.lost = err != nil
 	}
 	risk, err := run.FindRisk(s.config.stateDir, s.config.workDir)
 	found.lost = found.lost || err != nil || risk.Any()
-	i := slices.IndexFunc(s.unended, func(u unendedRun) bool { return u.run.ID == attempts.Run })
-	if !found.lost && len(units) > 0 && i >= 0 {
-		killed := s.unended[i].run
-		found.left = &terragrunt.LeftLocks{RunID: killed.ID, Identity: killed.LockIdentity(), From: killed.StartedAt(), Until: s.started, Units: units}
+	if !found.lost && len(locks) > 0 {
+		found.left = &terragrunt.LeftLocks{RunID: attempts.Run, Locks: locks}
 	}
 	return found
 }
@@ -132,14 +131,16 @@ func (s *server) whyUnended(apply *store.Run, crashed *crash) result.NotPlanned 
 		switch {
 		case crashed.lost:
 			return result.KilledUnsafely
-		case crashed.attempts.Run == apply.ID:
+		case crashed.attempts.Run == apply.ID && crashed.attempts.Applying:
 			return result.KilledSafely
+		case crashed.attempts.Run == apply.ID:
+			return result.KilledEarly
 		}
 	}
 	if apply.LockIdentity() == "" {
 		return result.KilledEarly
 	}
-	// Its end couldn't be saved. A missing block proves nothing here either.
+	// Its end couldn't be saved, or this server applies nothing. A missing block proves nothing here either.
 	if _, err := block.CloseJournal(s.config.stateDir, apply.ID); err != nil {
 		return result.KilledUnsafely
 	}
@@ -294,7 +295,7 @@ func (s *server) applyCommit(ctx context.Context, item queue.Item) {
 	_, wanted, _ := s.applies.next(s.config.comparison(), false)
 	s.backlog.end(toApply(head), !wanted)
 	switch {
-	case ctx.Err() != nil:
+	case ctx.Err() != nil && err != nil && !errors.Is(err, run.ErrBlocked):
 		s.log.Info("the apply was cancelled", "commit", head)
 		return
 	case err != nil:
@@ -369,12 +370,18 @@ func (s *server) apply(ctx context.Context, head string) (id string, err error) 
 	}
 
 	s.log.Info("applying", "commit", head, "attempt", number)
+	config.Runs = func() error {
+		if err := s.applies.runs(head, id); err != nil {
+			return reason.Wrap("GRUNTLED_STATE_DIR can't be written to, so nothing was applied", err)
+		}
+		return nil
+	}
 	config.Applying = func() error {
 		// The plan can have used up what there was before it.
 		if err := s.spaceForApply(limited); err != nil {
 			return fmt.Errorf("%w: %w", errNoSpace, err)
 		}
-		if err := s.applies.started(head, id); err != nil {
+		if err := s.applies.started(head); err != nil {
 			return reason.Wrap("GRUNTLED_STATE_DIR can't be written to, so nothing was applied", err)
 		}
 		return nil
@@ -411,7 +418,7 @@ func (s *server) apply(ctx context.Context, head string) (id string, err error) 
 		s.remembered(s.applies.succeed(head, id))
 		return id, nil
 	case ctx.Err() != nil:
-		return id, err
+		return id, cmp.Or(err, ctx.Err())
 	case errors.Is(err, errNoSpace):
 		return postpone(err)
 	case err == nil && outcome.NoSpace:
@@ -433,12 +440,12 @@ func (s *server) apply(ctx context.Context, head string) (id string, err error) 
 	case err != nil:
 		why = "the apply failed"
 	case outcome.Locked():
-		why = "someone else has locked the state of a unit, and the run's page says who. gruntled only clears locks that its own applies left"
+		why = "the state of a unit is locked, and the run's page says by whom. gruntled clears only locks that its own applies certainly left"
 	}
 	return id, reason.Wrap(why+". "+next, errors.Join(errors.New("see run "+id), err))
 }
 
-// plentyForApply is how much space applies should have. Terragrunt applies many units at once, and block reserves 8 MiB for each.
+// plentyForApply is how much space applies should have. Terragrunt applies many units at once, and block reserves 9 MiB for each.
 const plentyForApply = 256 << 20
 
 // spaceForApply returns an error if there is too little space to apply anything. If space is short, it deletes the clone first, which

@@ -153,9 +153,6 @@ func FindRisk(state, dir string) (Risk, error) {
 		risk.Running = risk.Running || b.Running
 		risk.Blocked = risk.Blocked || !b.Running
 	}
-	if _, err := os.Stat(dir); errors.Is(err, fs.ErrNotExist) {
-		return risk, nil
-	}
 	files, err := terragrunt.UnsavedState(dir)
 	risk.File = len(files) > 0
 	return risk, err

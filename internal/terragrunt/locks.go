@@ -2,88 +2,104 @@ package terragrunt
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"regexp"
-	"slices"
 	"time"
+
+	"github.com/mirceanton/gruntled/internal/block"
 )
 
-// LeftLocks says which locks an apply that was killed can have left behind. It is private.
+// LeftLocks are the locks that an apply left behind when it was killed. It is private.
 type LeftLocks struct {
-	RunID string `json:"run_id"`
-	// Identity is what LockIdentity returned for the run.
-	Identity string `json:"lock_identity"`
-	// From is when the run started, and Until when it was certainly gone.
-	From  time.Time `json:"from"`
-	Until time.Time `json:"until"`
-	// Units holds the paths of the units whose apply had started.
-	Units []string `json:"units"`
+	RunID string       `json:"run_id"`
+	Locks []block.Lock `json:"locks"`
 }
 
 // askingID is the ID of no lock. OpenTofu refuses to remove a lock with another ID, and then says who holds it. It has no command that
 // only asks.
 const askingID = "gruntled-asks"
 
+// lockQuestionLimit is how long the storage may take to say who holds a lock. Meanwhile, OpenTofu waits for approval.
+const lockQuestionLimit = 30 * time.Second
+
 var (
-	lockID        = regexp.MustCompile(`(?m)^[^\w\n]*ID:[ \t]+([0-9A-Za-z][0-9A-Za-z-]*)[ \t]*$`)
+	lockIDField   = regexp.MustCompile(`(?m)^[^\w\n]*ID:[ \t]+(\S+)[ \t]*$`)
 	lockOperation = regexp.MustCompile(`(?m)^[^\w\n]*Operation:[ \t]+(\S+)[ \t]*$`)
 	lockCreated   = regexp.MustCompile(`(?m)^[^\w\n]*Created:[ \t]+(\S.*?)[ \t]*$`)
 )
 
-// leftLock returns the ID of the lock that text is about, and the run that left it. The ID is empty unless it is certain that one of
-// these runs did.
-func leftLock(text, unit string, left []LeftLocks) (id, runID string) {
+// heldLock returns the ID of the lock that text is about, or nothing if that can't be the one of an apply that started at a time and has
+// an identity.
+func heldLock(text, identity string, started time.Time) string {
 	var fields []string
-	for _, field := range []*regexp.Regexp{lockID, lockOwner, lockOperation, lockCreated} {
+	for _, field := range []*regexp.Regexp{lockIDField, lockOwner, lockOperation, lockCreated} {
 		found := field.FindAllStringSubmatch(text, -1)
 		if len(found) != 1 {
-			return "", ""
+			return ""
 		}
 		fields = append(fields, found[0][1])
 	}
 	created, err := time.Parse("2006-01-02 15:04:05.999999999 -0700 MST", fields[3])
-	if err != nil || fields[2] != "OperationTypeApply" {
-		return "", ""
+	if err != nil || created.Before(started) || identity == "" || fields[1] != identity || fields[2] != "OperationTypeApply" {
+		return ""
 	}
-	for _, run := range left {
-		if run.Identity != "" && run.Identity == fields[1] && slices.Contains(run.Units, unit) && !created.Before(run.From) && created.Before(run.Until) {
-			return fields[0], run.RunID
-		}
-	}
-	return "", ""
+	return fields[0]
 }
 
-// clearLeftLock removes the lock of a unit's state if an apply that was killed left it there. Any other lock stays, and then the apply
-// waits for it as usual. It runs in the directory that OpenTofu runs in.
-func clearLeftLock(ctx context.Context, tofu, unit string, left []LeftLocks, log io.Writer) {
-	if !slices.ContainsFunc(left, func(run LeftLocks) bool { return slices.Contains(run.Units, unit) }) {
-		return
+// ownLock returns the ID of the lock that OpenTofu holds, or nothing if it can't tell. Call it only while OpenTofu, which has started at
+// a time, waits for approval. It asks for that only while it has the lock, and nobody else can have it then. At any other time, the lock
+// could be of someone else in the same container, who has the same identity.
+func ownLock(ctx context.Context, tofu, identity string, started time.Time) string {
+	if !asksAboutLocks() {
+		return ""
 	}
+	ctx, cancel := context.WithTimeout(ctx, lockQuestionLimit)
+	defer cancel()
+	// It always fails.
+	text, _ := unlock(ctx, tofu, askingID)
+	return heldLock(string(text), identity, started)
+}
+
+// clearLeftLocks removes the locks of a unit's state that an apply left behind. Any other lock stays, because it has another ID, and then
+// the apply waits for it as usual. It runs in the directory that OpenTofu runs in.
+func clearLeftLocks(ctx context.Context, tofu, unit string, left []LeftLocks, log io.Writer) {
+	for _, run := range left {
+		for _, lock := range run.Locks {
+			if lock.Unit != unit || !asksAboutLocks() {
+				continue
+			}
+			// It is usually gone if this fails, or someone else has one by now.
+			if _, err := unlock(ctx, tofu, lock.ID); err == nil {
+				fmt.Fprintf(log, "gruntled cleared the lock %s, which its run %s left when it was killed.\n", lock.ID, run.RunID)
+			}
+		}
+	}
+}
+
+func unlock(ctx context.Context, tofu, id string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, tofu, "force-unlock", "-no-color", "-force", id)
+	cmd.Env = standInEnvironment()
+	return cmd.CombinedOutput()
+}
+
+// asksAboutLocks reports whether it is known what the backend of the unit in the current directory says to an ID that doesn't exist, and
+// that it then changes nothing. Others were never tested.
+func asksAboutLocks() bool {
 	dir, err := os.Getwd()
 	if err != nil {
-		return
+		return false
 	}
-	// What other backends say to an ID that doesn't exist was never tested.
-	if backend, err := readBackend(dir); err != nil || backend.Type != "s3" || !locksState(dir) {
-		return
+	backend, err := readBackend(dir)
+	if err != nil || backend.Type != "s3" {
+		return false
 	}
-	unlock := func(id string) ([]byte, error) {
-		cmd := exec.CommandContext(ctx, tofu, "force-unlock", "-no-color", "-force", id)
-		cmd.Env = standInEnvironment()
-		return cmd.CombinedOutput()
+	var config struct {
+		Lockfile bool   `json:"use_lockfile"`
+		Table    string `json:"dynamodb_table"`
 	}
-	// It always fails.
-	text, _ := unlock(askingID)
-	id, runID := leftLock(string(text), unit, left)
-	if id == "" {
-		return
-	}
-	if text, err := unlock(id); err != nil {
-		fmt.Fprintf(log, "gruntled can't clear the lock %s that its run %s left: %v\n%s\n", id, runID, err, text)
-		return
-	}
-	fmt.Fprintf(log, "gruntled cleared the lock %s, which its run %s left when it was killed.\n", id, runID)
+	return json.Unmarshal(backend.Config, &config) == nil && config.Lockfile && config.Table == ""
 }

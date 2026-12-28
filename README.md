@@ -323,7 +323,8 @@ Nothing in the UI can change anything. The pages also work without JavaScript.
 - `GRUNTLED_METRICS_ADDRESS` is where it answers `/metrics` for Prometheus and `/healthz` for health checks: `127.0.0.1:8081`, or
   `:8081` in the image. Nothing private is served there, but there is no login either, so don't publish the port. The
   [design](docs/design.md#metrics) lists the metrics.
-- `--health-cmd "gruntled health serve"` lets Docker check it. It is healthy as long as it keeps polling, even without GitHub.
+- `--health-cmd "gruntled health serve"` lets Docker check it. It is healthy as long as it keeps polling, even without GitHub, and
+  while it stops and still finishes an apply.
 - `GRUNTLED_APPLY_ON_PUSH=true` makes it apply when the branch changes.
   - At its first start, or if its volume was lost, it applies nothing and checks for drift. From then on it applies each push that
     changes infrastructure files, and shows the result as the check `gruntled apply` on the commit. Then it plans the open pull requests again.
@@ -333,9 +334,14 @@ Nothing in the UI can change anything. The pages also work without JavaScript.
   - When it is stopped, it lets a running apply finish. Set the container's stop timeout and `GRUNTLED_SHUTDOWN_TIMEOUT` (`15m`) to the same
     value, above your longest apply. One minute before it is over, or after half of it if that is later, the server interrupts the apply so that OpenTofu can
     save its state. The next server applies the commit again.
-  - If it is killed during an apply, the next server applies the commit again only if every state is certainly saved. It then
-    clears the locks that the killed apply left in S3, and never one of someone else. Otherwise applies are blocked, or the log says that the
-    commit isn't applied again. Then check the state and push a new commit.
+  - If it is killed during an apply, the next server applies the commit again only if every state is certainly saved. Otherwise
+    applies are blocked, or the log says that the commit isn't applied again. Then check the state and push a new commit.
+  - **With hooks or `run_cmd`, that is never certain,** because a script can apply something without `gruntled` noticing. So if any file in
+    the repo except Markdown contains `before_hook`, `after_hook`, `error_hook` or `run_cmd`, a commit whose apply was killed isn't applied again,
+    not even if it was killed during the plan. The same goes for stacks whose units aren't in the repo. Restarting the server normally isn't affected.
+  - After a crash, it clears a lock in S3 only if it knows for sure that the killed apply held this very one. Any other stays, also one that
+    the killed apply took but was still planning with. The next apply then fails after 5 minutes, and its private log says who holds the lock. If
+    nobody is applying, remove it with `terragrunt force-unlock <ID>`.
   - Going back to an older commit counts as a new push, even if that commit was applied or given up before.
   - Changing `GRUNTLED_BRANCH` applies the new branch at once if its infrastructure files differ from what was applied last.
   - As long as the server can't apply at all, for example because a secret is missing or a volume is full, the commit gets no check. Only the
