@@ -43,6 +43,8 @@ type world struct {
 	lost    []string
 	// due means that a scheduled time has passed, and that nothing was applied or given up for it yet.
 	due, blocked bool
+	// alarm means that a commit was given up, and that something has been missing ever since.
+	alarm bool
 	// running is the commit that is being applied. left means that main had another one meanwhile, and toldLeft that the server knows.
 	running        string
 	left, toldLeft bool
@@ -78,9 +80,9 @@ func (w *world) broken(wanted, alarm bool) string {
 	switch {
 	case wanted && lost:
 		return "a commit that may have lost a state is applied again"
-	case wanted && isGivenUp && !(w.due && mayRepeat(refused)):
+	case wanted && isGivenUp && (!w.due || !mayRepeat(refused)):
 		return "a commit that was given up is applied again, although nobody asked for that"
-	case wanted && !w.due && !(w.onPush && (w.missing() || w.head != w.done)):
+	case wanted && !w.due && (!w.onPush || !w.missing() && w.head == w.done):
 		return "a commit is applied, although nobody asked for that"
 	case !wanted && w.due && !lost && (!wasGivenUp || mayRepeat(known)):
 		return "a scheduled time doesn't apply what is allowed"
@@ -88,7 +90,7 @@ func (w *world) broken(wanted, alarm bool) string {
 		return "a commit that was pushed isn't applied"
 	case !alarm && len(w.lost) > 0:
 		return "nothing says that a state may be lost"
-	case !alarm && w.missing() && isGivenUp:
+	case !alarm && w.alarm:
 		return "nothing says that the commit was given up"
 	case alarm && !w.missing() && !wasGivenUp && !wanted && (w.onPush || w.head == w.done):
 		return "the metric says that something is missing, although nothing is"
@@ -169,8 +171,12 @@ func goThrough(t *testing.T, c config, random *rand.Rand) (steps []string, broke
 		if found != w.head {
 			return found
 		}
-		w.told.only(w.head)
 		w.toldLeft = w.toldLeft || w.head != w.running
+		if w.running == "" {
+			// An attempt that is running can still be the last one of its commit.
+			w.told.only(w.head)
+			w.alarm = w.alarm && w.missing()
+		}
 		if why, gaveUp := w.told.gaveUp[w.head]; slices.Contains(w.lost, w.head) || gaveUp && !mayRepeat(why) {
 			// Another commit has to come first, and the next time of the schedule applies that.
 			w.due = false
@@ -264,7 +270,9 @@ func goThrough(t *testing.T, c config, random *rand.Rand) (steps []string, broke
 					known.gaveUp[head] = allAttempts
 				}
 			}
-			if _, gaveUp := w.told.gaveUp[head]; !gaveUp {
+			if _, gaveUp := w.told.gaveUp[head]; gaveUp {
+				w.alarm = true
+			} else {
 				w.due = w.due || due
 			}
 			if w.left {
@@ -283,7 +291,7 @@ func goThrough(t *testing.T, c config, random *rand.Rand) (steps []string, broke
 			started()
 			meanwhile()
 			check(a.succeed(head, "run"))
-			w.done, w.touched, w.lost, w.pushed, w.told = head, false, nil, empty(), empty()
+			w.done, w.touched, w.lost, w.alarm, w.pushed, w.told = head, false, nil, false, empty(), empty()
 			step("applied")
 		case 2:
 			meanwhile()
@@ -476,5 +484,36 @@ func TestAnswerDuringAnAttempt(t *testing.T) {
 	}
 	if known, _ := a.about(); !known.of(worldCommits[1]).GaveUp {
 		t.Errorf("got %+v", known)
+	}
+}
+
+// A commit can be pushed again while it is still being applied. That is new too, even if the server was killed meanwhile.
+func TestPushedAgainDuringAnAttempt(t *testing.T) {
+	for _, killed := range []bool{false, true} {
+		for _, again := range []bool{false, true} {
+			c := config{stateDir: t.TempDir(), pollInterval: time.Minute, applyOnPush: true, retry: run.Retry{Attempts: 1, First: time.Minute, Longest: time.Minute}}
+			a := loaded(t, c)
+			seeing(t, a, worldCommits[0])
+			seeing(t, a, worldCommits[1])
+			if _, err := a.begin(worldCommits[1]); err != nil {
+				t.Fatal(err)
+			}
+			if again {
+				seeing(t, a, worldCommits[2])
+			}
+			seeing(t, a, worldCommits[1])
+			if killed {
+				a = newApplies(c)
+				if crashed, err := a.load(func() bool { return false }); err != nil || crashed != worldCommits[1] {
+					t.Fatalf("got %q, %v", crashed, err)
+				}
+			} else if err := a.fail(worldCommits[1], tooSlow); err != nil {
+				t.Fatal(err)
+			}
+			seeing(t, a, worldCommits[1])
+			if isDue(a) != again {
+				t.Errorf("killed: %t, pushed again: %t, applied again: %t", killed, again, isDue(a))
+			}
+		}
 	}
 }
