@@ -452,14 +452,21 @@ func goThrough(t *testing.T, c config, random *rand.Rand) (steps []string, broke
 		id := fmt.Sprintf("run %d", n)
 		run := func(applying bool) bool {
 			w.journal = crash{}
+			fill := func(when string) {
+				if random.IntN(12) == 0 {
+					full(true)
+					step("full before the %s", when)
+				}
+			}
+			fill("plan")
 			ok := mustSave(a.runs(head, id))
 			if ok && applying {
+				fill("apply")
 				ok = mustSave(a.started(head))
+				// If that failed, nothing was applied, but the server may treat it as if something was.
 				w.touched = true
 			}
 			if !ok {
-				// Nobody can tell this from an apply that did something.
-				w.touched = true
 				save(a.fail(head, ""))
 				end("")
 				step("can't start")
@@ -786,5 +793,30 @@ func TestApplyThatAlwaysKillsTheServer(t *testing.T) {
 	}
 	if _, wanted, due := a.next("", false); !wanted || !due {
 		t.Errorf("got %t, %t", wanted, due)
+	}
+}
+
+// Whoever turns applying on again needs the locks that an earlier server left.
+func TestServerWithoutAppliesKeepsLocks(t *testing.T) {
+	c := config{stateDir: t.TempDir(), pollInterval: time.Minute, applySchedule: &cron.Schedule{}, retry: run.Retry{Attempts: 2}}
+	a := loaded(t, c)
+	seeing(t, a, worldCommits[0])
+	seeing(t, a, worldCommits[1])
+	if err := a.scheduleApply(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.begin(worldCommits[1]); err != nil {
+		t.Fatal(err)
+	}
+	left := terragrunt.LeftLocks{RunID: "run"}
+	a = newApplies(c)
+	if _, err := a.load(func(attempts applyAttempts) crash { return crash{attempts: attempts, left: &left} }); err != nil {
+		t.Fatal(err)
+	}
+	if err := forgetSchedules(c.stateDir); err != nil {
+		t.Fatal(err)
+	}
+	if known, _ := loaded(t, c).about(); known.ApplyDue || len(known.Left) != 1 || known.Left[0].RunID != "run" {
+		t.Errorf("got %+v", known)
 	}
 }

@@ -208,6 +208,14 @@ func TestKilledApplyWithoutAnotherOne(t *testing.T) {
 	}
 }
 
+// expectLost fails unless no schedule and no push applies this commit again before another one was applied, and drift isn't clean until then.
+func (e *environment) expectLost(t *testing.T, commit string) {
+	t.Helper()
+	if saved := e.lastApplied(t); !strings.Contains(saved, `"lost_state": "`+commit+`"`) || !strings.Contains(saved, `"partial": true`) {
+		t.Errorf("got %s", saved)
+	}
+}
+
 // waitForSaved waits until what outlived the server has recorded that its state is saved.
 func (e *environment) waitForSaved(t *testing.T) {
 	t.Helper()
@@ -434,9 +442,10 @@ func TestStopDuringAHookThatApplies(t *testing.T) {
 	t.Setenv("GRUNTLED_SHUTDOWN_TIMEOUT", "2s")
 	stop()
 	stop = e.start(t)
-	e.push(t, "network", create)
+	lost := e.push(t, "network", create)
 	eventually(t, "the hook", func() bool { return exists(filepath.Join(e.calls, "started-hook")) })
 	stop()
+	e.expectLost(t, lost)
 	if blocks, err := block.List(e.state()); err != nil || len(blocks) == 0 {
 		t.Errorf("got blocks %v, %v", blocks, err)
 	}
@@ -496,6 +505,7 @@ func TestStopDuringAHookThatIsHidden(t *testing.T) {
 			if blocks, err := block.List(e.state()); err != nil || len(blocks) != 0 {
 				t.Errorf("got blocks %v, %v", blocks, err)
 			}
+			e.expectLost(t, lost)
 			if strings.Contains(e.log.String(), "the apply was cancelled") || !strings.Contains(e.log.String(), "It isn't applied again") {
 				t.Error("the log doesn't say that it isn't applied again")
 			}
