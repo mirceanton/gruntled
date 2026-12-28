@@ -58,7 +58,7 @@ controllers:
         securityContext: *securityContext
 
       ui:
-        image: { repository: other, tag: v1 }
+        image: *image
         args: [ui]
         env:
           GRUNTLED_PUBLIC_URL: *publicURL
