@@ -356,7 +356,7 @@ Nothing in the UI can change anything. The pages also work without JavaScript.
 
 ## Server
 
-The deployment of `gruntled serve` isn't documented yet. This is how to watch it and limit what it stores:
+[Deploying the server](docs/deployment.md) has examples for Docker Compose and Kubernetes. This is what the server does, and how to watch it:
 
 - `GRUNTLED_METRICS_ADDRESS` is where it answers `/metrics` for Prometheus and `/healthz` for health checks: `127.0.0.1:8081`, or
   `:8081` in the image. Nothing private is served there, but there is no login either, so don't publish the port. The
@@ -371,11 +371,10 @@ The deployment of `gruntled serve` isn't documented yet. This is how to watch it
     set the limit higher than your longest apply. It covers the plan before the apply too. This also holds if the server is stopped or killed while
     that apply is still ending. The one exception is a kill at a time when `GRUNTLED_STATE_DIR` hasn't been writable since the limit, for example
     because the volume is full. Then the next server doesn't know about the limit and can apply the commit again.
-  - When it is stopped, it lets a running apply finish. Set the container's stop timeout and `GRUNTLED_SHUTDOWN_TIMEOUT` (`15m`) to the same
-    value, above your longest apply. One minute before it is over, or after half of it if that is later, the server interrupts the apply so that OpenTofu can
+  - When it is stopped, it lets a running apply finish. Set `GRUNTLED_SHUTDOWN_TIMEOUT` (`15m`) at least a minute above your longest
+    apply, and the container's stop timeout a minute above that. One minute before `GRUNTLED_SHUTDOWN_TIMEOUT` is over, or after half of it if that is later, the server interrupts the apply so that OpenTofu can
     save its state. The next server applies the commit again, except with hooks, see below. A hook that ignores the interrupt is killed after about 30 seconds,
-    and the stop takes that much longer. The minute is meant for saving states too, so with such hooks, set the container's stop timeout a minute
-    above `GRUNTLED_SHUTDOWN_TIMEOUT`.
+    and the stop takes that much longer. That is what the minute more for the container is for.
   - If it is killed during an apply, the next server applies the commit again only if every state is certainly saved, and gives up after 5 such
     crashes. Otherwise applies are blocked, or the log says that the commit isn't applied again, not even on a schedule. Then check the
     state and push a new commit.
@@ -436,6 +435,8 @@ test/level2.sh   # the same tests and a few more, with encrypted state in an S3 
 test/level3.sh   # runs the image as a server against a fake GitHub
 test/check.sh    # checks test/project itself, without gruntled
 test/alerts.sh   # tests the example alert rules
+test/compose.sh  # runs the Docker Compose example against a fake GitHub
+test/values.sh   # renders the example values for Kubernetes and checks the result
 ```
 
 After changing the UI's templates or styles, run `internal/ui/build-css.sh` and commit the stylesheet. It downloads Tailwind's
@@ -443,6 +444,7 @@ standalone program, so it needs no Node.
 
 ## Documentation
 
+- [Deploying the server](docs/deployment.md)
 - [Design](docs/design.md), including the [build plan](docs/design.md#12-build-plan)
 
 ## License
