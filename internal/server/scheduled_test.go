@@ -431,10 +431,10 @@ func TestDueBeforeTheNextPoll(t *testing.T) {
 	stop := e.started(t)
 	stop()
 	t.Setenv("GRUNTLED_POLL_INTERVAL", "1h")
-	polls := strings.Count(e.github.Received(), "/pulls?")
+	status := filepath.Join(e.results, "status.json")
+	remove(t, status)
 	stop = e.start(t)
-	// The server has read its state before it asks for this.
-	eventually(t, "the only poll", func() bool { return strings.Count(e.github.Received(), "/pulls?") > polls })
+	eventually(t, "the only poll", func() bool { return exists(status) })
 	nextDay()
 	stop()
 	if !strings.Contains(e.lastApplied(t), `"apply_due": true`) {
