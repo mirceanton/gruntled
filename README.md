@@ -178,7 +178,7 @@ server's container doesn't have it, so open one with `docker exec -it <container
 for secret in "${GRUNTLED_SECRETS_DIR:-/secrets}"/terragrunt/*; do export "${secret##*/}=$(cat "$secret")"; done
 ```
 
-Then, for each file, run this in the unit's directory:
+Then, for each file, run this in the unit's directory. A server's apply has that in `/data/work/apply`, which stays until you run `gruntled unblock`:
 
 ```sh
 file=<absolute path of the errored.tfstate>
@@ -231,18 +231,56 @@ If the line is cut off, `tofu` can't read it, and what follows below is all that
 Don't delete anything before you have looked at both files and the log.
 
 **If the server moved the file,** it is in `/data/work/unsaved-state`, because a hook in a pull request's plan applied something. The
-`about.txt` next to it says which pull request that was and where the file was. Run the commands above in that directory of a checkout of
-the pull request. An empty file in a directory called `not-kept` stands for files that were too large or too many to keep.
+`about.txt` next to it says which pull request that was and where the file was. Run the commands above in that directory of
+[your own checkout](#a-checkout-in-the-servers-container) of the pull request's commit. An empty file in a directory called `not-kept` stands for files that were too large or too many to keep.
 
 **If nothing printed a state either,** something killed OpenTofu or `gruntled`, or OpenTofu couldn't create the file although it says that
 it did. Compare the real resources with the stored state,
-and import or delete what is missing there. Then run `gruntled unblock`.
+and import or delete what is missing there. If a server's plan was to blame, its checkout is gone, so [make your own](#a-checkout-in-the-servers-container). Then run `gruntled unblock`.
 
 **A server doesn't apply the commit that lost the state again,** not even after `gruntled unblock`. Look at the result, then push a new commit.
 It can be empty, and everything that is left is applied with it. A commit that was only held back by the block is applied without that.
 
 `gruntled unblock` refuses as long as there is an `errored.tfstate` or a `.stderr` file with a printed state, or with a part of one. On a terminal, it
 lists those that are left. In a container of the server, run it with `docker exec <container> gruntled unblock`.
+
+#### A checkout in the server's container
+
+The server keeps the checkout of an apply in `/data/work/apply`, but only while applies are blocked. At any other time, it deletes that as soon as
+an attempt ends. So to look at a state or remove a lock, make a checkout of your own. This works at any time and doesn't disturb a running apply.
+Open a shell and load the secrets [as above](#recovering-a-state), and then run this. `<commit>` is the one of the run, which the UI and its `run.json` show:
+
+```sh
+work=${GRUNTLED_WORK_DIR:-/data/work}
+checkout=$(mktemp -d -p "$work")
+git clone --quiet --shared --no-checkout "$work/repo.git" "$checkout"
+git -C "$checkout" checkout --quiet <commit>
+export TG_PROVIDER_CACHE_DIR="${GRUNTLED_CACHE_DIR:-/data/cache}/providers"   # what the server has downloaded already
+cd "$checkout/infrastructure/<unit>"
+```
+
+Afterwards, delete the checkout, because the server doesn't:
+
+```sh
+cd / && rm -r "$checkout"
+```
+
+**If git doesn't find the repo or the commit,** the server has deleted its clone to make space, and only fetches it again for the next plan or apply. Then
+send it the files instead. Run this in a clone on your computer:
+
+```sh
+git archive <commit> | docker exec --interactive <container> sh -ec '
+  checkout="${GRUNTLED_WORK_DIR:-/data/work}/sent"
+  mkdir "$checkout"
+  git init --quiet "$checkout"
+  tar -x -C "$checkout"'
+```
+
+In the container's shell, use this in place of the first four lines above, and go on from there:
+
+```sh
+checkout=${GRUNTLED_WORK_DIR:-/data/work}/sent
+```
 
 #### Where blocks are kept
 
@@ -333,22 +371,23 @@ Nothing in the UI can change anything. The pages also work without JavaScript.
     set the limit higher than your longest apply. It covers the plan before the apply too.
   - When it is stopped, it lets a running apply finish. Set the container's stop timeout and `GRUNTLED_SHUTDOWN_TIMEOUT` (`15m`) to the same
     value, above your longest apply. One minute before it is over, or after half of it if that is later, the server interrupts the apply so that OpenTofu can
-    save its state. The next server applies the commit again, except with hooks, see below.
+    save its state. The next server applies the commit again, except with hooks, see below. A hook that ignores the interrupt is killed after about 30 seconds,
+    and the stop takes that much longer. The minute is meant for saving states too, so with such hooks, set the container's stop timeout a minute
+    above `GRUNTLED_SHUTDOWN_TIMEOUT`.
   - If it is killed during an apply, the next server applies the commit again only if every state is certainly saved. Otherwise
     applies are blocked, or the log says that the commit isn't applied again. Then check the state and push a new commit.
   - **With hooks or `run_cmd`, that is never certain,** because a script can apply something without `gruntled` noticing. So if any file in
     the repo except Markdown contains `before_hook`, `after_hook`, `error_hook` or `run_cmd`, a commit whose apply was killed isn't applied again,
     not even if it was killed during the plan. The same goes if you stop the server and it has to interrupt the apply before it ends. An apply that
     finishes in time isn't affected. Stacks count like hooks too, unless their `terragrunt.stack.hcl` has only plain `unit` blocks with the path of a directory in the repo.
-    Then check the states that your hooks change, and push a new commit. Do that after an apply that took too long as well.
+    Then check the states that your hooks change, for example in [a checkout of your own](#a-checkout-in-the-servers-container), and push a new commit. Do that after an apply that took too long as well.
   - **After a crash, you often have to remove a lock yourself.** The server clears one in S3 only if it knows for sure that the killed apply held
     this very one. In tests, that wasn't so in about a third of the crashes, mostly because the apply was still planning. The next apply then
     fails after 5 minutes, and the unit's private error says the `ID` of the lock and `Who` holds it. If that is the `lock_identity` in the
-    `run.json` of the killed run and nobody is applying, open a shell in the container and load the secrets as described [here](#recovering-a-state). Then run this, and push a new
-    commit if the last attempt has failed:
+    `run.json` of the killed run and nobody else is applying, make [a checkout in the container](#a-checkout-in-the-servers-container) of the commit that
+    the `run.json` names, and run this in the unit's directory there. The server can go on meanwhile. Push a new commit if the last attempt has failed:
 
     ```sh
-    cd /data/work/apply/infrastructure/<unit>
     terragrunt force-unlock <ID>
     ```
   - Going back to an older commit counts as a new push, even if that commit was applied or given up before.

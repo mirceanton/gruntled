@@ -948,19 +948,25 @@ func TestStops(t *testing.T) {
 	hub := serveSecrets(t)
 	project := hub.Work
 	const lock = "infrastructure/database/terraform.tfstate.tflock"
+	// Nothing depends on this unit, and it depends on nothing.
+	const otherLock = "infrastructure/standalone/terraform.tfstate.tflock"
 	target, err := url.Parse(s3Endpoint)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// While hold is set, OpenTofu gets the lock of a state but not the state. So it can't have asked for approval. If take is set, someone
-	// else gets the lock just before.
-	var hold, locked atomic.Bool
+	// While hold is set, OpenTofu gets the lock of a state but not the state. So it can't have asked for approval. holdOther is the same for
+	// the other unit. If take is set, someone else gets the lock just before.
+	var hold, locked, holdOther, otherLocked atomic.Bool
 	var take atomic.Pointer[func()]
 	// If holdAnswer is set, the next one who asks who has the lock never gets an answer. OpenTofu itself asks too, to release it.
 	var holdAnswer, asked atomic.Bool
 	proxy := httputil.NewSingleHostReverseProxy(target)
 	storage := &http.Server{Addr: ":9100", ReadHeaderTimeout: time.Minute, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		for hold.Load() && locked.Load() && strings.HasSuffix(r.URL.Path, strings.TrimSuffix(lock, ".tflock")) && r.Context().Err() == nil {
+		held := func() bool {
+			return hold.Load() && locked.Load() && strings.HasSuffix(r.URL.Path, strings.TrimSuffix(lock, ".tflock")) ||
+				holdOther.Load() && otherLocked.Load() && strings.HasSuffix(r.URL.Path, strings.TrimSuffix(otherLock, ".tflock"))
+		}
+		for held() && r.Context().Err() == nil {
 			time.Sleep(50 * time.Millisecond)
 		}
 		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, lock) && holdAnswer.CompareAndSwap(true, false) {
@@ -977,6 +983,9 @@ func TestStops(t *testing.T) {
 		if hold.Load() && r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, lock) {
 			locked.Store(true)
 		}
+		if holdOther.Load() && r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, otherLock) {
+			otherLocked.Store(true)
+		}
 	})}
 	go func() { _ = storage.ListenAndServe() }()
 	t.Cleanup(func() { _ = storage.Close() })
@@ -985,7 +994,8 @@ func TestStops(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	object := name.FindStringSubmatch(string(backend))[1] + "/" + lock
+	bucket := name.FindStringSubmatch(string(backend))[1]
+	object, otherObject := bucket+"/"+lock, bucket+"/"+otherLock
 
 	signal := func(name string) {
 		t.Helper()
@@ -1236,8 +1246,8 @@ terraform {
 	}
 	withoutHook()
 
-	t.Log("someone in the same container locks a state while the apply is running")
-	// It has the same owner and operation, and it is from after the start of the run.
+	t.Log("a server that is killed while OpenTofu holds a lock whose ID nobody knows, and someone in the same container holds another")
+	// That one has the same owner and operation, and it is from after the start of the run.
 	var theirs string
 	const id = "11111111-2222-3333-4444-555555555555"
 	operator := func() {
@@ -1250,11 +1260,17 @@ terraform {
 	}
 	locked.Store(false)
 	take.Store(&operator)
+	holdOther.Store(true)
 	edit(t, filepath.Join(project, main), `"asked"`, `"foreign"`)
 	foreign := hub.Push(t)
-	waitFor(t, "the lock", locked.Load)
+	waitFor(t, "the locks", func() bool { return locked.Load() && otherLocked.Load() })
+	ours, err := s3("GET", otherObject)
+	if err != nil {
+		t.Fatal(err)
+	}
 	signal("locked-again")
 	waitFor(t, "the kill", signalled("killed-again"))
+	holdOther.Store(false)
 	if !strings.Contains(theirs, id) || !strings.Contains(theirs, held.Who) {
 		t.Fatalf("got lock %s", theirs)
 	}
@@ -1265,10 +1281,50 @@ terraform {
 	if now, err := s3("GET", object); err != nil || string(now) != theirs {
 		t.Errorf("got lock %s, %v, want %s", now, err, theirs)
 	}
-	if _, err := s3("DELETE", object); err != nil {
+	if now, err := s3("GET", otherObject); err != nil || string(now) != string(ours) {
+		t.Errorf("got lock %s, %v, want %s", now, err, ours)
+	}
+
+	t.Log("the end of these locks, which test/level3.sh removes in the server's container with the commands of the README")
+	// This is all that an operator has.
+	last = runs(t, "apply")
+	private, err := exec.Command("grep", "-rhE", "(ID|Who):", filepath.Join(last[len(last)-1], "private")).Output()
+	if err != nil {
 		t.Fatal(err)
 	}
-	applied(foreign)
+	var stuck struct{ ID string }
+	if err := json.Unmarshal(ours, &stuck); err != nil {
+		t.Fatal(err)
+	}
+	var locks strings.Builder
+	for unit, id := range map[string]string{"standalone": stuck.ID, "database": id} {
+		if !strings.Contains(string(private), id) || !strings.Contains(string(private), held.Who) {
+			t.Errorf("the private errors don't say who holds the lock %s:\n%s", id, private)
+		}
+		fmt.Fprintf(&locks, "%s %s %s %s\n", unit, id, foreign, project)
+	}
+	// The server isn't waiting for anything now, and the checkout of the apply is gone.
+	waitFor(t, "the end of the checkout", func() bool { return !exists("/data/work/apply") })
+	if err := os.WriteFile("/data/locks", []byte(locks.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	signal("locks-left")
+	// The script does this once the tests that run meanwhile are over.
+	for deadline := time.Now().Add(15 * time.Minute); !signalled("unlocked")() && time.Now().Before(deadline); {
+		time.Sleep(100 * time.Millisecond)
+	}
+	for _, object := range []string{object, otherObject} {
+		if _, err := s3("HEAD", object, "--head"); err == nil {
+			t.Errorf("%s is still there", object)
+		}
+	}
+	for _, pattern := range []string{"tmp.*", "sent"} {
+		if left, err := filepath.Glob("/data/work/" + pattern); err != nil || len(left) > 0 {
+			t.Errorf("got checkouts %q, %v", left, err)
+		}
+	}
+	touch(t, hub)
+	applied(hub.Push(t))
 	if strings.Contains(hub.Received(), held.Who) {
 		t.Error("GitHub got who holds the lock")
 	}

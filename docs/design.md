@@ -1260,7 +1260,9 @@ Two things aren't covered:
 
 More signals to `gruntled` change nothing. A plan changes nothing, so it is killed 5 seconds after an interrupt.
 
-Set the container's stop timeout above the longest normal apply, starting with 15 minutes. Docker's default is only 10 seconds.
+Set the container's stop timeout above the longest normal apply, starting with 15 minutes. Docker's default is only 10 seconds. A hook that ignores
+signals makes a stop take about 30 seconds longer, because Terragrunt waits that long before it kills the hook. That comes out of the minute from step 3, so with such
+hooks the container's stop timeout should be a minute above `SHUTDOWN_TIMEOUT`.
 
 ### Crash recovery
 
@@ -1313,15 +1315,23 @@ fails and names the lock. If the owner is the run's `lock_identity`, the operati
 started and before it first printed something, the ID goes into the journal before the approval.
 
 OpenTofu prints something once it plans, so the last condition rules out someone in the same container who removes the lock by force during the plan and
-takes it. Only in the moment between the lock and that first output would their lock still be taken for OpenTofu's own.
+takes it. Their lock would still be taken for OpenTofu's own if they do that between the lock and that first output. OpenTofu prints nothing while it reads
+the state, so this takes as long as the storage needs for that.
+
+The stand-in looks every 100 ms whether something was printed. If OpenTofu prints something before it takes the lock, such as a warning, its own lock looks
+too new and its ID isn't recorded. Then the lock stays, like the others below.
 
 The next server takes over the IDs of applies that hadn't saved their state yet. If no state was lost, those had not been approved. Before OpenTofu
 starts for such a unit, the stand-in runs `tofu force-unlock` with exactly that ID, which does nothing if someone else has the lock by now. The
 run's private log names each lock that was cleared. This leaves some locks behind, and then the apply fails and the log says so:
 
 - One from before the question, while OpenTofu was still planning. Nobody can prove whose it is.
+- One that OpenTofu took after it had printed something.
 - Any on a backend other than `s3` with `use_lockfile`, or with a `dynamodb_table` too, or if the storage doesn't say within 30 seconds who holds it.
 - One of an apply that may have lost its state, because the operator has to look first.
+
+The operator removes such a lock in a checkout of their own, which the README explains. The server's checkout is gone once an attempt ends, and a later one
+is only there while it runs. The clone is only read for that, and the lock's ID keeps the command from removing any other lock.
 
 **What the run and its check say.** `not_planned` in `run.json` holds what is known about an apply that was interrupted. If its units were saved,
 they say more, and only `killed_unsafely` replaces what the check says about them:
@@ -1342,7 +1352,8 @@ A later attempt replaces the check on the same commit.
    lacks them.
 2. Make a new directory in scratch, copy `errored.tfstate` there as `terraform.tfstate` and run `tofu state pull` in it. That
    decrypts the state if `TF_ENCRYPTION` is set. `TF_WORKSPACE` must be empty for this command.
-3. Compare the serial with that of the stored state, from `terragrunt state pull` in the unit's directory. Continue only if the
+3. Compare the serial with that of the stored state, from `terragrunt state pull` in the unit's directory. The checkout of an apply stays
+   as long as there is a block. For the state of a plan, the operator makes a checkout from the clone. Continue only if the
    recovered one is higher and the lineage is the same. After a unit's first apply, nothing is stored. Then the lineage differs.
 4. Push the recovered state with `terragrunt state push`. If the failed apply left its lock behind, remove that first with
    `terragrunt force-unlock`, once it is sure that nobody else is applying.

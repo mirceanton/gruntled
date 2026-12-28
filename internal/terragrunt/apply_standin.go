@@ -188,8 +188,11 @@ func runApply(scratch, tofu string, command []string) error {
 		if err := pending.Finish(saved, keepOutput); err != nil || !saved {
 			return err
 		}
-		// Without this, the state only counts as lost if gruntled is killed before the run ends, so it isn't an error here.
-		_ = journal.Saved()
+		// The state is saved, so the unit hasn't failed. But the journal can't prove it now, so the end of the run blocks applies. Only the
+		// log can say why.
+		if err := journal.Saved(); err != nil {
+			fmt.Fprintf(os.Stderr, "gruntled couldn't record that this state is saved, so applies are blocked although it is: %v\n", err)
+		}
 		return nil
 	}
 	if isUnit {

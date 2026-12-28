@@ -243,7 +243,8 @@ docker network create "${prefix}network7" >/dev/null
 docker network connect --alias rustfs "${prefix}network7" "${prefix}rustfs"
 start_tests stops 7 Stops
 start_stopping() {
-  start_runner "$1" 7 --memory 2g --memory-swap 2g --env GRUNTLED_APPLY_ON_PUSH=true --env GRUNTLED_RETRY_INITIAL_BACKOFF=1s "${@:2}"
+  start_runner "$1" 7 --memory 2g --memory-swap 2g --env GRUNTLED_APPLY_ON_PUSH=true --env GRUNTLED_RETRY_INITIAL_BACKOFF=1s \
+    --env GRUNTLED_RETRY_MAX_ATTEMPTS=2 "${@:2}"
 }
 # expect_stop <name>: fails unless a server has stopped normally.
 expect_stop() {
@@ -312,6 +313,12 @@ wait_for_file stops /data/restart-again
 docker start "${prefix}stopping" >/dev/null
 # The rest takes over 5 minutes, because OpenTofu waits that long for a lock. It goes on during the next tests.
 
+# readme <text> <n>: prints the nth block of commands after the line with that text in the README. The heading after that ends the search.
+readme() {
+  awk -v text="$1" -v n="$2" 'index($0, text) { on = 1; next } !on { next } /^##/ { exit }
+    /^ *```sh$/ { block++; inside = 1; next } /^ *```$/ { inside = 0; next } inside && block == n { sub(/^ {4}/, ""); print }' "$root/README.md"
+}
+
 # Applies: a first start, a push, a state that can't be saved, and everything after that until it is recovered.
 docker network create "${prefix}network6" >/dev/null
 docker network connect --alias rustfs "${prefix}network6" "${prefix}rustfs"
@@ -327,25 +334,20 @@ if output=$(docker exec "${prefix}applying" gruntled unblock 2>&1) || [[ $output
   echo "FAIL: unblock ignored the unsaved state of an apply: $output" >&2
   exit 1
 fi
-# readme <n>: prints the nth block of commands about recovering a state in the README.
-readme() {
-  awk -v n="$1" '/^### Recovering a state/ { on = 1 } /^#### / { on = 0 } !on { next }
-    /^```sh$/ { block++; next } /^```$/ { next_block = 1 } block == n && !next_block { print } next_block { next_block = 0; if (block == n) exit }' "$root/README.md"
-}
 # The failed apply couldn't release its lock either, so the first push fails and says how to go on.
 # shellcheck disable=SC2016 # The container's shell expands these.
 if ! output=$(docker exec --interactive "${prefix}applying" sh -e 2>&1 <<EOF
-$(readme 1)
+$(readme '### Recovering a state' 1)
 unsaved=\$(find /data/work/apply -name errored.tfstate)
 cd /data/work/apply/infrastructure/database
-$(readme 2 | sed 's|^file=.*|file=\$unsaved|')
-if TG_NO_COLOR=true $(readme 3) 2>"\$dir/error"; then echo "FAIL: the state wasn't locked"; exit 1; fi
+$(readme '### Recovering a state' 2 | sed 's|^file=.*|file=\$unsaved|')
+if TG_NO_COLOR=true $(readme '### Recovering a state' 3) 2>"\$dir/error"; then echo "FAIL: the state wasn't locked"; exit 1; fi
 terragrunt force-unlock -force "\$(sed -nE 's/^.* ID: +([0-9a-f-]+)\$/\1/p' "\$dir/error" | head -n 1)"
-$(readme 3)
+$(readme '### Recovering a state' 3)
 # The server deletes the checkout as soon as applies aren't blocked any more.
 touch /data/recovered
 until [ -e /data/compared ]; do sleep 0.1; done
-$(readme 4)
+$(readme '### Recovering a state' 4)
 EOF
 ) || [[ $output != *"Applies can start again."*"doesn't apply that commit again"* ]]; then
   echo "FAIL: the README's recovery doesn't work in the server's container: $output" >&2
@@ -371,7 +373,38 @@ for private in FAKE-SENSITIVE-MARKER terraform_data random_ gruntled-test-fake-s
   fi
 done
 
-# The end of the tests that began before those about applies.
+# The end of the tests that began before those about applies. First, an operator removes the locks that the killed server left. What stands for a
+# value is all that is replaced in the commands, and OpenTofu asks for a yes.
+wait_for_file stops /data/locks-left stopping
+locks=$(docker exec "${prefix}stops" cat /data/locks)
+while read -r unit id commit repo <&3; do
+  own="#### A checkout in the server's container"
+  checkout=$(readme "$own" 1)
+  if [[ $unit == database ]]; then
+    # As if the server had deleted its clone. The operator's own clone is in the container of the tests.
+    send=$(readme "$own" 3)
+    send=${send//<commit>/$commit}
+    (
+      # shellcheck disable=SC2329 # The commands call it.
+      git() { docker exec "${prefix}stops" git -C "$repo" "$@"; }
+      eval "${send//<container>/${prefix}stopping}"
+    )
+    checkout="$(readme "$own" 4)
+$(tail -n +5 <<<"$checkout")"
+  fi
+  commands="$(readme '### Recovering a state' 1)
+$checkout
+$(readme 'you often have to remove a lock yourself' 1)
+$(readme "$own" 2)"
+  commands=${commands//<unit>/$unit}
+  commands=${commands//<commit>/$commit}
+  commands=${commands//<ID>/$id}
+  if ! output=$(docker exec --interactive "${prefix}stopping" sh -ec "$commands" 2>&1 <<<yes); then
+    echo "FAIL: the README's commands don't remove the lock of $unit: $output" >&2
+    exit 1
+  fi
+done 3<<<"$locks"
+docker exec "${prefix}stops" touch /data/unlocked
 expect_tests stops stopping
 wait_for_log stopping "the state of a unit is locked"
 if [[ $(docker logs "${prefix}stopping" 2>&1) == *"$(docker inspect --format '{{.Config.Hostname}}' "${prefix}stopping")"* ]]; then

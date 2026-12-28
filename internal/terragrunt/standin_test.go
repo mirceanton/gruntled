@@ -41,11 +41,14 @@ func TestStandInKeepsTheJournal(t *testing.T) {
 		stop bool
 		safe bool
 		left bool
+		// unproven means that the state is saved, although the journal can't say so.
+		unproven bool
 	}{
 		{name: "a unit that is applied", tofu: asks, lock: aboutLock, safe: true},
 		{name: "a unit that fails", tofu: asks + "exit 1", lock: aboutLock, safe: true},
 		{name: "a unit without changes", safe: true},
 		{name: "a unit whose state isn't saved", tofu: asks + "echo 'Error: Failed to save state' >&2; exit 1"},
+		{name: "a unit that is applied without a journal at the end", tofu: asks + "rm \"$JOURNAL\"", unproven: true},
 		{name: "OpenTofu is killed", tofu: asks + "kill -9 $$"},
 		{name: "the stand-in is killed", tofu: asks + killed},
 		// OpenTofu has no lock before the question. Someone else can have it.
@@ -151,8 +154,11 @@ func TestStandInKeepsTheJournal(t *testing.T) {
 				t.Errorf("it was approved after the stop:\n%s", output)
 			}
 			blocked, err := block.List(state)
-			if err != nil || !test.left && (len(blocked) == 0) != test.safe {
+			if err != nil || !test.left && (len(blocked) == 0) != (test.safe || test.unproven) {
 				t.Errorf("got blocks %v and error %v, want some: %t", blocked, err, !test.safe)
+			}
+			if says := strings.Contains(string(output), "gruntled couldn't record that this state is saved"); says != test.unproven {
+				t.Errorf("reported: %t, want %t. It printed:\n%s", says, test.unproven, output)
 			}
 			left, err := block.CloseJournal(state, "run")
 			if (err == nil) != test.safe || test.left != (len(left) == 1 && left[0] == block.Lock{Unit: "dns", ID: aLock}) || !test.left && len(left) > 0 {
