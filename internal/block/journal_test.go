@@ -87,6 +87,9 @@ func TestCloseJournal(t *testing.T) {
 		{name: "a cut line and one of another unit", steps: []func(*Journal) error{saved}, damage: edit(func(text []byte) []byte {
 			return append(text[:len(text)-5], "applies ABCDEFGHIJKLMNOPQRSTUVWXYZ\n"...)
 		})},
+		{name: "something was saved that never began", steps: []func(*Journal) error{saved}, damage: edit(func(text []byte) []byte {
+			return append(text, "saved ABCDEFGHIJKLMNOPQRSTUVWXYZ\n"...)
+		})},
 		{name: "a cut lock and one of another unit", steps: []func(*Journal) error{holds("dns", aLock)}, damage: edit(func(text []byte) []byte {
 			return append(text[:len(text)-5], "applies ABCDEFGHIJKLMNOPQRSTUVWXYZ\n"...)
 		})},
