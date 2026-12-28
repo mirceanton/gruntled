@@ -64,7 +64,7 @@ kubectl port-forward deployment/gruntled 8080
   put it [behind a proxy with a login](../README.md#private-ui). Port `8081` isn't published, but other containers on the same Docker network and other pods can reach it.
   Set `GRUNTLED_METRICS_ADDRESS` to `127.0.0.1:8081` if Prometheus doesn't need it.
 - **One server for each volume and repo:** don't scale it, and keep the strategy `Recreate`. For another repo, make a second deployment with
-  its own name, volume and secrets.
+  its own name, port, volume and secrets.
 - **Stopping:** the container must get a minute more than `GRUNTLED_SHUTDOWN_TIMEOUT` (`15m`) to stop. That is `stop_grace_period` in Compose
   and `terminationGracePeriodSeconds` in Kubernetes. The server interrupts an apply a minute before `GRUNTLED_SHUTDOWN_TIMEOUT` is over, so if your longest apply
   takes more than 14 minutes, raise both.
