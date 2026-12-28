@@ -755,7 +755,7 @@ func TestWhatNeedsConfirmation(t *testing.T) {
 
 // A crash doesn't use up an attempt. But an apply that kills every server must not go on forever without a metric that says so.
 func TestApplyThatAlwaysKillsTheServer(t *testing.T) {
-	c := config{stateDir: t.TempDir(), applySchedule: &cron.Schedule{}, retry: run.Retry{Attempts: 2}}
+	c := config{stateDir: t.TempDir(), pollInterval: time.Minute, applySchedule: &cron.Schedule{}, retry: run.Retry{Attempts: 2}}
 	head := worldCommits[1]
 	a := loaded(t, c)
 	seeing(t, a, worldCommits[0])

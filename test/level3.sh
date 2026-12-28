@@ -295,7 +295,7 @@ start_timed() {
     return
   fi
   start_runner "$1" 9 --memory 2g --memory-swap 2g --env "GRUNTLED_APPLY_SCHEDULE=$2" --env GRUNTLED_RETRY_INITIAL_BACKOFF=1s \
-    --env GRUNTLED_SHUTDOWN_TIMEOUT=20s
+    --env GRUNTLED_SHUTDOWN_TIMEOUT=20s --env 'GRUNTLED_DRIFT_SCHEDULE=0 0 29 2 *'
 }
 rare() { start_timed timed-rare '0 0 29 2 *'; }
 often() { start_timed timed-often '* * * * *'; }
@@ -340,7 +340,7 @@ run_schedule_stops() {
   turn lose-killed rare
   turn unblock unblock_timed
   expect_tests schedule-stops timed-often
-  wait_for_log timed-often "may not apply this commit"
+  wait_for_log timed-often "the scheduled apply is skipped"
 }
 run_schedule_stops &
 schedule_stops=$!
