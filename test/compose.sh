@@ -99,6 +99,15 @@ fi
 if [[ $(docker exec "${prefix}example-ui-1" sh -c 'ls -A /data /secrets 2>/dev/null; touch /data/results/new 2>/dev/null && echo written') != $'/data:\nresults' ]]; then
   fail "the UI has more than the results, read-only"
 fi
+if [[ $(docker inspect --format '{{.HostConfig.CapDrop}} {{.HostConfig.ReadonlyRootfs}}' "${prefix}example-ui-1") != "[ALL] true" ]]; then
+  fail "the UI has capabilities, or can write to its container"
+fi
+if ! docker exec "${prefix}example-server" grep --quiet '^tmpfs /scratch tmpfs ' /proc/mounts; then
+  fail "the plan files aren't in memory"
+fi
+if docker exec "${prefix}example-server" touch /secrets/terragrunt/new 2>/dev/null; then
+  fail "the server can write to its secrets"
+fi
 if [[ $(docker logs "${prefix}example-ui-1" 2>&1) == *level=WARN* ]]; then
   fail "the UI warns about something: $(docker logs "${prefix}example-ui-1" 2>&1)"
 fi
@@ -149,6 +158,9 @@ commands=$(recovery database)
 if ! output=$(docker exec --interactive "${prefix}example-server" sh -e 2>&1 <<<"$commands") || [[ $output != *"Applies can start again."* ]]; then
   fail "the README's recovery doesn't work with the example: $output"
 fi
+# The next commit is applied without the providers that were there.
+eval "$(documented "$docs" '### Deleting old providers' 1)"
+wait_for "a healthy server" 120 is_healthy server
 done_with recover
 
 docker logs --follow "${prefix}compose" 2>&1
@@ -156,6 +168,7 @@ if [[ $(docker wait "${prefix}compose") != 0 ]]; then
   fail "the example didn't pass the tests"
 fi
 docker compose down
-if docker volume inspect "${prefix}example_data" >/dev/null; then
-  echo "The example passed, and docker compose down keeps its volume."
+if ! docker volume inspect "${prefix}example_data" >/dev/null; then
+  fail "docker compose down deleted the volume"
 fi
+echo "The example passed."

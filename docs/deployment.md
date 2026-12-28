@@ -5,9 +5,11 @@ There are two basic examples, for one repo each: a file for [Docker Compose](../
 [admin-ops](https://github.com/mirceanton/admin-ops/tree/main/apps/gruntled) is a real deployment for three repos on Kubernetes, with
 a login, network policies and alerts.
 
-**Both examples only plan pull requests.** `v0.2.0` can do that. [Applying](#turning-on-applies) and checking for drift need a newer release.
+**Both examples only plan pull requests**, until you [turn on applies](#turning-on-applies).
 
 ## Before you start
+
+All units must be under `infrastructure/` in the repo. That can't be changed.
 
 1. Create a [GitHub App](https://docs.github.com/en/apps/creating-github-apps) without a webhook, and install it on the repo. It needs these
    permissions: read *Metadata* and *Contents*, and write *Checks* and *Pull requests*. Write *Issues* only for `GRUNTLED_DRIFT_ISSUE`.
@@ -28,13 +30,15 @@ a login, network policies and alerts.
 
 ## Docker Compose
 
-Put the example next to `secrets/` as `compose.yaml`, and start it:
+You need Docker 28 or newer, or others on your network may reach the UI. Put the example next to `secrets/` as `compose.yaml`, and start it:
 
 ```sh
 docker compose up --detach
 ```
 
-The UI is at <http://localhost:8080>, and `docker compose logs server` says whether GitHub can be reached.
+The UI is at <http://localhost:8080>. If GitHub can't be reached, `docker compose logs server` shows an error.
+
+After a change in the file, such as a new version, run the same command again. `docker compose restart` ignores changes.
 
 ## Kubernetes
 
@@ -45,7 +49,7 @@ kubectl create secret generic gruntled-github-app --from-file=secrets/app
 kubectl create secret generic gruntled-terragrunt --from-file=secrets/terragrunt
 ```
 
-Install the chart with your copy of the values:
+Install the chart with your copy of the values. After a change in them, such as a new version, run the same command with `upgrade` in place of `install`:
 
 ```sh
 helm install gruntled oci://ghcr.io/bjw-s-labs/helm/app-template --version 5.5.2 --values app-template-values.yaml
@@ -70,23 +74,34 @@ kubectl port-forward deployment/gruntled 8080
   takes more than 14 minutes, raise both.
 - **Restarts:** keep the restart policy, or nothing starts the server again after a crash.
 - **Memory:** don't set a tight limit, because Terragrunt runs many units at once. `/scratch` is in memory too, and needs more than 256 MiB of its own.
-- **Disk:** start with 10 GB. Providers take the most: a large one, such as AWS, needs almost 1 GB for each version, and old versions stay until you delete
-  them in `/data/cache/providers` while the server is stopped. If less than 256 MiB are free, each apply deletes the server's clone and downloads it again.
+- **Disk:** start with 10 GB. Providers take the most: a large one, such as AWS, needs almost 1 GB for each version, and old versions stay until you
+  [delete them](#deleting-old-providers). If less than 256 MiB are free, each apply deletes the server's clone and downloads it again.
 - **Monitoring:** see [the README](../README.md#server), which also links to example alert rules.
 
 [Section 10 of the design](design.md#10-configuration) lists every setting with its default.
 
+### Deleting old providers
+
+The server must be stopped for this. It downloads what it needs again. With Compose:
+
+```sh
+docker compose stop server
+docker compose run --rm --entrypoint sh prepare -c 'rm -r /data/cache/providers'
+docker compose up --detach
+```
+
+On Kubernetes, scale the deployment to 0, delete `/data/cache/providers` from another pod that mounts the volume, and scale it back to 1.
+
 ## Turning on applies
 
-`v0.2.0` ignores the settings for this. You need a newer release, which also stops and recovers safely during an apply. If there is none
-[yet](https://github.com/mirceanton/gruntled/releases), build the image yourself from `main`.
+This needs `v0.3.0` or newer.
 
 1. Turn off everything else that applies this repo, such as a workflow in GitHub Actions.
 2. Set `mock_outputs_allowed_terraform_commands = ["plan"]` in every `dependency` with mocks. The README says [why](../README.md#applying), under "Mock values".
 3. If the state is in S3-compatible storage, check that [it really locks](../README.md#where-blocks-are-kept).
 4. If you use hooks or `run_cmd`, read what a [stop, a crash or the time limit](../README.md#server) means for them.
 5. Set `GRUNTLED_RUN_TIMEOUT` (`30m`) higher than your longest apply takes.
-6. Add this to the environment of the server, and start it again:
+6. Add this to the environment of the server. Then run `docker compose up --detach`, or `helm upgrade` with the arguments of the install:
 
    ```yaml
    GRUNTLED_APPLY_ON_PUSH: "true"
@@ -103,5 +118,8 @@ If a state may not have been saved, nothing is applied until you have [recovered
 ```sh
 kubectl exec -it deployment/gruntled --container serve -- sh
 ```
+
+Instead of `docker exec <container>`, use `kubectl exec deployment/gruntled --container serve --`, and where the README pipes `git archive` into
+`docker exec --interactive <container>`, use `kubectl exec -i deployment/gruntled --container serve --`, without `-t`.
 
 Then push a new commit.

@@ -1,7 +1,8 @@
-# gruntled for one repo. docs/deployment.md says how to use this file. It needs Docker 26 and Docker Compose 2.26, or newer.
+# gruntled for one repo. docs/deployment.md says how to use this file. It needs Docker 28 and Docker Compose 2.26, or newer. With an older
+# Docker, other machines on your network can reach ports on 127.0.0.1, and the UI has no login.
 name: gruntled
 
-x-image: &image ghcr.io/mirceanton/gruntled:v0.2.0
+x-image: &image ghcr.io/mirceanton/gruntled:v0.3.0
 # Where you open the UI. It is also in the links on GitHub.
 x-public-url: &public-url http://localhost:8080
 

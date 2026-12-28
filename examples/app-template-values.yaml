@@ -25,7 +25,7 @@ controllers:
       results:
         image: &image
           repository: ghcr.io/mirceanton/gruntled
-          tag: v0.2.0
+          tag: v0.3.0
         command: ["mkdir", "-p", "/data/results"]
         securityContext: &securityContext
           allowPrivilegeEscalation: false
@@ -58,7 +58,7 @@ controllers:
         securityContext: *securityContext
 
       ui:
-        image: *image
+        image: { repository: other, tag: v1 }
         args: [ui]
         env:
           GRUNTLED_PUBLIC_URL: *publicURL
