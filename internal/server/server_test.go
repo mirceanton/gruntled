@@ -548,6 +548,13 @@ func (e *environment) waitForAnswers(t *testing.T) {
 	}
 }
 
+// waitForCommentSearch waits until the server looks for an old comment. It does that after posting the check, and says nothing if there is
+// none.
+func (e *environment) waitForCommentSearch(t *testing.T) {
+	t.Helper()
+	eventually(t, "the search for a comment", func() bool { return strings.Contains(e.github.Received(), "/comments?") })
+}
+
 // A check belongs to a commit, so a fork's check would hide that of a pull request with the same commit.
 func TestForkCannotHideACheck(t *testing.T) {
 	e := setUp(t)
@@ -632,6 +639,7 @@ func TestCommentIsLookedForOnce(t *testing.T) {
 	}
 	stop := e.start(t)
 	docs()
+	e.waitForCommentSearch(t)
 	docs()
 	if lists := strings.Count(e.github.Received(), "/comments?"); lists != 1 {
 		t.Errorf("looked for a comment %d times, want 1", lists)
@@ -733,6 +741,7 @@ func TestPullRequestWithoutInfrastructureChanges(t *testing.T) {
 	if check.Name != "gruntled plan" || check.Conclusion != "success" || check.Output.Title != "No infrastructure changes" || check.DetailsURL != "" {
 		t.Errorf("got check %+v", check)
 	}
+	e.waitForCommentSearch(t)
 	e.checkPostsNothing(t, stop)
 	if runs, comments := e.runs(t), e.github.Comments(1); len(runs) > 0 || len(comments) > 0 {
 		t.Errorf("got runs %v and comments %+v", runs, comments)

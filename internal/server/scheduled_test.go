@@ -267,6 +267,8 @@ func TestDriftIsCheckedAgainstTheLastApply(t *testing.T) {
 		t.Errorf("got %v, want a check of %s", runs[1], first)
 	}
 	e.waitForState(t, "clean")
+	e.waitForDrift(t, 2)
+	e.waitForPoll(t)
 	status, err := store.ReadServerStatus(e.results)
 	if err != nil || status.NextDriftCheck == nil || !status.NextDriftCheck.Equal(time.Date(2027, 3, 12, 3, 0, 0, 0, time.UTC)) || status.NotConverged != nil {
 		t.Errorf("got %+v, %v", status, err)
@@ -638,9 +640,7 @@ func TestGivenUpCommitIsPushedAgain(t *testing.T) {
 					if lost {
 						want = "gruntled_apply_gave_up 1"
 					}
-					if !e.hasMetric(t, want) {
-						t.Errorf("after going back, there is no %s", want)
-					}
+					eventually(t, want+" after going back", func() bool { return e.hasMetric(t, want) })
 					if restart {
 						stop()
 						e.start(t)
@@ -1075,6 +1075,8 @@ func TestDriftCheckThatCannotBeRecorded(t *testing.T) {
 	e.waitForPoll(t)
 	nextDay()
 	e.waitForRuns(t, "drift", 1)
+	// The server records the end of a check after the end of its run.
+	e.waitForDrift(t, 1)
 	writable := readOnly(t, e.state())
 	nextDay()
 	const problem = "what was applied may be forgotten after a restart"
