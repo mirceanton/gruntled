@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -27,13 +28,22 @@ func TestServerProcess(t *testing.T) {
 	if os.Getenv("SERVER_CLOCK") == "fixed" {
 		server.AdvanceClock(t)
 	}
-	if err := server.Run(t.Context(), os.Stdout); err != nil {
+	ctx, stop := signal.NotifyContext(t.Context(), syscall.SIGTERM)
+	defer stop()
+	if err := server.Run(ctx, os.Stdout); err != nil {
 		t.Fatal(err)
 	}
 }
 
 // startKillable starts a server in a process of its own. kill sends it SIGKILL, and leaves alone what it has started.
 func (e *environment) startKillable(t *testing.T) (kill func()) {
+	t.Helper()
+	_, kill = e.startStoppable(t)
+	return kill
+}
+
+// startStoppable is startKillable, but the server can be told to stop too.
+func (e *environment) startStoppable(t *testing.T) (stop, kill func()) {
 	t.Helper()
 	command := exec.Command(os.Args[0], "-test.run=^TestServerProcess$")
 	command.Env = append(os.Environ(), "SERVER_TO_KILL=yes")
@@ -48,7 +58,12 @@ func (e *environment) startKillable(t *testing.T) (kill func()) {
 		_ = command.Wait()
 	}
 	t.Cleanup(kill)
-	return kill
+	return func() {
+		t.Helper()
+		if err := command.Process.Signal(syscall.SIGTERM); err != nil {
+			t.Fatal(err)
+		}
+	}, kill
 }
 
 type savedAttempts struct {
@@ -1170,5 +1185,38 @@ func TestCrashWithAnyRiskIsNotRepeated(t *testing.T) {
 			}
 			e.expectLost(t, commit)
 		})
+	}
+}
+
+// No poll tries that again once the server stops.
+func TestTimeLimitThatCannotBeSavedAtFirst(t *testing.T) {
+	e := applying(t)
+	e.started(t)()
+	t.Setenv("GRUNTLED_RUN_TIMEOUT", "5s")
+	told, release := e.windsDown(t)
+	stop, kill := e.startStoppable(t)
+	commit := e.push(t, "network", create)
+	eventually(t, "the apply", func() bool { return exists(filepath.Join(e.calls, "started-apply")) })
+	writable := readOnly(t, e.state())
+	eventually(t, "the time limit", told)
+	stop()
+	eventually(t, "the stop", func() bool { return strings.Contains(e.log.String(), "the server finishes the apply that is running") })
+	// A poll that was running ends too.
+	time.Sleep(500 * time.Millisecond)
+	if saved := e.lastApplied(t); strings.Contains(saved, `"too_long": true`) {
+		t.Fatalf("it was saved too early: %s", saved)
+	}
+	writable()
+	eventually(t, "the time limit on disk", func() bool { return strings.Contains(e.lastApplied(t), `"too_long": true`) })
+	kill()
+	release()
+	e.waitForTerragrunt(t)
+	remove(t, filepath.Join(e.calls, "broken-apply"))
+	e.start(t)
+	e.check(t, commit)
+	e.waitForPoll(t)
+	e.waitForPoll(t)
+	if applies, attempts := e.of(t, "apply"), e.applyAttempts(t); len(applies) != 1 || !attempts.GaveUp {
+		t.Errorf("got applies %v and attempts %+v", applies, attempts)
 	}
 }

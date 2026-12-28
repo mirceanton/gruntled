@@ -422,8 +422,9 @@ a restart loses none and tries them right away. The waits between attempts to pl
   attempt would take as long, and create again whatever this one was stopped at. So the limit has to be longer than the longest apply,
   including the plan before it.
 - Once an apply has reached the limit, nothing that happens while it ends changes that, such as a signal, an interrupt or too little space. The server
-  notes the limit in `last-applied.json` right away, so the next one knows about it even after a crash. If it is also uncertain whether a state was
-  lost, that comes first.
+  notes the limit in `last-applied.json` right away, so the next one knows about it even after a crash. If that fails, it tries again every second
+  until the apply has ended. The one exception is a server that is killed before it could write that. The next one then treats the attempt like any
+  other that was killed. If it is also uncertain whether a state was lost, that comes first.
 - If the repo has hooks, an apply that reached the limit counts as one that may have lost a state, like one that had to be interrupted. See "Crash
   recovery".
 - If the plan failed before the limit, the server's check whether it is to blame itself gets the same limit again. Otherwise

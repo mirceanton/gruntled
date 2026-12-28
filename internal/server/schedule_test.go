@@ -1,7 +1,9 @@
 package server
 
 import (
+	"log/slog"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/mirceanton/gruntled/internal/cron"
@@ -48,4 +50,29 @@ func TestTimetable(t *testing.T) {
 	if at := newTimetable(nil).passed(); !at.IsZero() {
 		t.Errorf("got %s without a schedule", at)
 	}
+}
+
+// The last apply can end right after a time has passed, before anybody has asked for that.
+func TestTimeJustBeforeTheEnd(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		advance := AdvanceClock(t)
+		daily, err := cron.Parse("0 3 * * *")
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := config{stateDir: t.TempDir(), applySchedule: daily, driftSchedule: daily, pollInterval: time.Hour}
+		a := loaded(t, c)
+		seeing(t, a, worldCommits[0])
+		s := &server{config: c, applies: a, log: slog.New(slog.DiscardHandler), applyTimes: newTimetable(daily), driftTimes: newTimetable(daily)}
+		worked, ended := make(chan struct{}), make(chan struct{})
+		go func() { s.watchSchedules(worked); close(ended) }()
+		synctest.Wait()
+		advance(24 * time.Hour)
+		close(worked)
+		<-ended
+		// This is what the next server knows.
+		if next := loaded(t, c).saved; !next.ApplyDue || !next.Drift.Pending {
+			t.Errorf("got %+v", next)
+		}
+	})
 }

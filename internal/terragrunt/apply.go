@@ -264,6 +264,9 @@ func onlyLackedSpace(found []foundUnit, units []Unit, applies string) bool {
 
 var errScratch = errors.New("can't write to the scratch directory")
 
+// ErrNoDirectory means that the directory to search doesn't exist, and that nothing else is wrong.
+var ErrNoDirectory = errors.New("there is no such directory")
+
 // UnsavedState returns the files under dir in which OpenTofu saved state that it couldn't save in the right place, whichever
 // run it was. If there is an error too, there can be more of them.
 func UnsavedState(dir string) ([]string, error) {
@@ -272,7 +275,8 @@ func UnsavedState(dir string) ([]string, error) {
 		return nil, err
 	}
 	var files []string
-	var problems error
+	var problems, missing error
+	root := realPath(dir)
 	searched := make(map[string]bool)
 	var search func(dir string)
 	search = func(dir string) {
@@ -286,6 +290,8 @@ func UnsavedState(dir string) ([]string, error) {
 			switch {
 			case errors.Is(err, fs.ErrNotExist) && path != dir:
 				// Another run, such as a plan, has just deleted its own downloads.
+			case errors.Is(err, fs.ErrNotExist) && path == root:
+				missing = err
 			case err != nil:
 				// Go on with the rest.
 				problems = errors.Join(problems, err)
@@ -299,9 +305,12 @@ func UnsavedState(dir string) ([]string, error) {
 		})
 		problems = errors.Join(problems, err)
 	}
-	search(dir)
+	search(root)
+	if missing != nil && problems == nil {
+		problems = ErrNoDirectory
+	}
 	slices.Sort(files)
-	return slices.Compact(files), problems
+	return slices.Compact(files), errors.Join(problems, missing)
 }
 
 // whereStateIs says where to find a state that OpenTofu couldn't save. On a full disk, it leaves an empty or incomplete file

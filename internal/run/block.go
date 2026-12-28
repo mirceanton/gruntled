@@ -27,6 +27,9 @@ var ErrBlocked = errors.New("applies are blocked, because an earlier one may not
 // errFoundUnsaved means that this run was the first to notice an unsaved state, so its log says where that is.
 var errFoundUnsaved = errors.New("there is an errored.tfstate in the working directory")
 
+// searchToUnblock is how Unblock searches a directory. Tests replace it.
+var searchToUnblock = terragrunt.UnsavedState
+
 // ErrNotBlocked means that there is nothing to unblock.
 var ErrNotBlocked = errors.New("applies aren't blocked")
 
@@ -221,7 +224,11 @@ func Unblock(config Config) (looked []string, err error) {
 		if _, err := os.Stat(dir); errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
-		found, err := terragrunt.UnsavedState(dir)
+		found, err := searchToUnblock(dir)
+		if errors.Is(err, terragrunt.ErrNoDirectory) && len(found) == 0 {
+			// The server has just deleted this checkout. It keeps the unsaved states of one in its work directory.
+			continue
+		}
 		if err != nil && len(found) == 0 {
 			return looked, errors.New("applies stay blocked, because not every directory can be searched for an errored.tfstate")
 		}

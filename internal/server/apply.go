@@ -509,15 +509,23 @@ func (s *server) apply(ctx context.Context, head string) (id string, err error) 
 	config.Unsaved = s.applies.keep
 	s.backlog.start(toApply(head))
 	// The server can be killed while the apply ends.
-	saved := make(chan struct{})
+	ended, saved := make(chan struct{}), make(chan struct{})
 	forget := context.AfterFunc(limited, func() {
 		defer close(saved)
-		if errors.Is(limited.Err(), context.DeadlineExceeded) {
-			// If this can't be saved, the next poll tries again.
-			_ = s.applies.tooLong(head)
+		if !errors.Is(limited.Err(), context.DeadlineExceeded) {
+			return
+		}
+		// Once the server stops, no poll would try this again.
+		for s.applies.tooLong(head) != nil {
+			select {
+			case <-ended:
+				return
+			case <-time.After(time.Second):
+			}
 		}
 	})
 	outcome, err := run.Execute(limited, config, result.KindApply)
+	close(ended)
 	if !forget() {
 		<-saved
 	}

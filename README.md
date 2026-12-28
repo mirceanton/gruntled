@@ -369,7 +369,8 @@ The deployment of `gruntled serve` isn't documented yet. This is how to watch it
   - A failed apply is tried again, as described [above](#applying). A newer push replaces it.
   - One that takes longer than `GRUNTLED_RUN_TIMEOUT` (`30m`) is stopped and not tried again, because it would only take as long again. So
     set the limit higher than your longest apply. It covers the plan before the apply too. This also holds if the server is stopped or killed while
-    that apply is still ending.
+    that apply is still ending. The one exception is a kill at a time when `GRUNTLED_STATE_DIR` hasn't been writable since the limit, for example
+    because the volume is full. Then the next server doesn't know about the limit and can apply the commit again.
   - When it is stopped, it lets a running apply finish. Set the container's stop timeout and `GRUNTLED_SHUTDOWN_TIMEOUT` (`15m`) to the same
     value, above your longest apply. One minute before it is over, or after half of it if that is later, the server interrupts the apply so that OpenTofu can
     save its state. The next server applies the commit again, except with hooks, see below. A hook that ignores the interrupt is killed after about 30 seconds,
