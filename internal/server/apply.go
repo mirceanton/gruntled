@@ -164,10 +164,10 @@ func (s *server) askSchedules() (err error) {
 }
 
 // pollBranch queues what the newest commit of the branch needs. It returns what waits for that, the results that must be posted
-// and what is wrong.
-func (s *server) pollBranch(ctx context.Context, blocked bool) (waiting []store.PullRequest, unposted []posting, problems []problem) {
+// and what is wrong. asked is false if it needed that commit, but couldn't ask for it.
+func (s *server) pollBranch(ctx context.Context, blocked bool) (waiting []store.PullRequest, unposted []posting, asked bool, problems []problem) {
 	if s.applies == nil || !s.applies.loaded() {
-		return nil, nil, nil
+		return nil, nil, true, nil
 	}
 	fail := func(message, why string, err error) {
 		if ctx.Err() == nil {
@@ -178,16 +178,16 @@ func (s *server) pollBranch(ctx context.Context, blocked bool) (waiting []store.
 		}
 	}
 	// If this fails, attempts that wait can still go on with the last commit that was found.
-	if found, err := s.forge.BranchHead(ctx, s.config.branch); err != nil {
+	found, confirmed, err := s.newest(ctx)
+	asked = err == nil
+	if err != nil {
 		fail("could not look for new commits to apply", "", err)
-	} else if first, err := s.applies.see(found); err != nil {
+	} else if first, skipped, err := s.applies.see(found, s.config.comparison(), confirmed); err != nil {
 		fail("nothing is applied", stateProblem, err)
 	} else {
 		if first {
 			s.log.Info("nobody knows what was applied before, so nothing is applied until the next change. Checking for drift instead", "commit", found)
 		}
-		skipped, err := s.applies.skipSchedule()
-		s.remembered(err)
 		if skipped {
 			s.log.Warn("the scheduled apply is skipped, because the newest commit may not be applied again. Push another one", "commit", found)
 		}
@@ -219,7 +219,18 @@ func (s *server) pollBranch(ctx context.Context, blocked bool) (waiting []store.
 			unposted = append(unposted, posting{pr: pullRequest{PullRequest: toApply(run.Head())}, part: checkPart, apply: run})
 		}
 	}
-	return waiting, unposted, problems
+	return waiting, unposted, asked, problems
+}
+
+// newest returns the newest commit of the branch. confirmed means that the answer can't be outdated. It is only asked for that way if
+// the server would forget something, because that takes longer.
+func (s *server) newest(ctx context.Context) (head string, confirmed bool, err error) {
+	head, err = s.forge.BranchHead(ctx, s.config.branch)
+	if err != nil || !s.applies.confirms(head, s.config.comparison()) {
+		return head, false, err
+	}
+	head, err = s.forge.FetchHead(ctx, s.config.branch)
+	return head, err == nil, err
 }
 
 // postApply posts the check of an apply on its commit.
@@ -337,7 +348,7 @@ func (s *server) apply(ctx context.Context, head string) (id string, err error) 
 	}
 	number, err := s.applies.begin(head)
 	if err != nil {
-		return id, reason.Wrap("GRUNTLED_STATE_DIR can't be written to, so no apply can start", err)
+		return id, err
 	}
 	limited, space, stop := s.limit(ctx)
 	defer stop()

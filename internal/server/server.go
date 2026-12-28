@@ -250,15 +250,17 @@ func (s *server) poll(ctx context.Context) (available bool) {
 		s.pollProblems.update(s, loading, false)
 		return !errors.Is(err, forge.ErrUnavailable)
 	}
-	s.monitor.pollWorked()
-	if s.beat != nil {
-		replace(s.beat, struct{}{})
-	}
 	// Plans that are older than the last apply don't count, so this comes before anything about pull requests.
-	waiting, unposted, problems := s.pollBranch(ctx, blocked != nil)
+	waiting, unposted, asked, problems := s.pollBranch(ctx, blocked != nil)
+	if asked {
+		s.monitor.pollWorked()
+		if s.beat != nil {
+			replace(s.beat, struct{}{})
+		}
+	}
 	problems = append(loading, problems...)
 	// This comes before the plans are queued, because they take their titles from it.
-	s.saveStatus(open, blocked)
+	s.saveStatus(open, blocked, asked)
 	toAnswer := s.toAnswer(open)
 	isCurrent := func(commit store.PullRequest) bool {
 		return slices.ContainsFunc(toAnswer, func(pr pullRequest) bool { return pr.PullRequest == commit })
@@ -385,11 +387,19 @@ func (s *server) unchanged(pr store.PullRequest) bool {
 }
 
 // saveStatus saves what a poll found, because the private UI has no access to GitHub.
-func (s *server) saveStatus(open []pullRequest, blocked *store.Blocked) {
+func (s *server) saveStatus(open []pullRequest, blocked *store.Blocked, worked bool) {
 	status := store.ServerStatus{Repo: s.config.github.Repo, Branch: s.config.branch, PolledAt: time.Now(), Blocked: blocked,
 		// Rounded up, so that a short interval doesn't look like an unknown one.
 		PollInterval:  int64(math.Ceil(s.config.pollInterval.Seconds())),
 		RetainApplies: int64(math.Ceil(s.config.retention.Applies.Seconds())), RetainRuns: int64(math.Ceil(s.config.retention.Others.Seconds()))}
+	if !worked {
+		last, err := store.ReadServerStatus(s.config.run.Results)
+		if err != nil || last == nil {
+			// Without a poll that worked, there is no time to show.
+			return
+		}
+		status.PolledAt = last.PolledAt
+	}
 	if s.applies != nil {
 		status.NotConverged, status.DriftCheckCrashed, status.NextDriftCheck = s.applies.notConverged(), s.applies.checkCrashed(), s.nextDriftCheck()
 	}

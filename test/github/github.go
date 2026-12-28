@@ -4,6 +4,7 @@ package github
 
 import (
 	"bytes"
+	"cmp"
 	"compress/gzip"
 	"crypto"
 	"crypto/rand"
@@ -96,6 +97,7 @@ type Server struct {
 	onCheck   func(*http.Request) int
 	onComment func(*http.Request) int
 	onBranch  func(*http.Request) int
+	outdated  string
 	onIssue   func(*http.Request) int
 	issues    []Issue
 	// mayUseIssues means that the App has the Issues permission.
@@ -255,6 +257,14 @@ func (s *Server) OnBranch(hook func(*http.Request) (status int)) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.onBranch = hook
+}
+
+// AnswerBranch makes the API say that this is the newest commit of every branch, or tell the truth again if it is empty. The real one can
+// be outdated for a while. Git isn't.
+func (s *Server) AnswerBranch(commit string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.outdated = commit
 }
 
 // OnIssue is OnCheck for requests about issues.
@@ -619,7 +629,10 @@ func (s *Server) getBranch(bare string) http.HandlerFunc {
 			reply(w, http.StatusNotFound, map[string]string{"message": "Not Found"})
 			return
 		}
-		reply(w, http.StatusOK, map[string]any{"ref": name, "object": map[string]string{"type": "commit", "sha": strings.TrimSpace(string(commit))}})
+		s.mu.Lock()
+		answer := cmp.Or(s.outdated, strings.TrimSpace(string(commit)))
+		s.mu.Unlock()
+		reply(w, http.StatusOK, map[string]any{"ref": name, "object": map[string]string{"type": "commit", "sha": answer}})
 	}
 }
 

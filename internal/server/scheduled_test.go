@@ -7,6 +7,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -639,6 +642,11 @@ func TestGivenUpCommitIsPushedAgain(t *testing.T) {
 					}
 					e.force(t, before)
 					e.waitForHead(t, before)
+					if lost && settings[0] == "GRUNTLED_APPLY_ON_PUSH" {
+						// What the other one has changed may be missing in a state, so this one is applied again. Then nothing is lost any more.
+						e.waitForRuns(t, "apply", 2)
+						lost = false
+					}
 					e.waitForPoll(t)
 					want := "gruntled_apply_gave_up 0"
 					if lost {
@@ -680,27 +688,176 @@ func TestGivenUpCommitIsPushedAgain(t *testing.T) {
 
 // A state directory that nobody can write to is one problem, and not one for each poll.
 func TestDueApplyThatCannotBeSaved(t *testing.T) {
-	e, nextDay := scheduled(t, "GRUNTLED_APPLY_SCHEDULE")
-	e.started(t)
+	for _, setting := range []string{"GRUNTLED_APPLY_ON_PUSH", "GRUNTLED_APPLY_SCHEDULE"} {
+		t.Run(setting, func(t *testing.T) {
+			e, nextDay := scheduled(t, setting)
+			e.started(t)
+			hold := filepath.Join(e.calls, "hold")
+			write(t, hold, "")
+			e.waitForPoll(t)
+			writable := readOnly(t, e.state())
+			e.push(t, "network", create)
+			nextDay()
+			const problem = "what was applied may be forgotten after a restart"
+			eventually(t, "the problem", func() bool { return strings.Contains(e.log.String(), problem) })
+			for range 10 {
+				e.waitForPoll(t)
+			}
+			// The first line is from the attempt, and the second from the polls that go on trying to save what it left.
+			forgotten, failed := strings.Count(e.log.String(), problem), strings.Count(e.log.String(), "could not apply")
+			if forgotten > 2 || failed > 1 {
+				t.Errorf("reported %d and %d times", forgotten, failed)
+			}
+			writable()
+			remove(t, hold)
+			e.waitForRuns(t, "apply", 1)
+		})
+	}
+}
+
+// giveUp pushes a commit whose apply reaches the time limit during its plan.
+func (e *environment) giveUp(t *testing.T, nextDay func()) (commit string) {
+	t.Helper()
 	hold := filepath.Join(e.calls, "hold")
 	write(t, hold, "")
-	e.waitForPoll(t)
-	writable := readOnly(t, e.state())
+	commit = e.push(t, "network", create)
+	e.waitForHead(t, commit)
 	nextDay()
-	eventually(t, "the time", func() bool { return strings.Contains(e.log.String(), "an apply is due") })
-	for range 10 {
+	eventually(t, "the end of the attempt", func() bool { return e.applyAttempts(t).GaveUp })
+	remove(t, hold)
+	return commit
+}
+
+// A commit is new when it is pushed again, whatever main had in between and even if nothing was done about that.
+func TestGivenUpCommitIsPushedAgainAfterAnother(t *testing.T) {
+	for _, setting := range []string{"GRUNTLED_APPLY_ON_PUSH", "GRUNTLED_APPLY_SCHEDULE"} {
+		t.Run(setting+", documentation", func(t *testing.T) {
+			e, nextDay := scheduled(t, setting)
+			t.Setenv("GRUNTLED_RUN_TIMEOUT", "3s")
+			e.push(t, "network", noChanges)
+			stop := e.started(t)
+			between := e.push(t, "", "")
+			e.waitForHead(t, between)
+			e.waitForPoll(t)
+			commit := e.giveUp(t, nextDay)
+			e.force(t, between)
+			e.waitForHead(t, between)
+			e.waitForPoll(t)
+			if setting == "GRUNTLED_APPLY_ON_PUSH" && !e.hasMetric(t, "gruntled_apply_gave_up 0") {
+				t.Error("the metric says that something is missing, although nothing is")
+			}
+			stop()
+			e.start(t)
+			e.waitForPoll(t)
+			e.force(t, commit)
+			e.waitForHead(t, commit)
+			nextDay()
+			e.waitForApplied(t, commit)
+		})
+		t.Run(setting+", while something else runs", func(t *testing.T) {
+			e, nextDay := scheduled(t, setting)
+			t.Setenv("GRUNTLED_RUN_TIMEOUT", "3s")
+			e.push(t, "network", noChanges)
+			e.started(t)
+			commit := e.giveUp(t, nextDay)
+			started, hold := filepath.Join(e.calls, "started"), filepath.Join(e.calls, "hold")
+			_ = os.Remove(started)
+			write(t, hold, "")
+			e.open(t, 1)
+			eventually(t, "the plan", func() bool { return exists(started) })
+			between := e.push(t, "network", noChanges)
+			e.waitForHead(t, between)
+			e.force(t, commit)
+			e.waitForHead(t, commit)
+			remove(t, hold)
+			nextDay()
+			e.waitForApplied(t, commit)
+		})
+	}
+}
+
+// GitHub can answer with an older commit for a while. That isn't a push.
+func TestOutdatedAnswerForgetsNothing(t *testing.T) {
+	e, nextDay := scheduled(t, "GRUNTLED_APPLY_ON_PUSH", "GRUNTLED_APPLY_SCHEDULE")
+	t.Setenv("GRUNTLED_RUN_TIMEOUT", "3s")
+	before := e.push(t, "network", noChanges)
+	stop := e.started(t)
+	e.giveUp(t, nextDay)
+	for range 2 {
+		e.github.AnswerBranch(before)
+		e.waitForHead(t, before)
+		e.waitForPoll(t)
+		e.github.AnswerBranch("")
+		e.waitForPoll(t)
+		e.waitForPoll(t)
+		if attempts := e.applyAttempts(t); !attempts.GaveUp || !e.hasMetric(t, "gruntled_apply_gave_up 1") || len(e.of(t, "apply")) != 1 {
+			t.Errorf("got attempts %+v and applies %v", attempts, e.of(t, "apply"))
+		}
+		stop()
+		stop = e.start(t)
 		e.waitForPoll(t)
 	}
-	if n := strings.Count(e.log.String(), "what was applied may be forgotten after a restart"); n != 1 {
-		t.Errorf("reported %d times", n)
+}
+
+// Without the newest commit, nothing is applied, however well everything else works. So nothing may say that all is well.
+func TestPollWithoutTheBranch(t *testing.T) {
+	polled := func(e *environment) time.Time {
+		status, err := store.ReadServerStatus(e.results)
+		if err != nil || status == nil {
+			t.Fatalf("got %v, %v", status, err)
+		}
+		return status.PolledAt
 	}
-	// Attempts to apply it wait longer each time.
-	if n := strings.Count(e.log.String(), "could not apply"); n < 1 || n > 9 {
-		t.Errorf("tried %d times", n)
+	lastPoll := func(e *environment) time.Time {
+		found := regexp.MustCompile(`(?m)^gruntled_last_successful_poll_timestamp_seconds (.*)$`).FindStringSubmatch(e.metrics(t))
+		seconds, err := strconv.ParseFloat(found[1], 64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// status.json has no fractions, and a restart takes the time from there.
+		return time.Unix(int64(seconds), 0)
 	}
-	writable()
-	remove(t, hold)
-	e.waitForRuns(t, "apply", 1)
+	for _, setting := range []string{"GRUNTLED_APPLY_ON_PUSH", "GRUNTLED_APPLY_SCHEDULE", "GRUNTLED_DRIFT_SCHEDULE", "none"} {
+		t.Run(setting, func(t *testing.T) {
+			e := setUp(t)
+			switch setting {
+			case "GRUNTLED_APPLY_ON_PUSH":
+				t.Setenv(setting, "true")
+			case "none":
+			default:
+				t.Setenv(setting, "0 3 1 1 *")
+			}
+			beats := monitoringService(t, nil)
+			stop := e.start(t)
+			eventually(t, "a heartbeat", func() bool { return beats.Load() > 0 })
+			e.waitForPoll(t)
+			e.github.OnBranch(func(*http.Request) int { return http.StatusNotFound })
+			e.waitForPoll(t)
+			e.waitForPoll(t)
+			beat, status, metric := beats.Load(), polled(e), lastPoll(e)
+			time.Sleep(1100 * time.Millisecond)
+			e.check(t, e.open(t, 1))
+			e.waitForPoll(t)
+			works := setting == "none"
+			if got := []bool{beats.Load() > beat, polled(e).After(status), lastPoll(e).After(metric)}; !slices.Equal(got, []bool{works, works, works}) {
+				t.Errorf("the heartbeat, status.json and the metric go on: %v, want %t", got, works)
+			}
+			if found, err := store.ReadServerStatus(e.results); err != nil || len(found.PullRequests) != 1 {
+				t.Errorf("got %+v, %v", found, err)
+			}
+			if works {
+				return
+			}
+			stop()
+			e.start(t)
+			e.waitForPoll(t)
+			if got := lastPoll(e); !got.Equal(metric) {
+				t.Errorf("got %s after a restart, want %s", got, metric)
+			}
+			e.github.OnBranch(nil)
+			eventually(t, "a poll that works", func() bool { return beats.Load() > beat && polled(e).After(status) && lastPoll(e).After(metric) })
+		})
+	}
 }
 
 // What is missing dates from the attempt, not from the restart.

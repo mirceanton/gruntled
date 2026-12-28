@@ -56,7 +56,7 @@ func (k monitoredKind) has(outcome store.Outcome) bool {
 // metrics returns everything in Prometheus' text format, or an error if the saved runs can't be read.
 func (s *server) metrics() ([]byte, error) {
 	var out bytes.Buffer
-	metric(&out, "gruntled_last_successful_poll_timestamp_seconds", "When GitHub last listed the pull requests, or 0 if it never did.")
+	metric(&out, "gruntled_last_successful_poll_timestamp_seconds", "When a poll last listed the pull requests and, if the server applies or checks for drift, found the branch. It is 0 if none ever did.")
 	sample(&out, "gruntled_last_successful_poll_timestamp_seconds", unix(s.monitor.lastPoll()))
 	metric(&out, "gruntled_apply_blocked", "Whether applies are blocked because a state may not be saved. Also 1 if nobody knows.")
 	sample(&out, "gruntled_apply_blocked", one(s.blockedApplies() != nil))

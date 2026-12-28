@@ -19,6 +19,8 @@ type Forge interface {
 	ListPullRequests(ctx context.Context) ([]PullRequest, error)
 	// BranchHead returns the full hash of a branch's newest commit.
 	BranchHead(ctx context.Context, branch string) (commit string, err error)
+	// FetchHead returns the same, but asks where the commits are fetched from. That takes longer, and is never outdated.
+	FetchHead(ctx context.Context, branch string) (commit string, err error)
 	// Fetch updates a branch of the bare repo in dir and adds a commit to it. It creates the repo if needed.
 	Fetch(ctx context.Context, dir, branch, commit string) error
 	// FetchBranch is Fetch without a commit. After a Fetch that failed, an error means that the commit isn't the reason.

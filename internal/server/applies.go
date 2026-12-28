@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/mirceanton/gruntled/internal/reason"
 	"github.com/mirceanton/gruntled/internal/result"
 	"github.com/mirceanton/gruntled/internal/run"
 	"github.com/mirceanton/gruntled/internal/store"
@@ -77,6 +78,10 @@ type applyAttempts struct {
 	Scheduled bool `json:"scheduled,omitempty"`
 	// Blocked means that a run says that applies are blocked. The commit is applied once they aren't any more.
 	Blocked bool `json:"blocked,omitempty"`
+	// Outdated means that the branch had another commit since an attempt began. So once that has ended, all of this is forgotten.
+	Outdated bool `json:"outdated,omitempty"`
+	// Postponed means that it only waits because of GitHub or the server.
+	Postponed bool `json:"postponed,omitempty"`
 	waiting
 }
 
@@ -113,6 +118,13 @@ func (k *applyAttempts) takeBack(known *applied) {
 	if k.Running {
 		k.Count, k.Running, k.Applying = k.Count-1, false, false
 		k.wantAgain(known)
+	}
+}
+
+// tryNow ends the wait, unless the commit may be the reason for it.
+func (k *applyAttempts) tryNow() {
+	if k.Postponed {
+		k.Postponed, k.waiting = false, waiting{}
 	}
 }
 
@@ -254,11 +266,13 @@ func (a *applies) load(mayBeLost func() bool) (crashed string, err error) {
 	}
 	before := saved
 	saved.unscheduled(a.onSchedule, a.checksDrift)
+	// An older version of gruntled only said these about the attempts.
+	saved.GaveUp = saved.GaveUp || saved.Attempts.GaveUp
 	if saved.Attempts.stateMayBeLost() {
-		// An older version of gruntled only said this about the attempts.
-		saved.GaveUp = true
 		saved.lose(saved.Attempts.Head)
 	}
+	// The reason may be gone by now.
+	saved.Attempts.tryNow()
 	a.saved, a.unread = saved, nil
 	if !saved.Attempts.Running && !saved.Drift.Running {
 		if saved != before {
@@ -324,7 +338,7 @@ func now() time.Time { return time.Now().UTC().Round(0) }
 
 // end ends an attempt that counts. why is empty if another one is worth it.
 func (a *applies) end(known *applied, attempts *applyAttempts, why gaveUpFor) {
-	attempts.Running, attempts.Applying = false, false
+	attempts.Running, attempts.Applying, attempts.Postponed = false, false, false
 	if why == "" && attempts.Count >= a.retry.Attempts {
 		why = allAttempts
 	}
@@ -369,30 +383,67 @@ func (a *applies) outdates(lastRun string) bool {
 	return a.unread == nil && a.saved.Run != lastRun
 }
 
-// see remembers the newest commit of the branch. If the server has never applied anything, that is where it starts: it takes
-// the commit for applied, and checks for drift instead. first says so. After an error, it has to be called again.
-func (a *applies) see(head string) (first bool, err error) {
+// confirms reports whether head has to be confirmed before see is called with it. GitHub can answer with an older commit for a while, and
+// a single answer like that must not make the server forget anything.
+func (a *applies) confirms(head, settings string) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	return a.saved.confirms(head, settings)
+}
+
+func (k applied) confirms(head, settings string) bool {
+	return k.Attempts.Head != "" && k.Attempts.Head != head || k.at(head, settings) != k
+}
+
+// at returns what is known once the branch is at head. If another commit comes again after that, it is a new push.
+func (k applied) at(head, settings string) applied {
+	switch other := k.Attempts.Head != head; {
+	case k.Attempts.Running:
+		k.Attempts.Outdated = k.Attempts.Outdated || other
+	case other || k.Attempts.Outdated:
+		// Lost keeps those that may have lost a state.
+		k.Attempts = applyAttempts{}
+		if k.unchanged(head, settings) && !k.Partial && k.Lost == "" {
+			k.GaveUp = false
+		}
+	}
+	if !k.of(head).repeatable() {
+		k.ApplyDue = false
+	}
+	return k
+}
+
+// unchanged reports whether head is known to change no infrastructure files compared to the last successful apply.
+func (k applied) unchanged(head, settings string) bool {
+	return head == k.Commit || k.Unchanged == unchangedBranch{head, k.Commit, settings}
+}
+
+// see remembers the newest commit of the branch. If the server has never applied anything, that is where it starts: it takes
+// the commit for applied, and checks for drift instead. first says so. After an error, it has to be called again. skipped means that a
+// scheduled apply was due, but may not apply this commit.
+func (a *applies) see(head, settings string, confirmed bool) (first, skipped bool, err error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if !confirmed && a.saved.confirms(head, settings) {
+		// An attempt has started or ended since the caller asked. The next poll confirms it.
+		return false, false, nil
+	}
 	a.head = head
-	if known := &a.saved; known.Commit == head && !known.Partial && known.Lost == "" && known.Attempts.Head != head &&
-		known.Attempts != (applyAttempts{}) && !known.Attempts.Running {
-		// The branch is back at what was applied last, and nothing of it is missing. If the other commit comes again, that is a new push.
-		known.Attempts, known.GaveUp = applyAttempts{}, false
-		// If this fails, saveRest reports it and tries again.
-		_ = a.save()
-	}
-	if a.saved.Commit != "" || !a.applying() {
-		return false, nil
-	}
 	before := a.saved
+	if before.Commit != "" || !a.applying() {
+		if a.saved = before.at(head, settings); a.saved != before {
+			// If this fails, saveRest reports it and tries again.
+			_ = a.save()
+		}
+		return false, before.ApplyDue && !a.saved.ApplyDue, nil
+	}
 	a.saved = applied{Commit: head, ApplyDue: before.ApplyDue, Drift: driftCheck{Pending: true, First: true, DueSince: before.Drift.DueSince}}
 	if err := a.save(); err != nil {
 		// Without the file, the next server would start at a newer commit and never apply what is in between.
 		a.saved = before
-		return false, err
+		return false, false, err
 	}
-	return true, nil
+	return true, false, nil
 }
 
 // applying reports whether this server applies anything.
@@ -400,16 +451,10 @@ func (a *applies) applying() bool { return a != nil && (a.onPush || a.onSchedule
 
 // scheduleApply asks for an apply of the newest commit, even if it is the one that was applied last.
 func (a *applies) scheduleApply() error {
-	return a.update(func(known *applied) { known.ApplyDue = true })
-}
-
-// skipSchedule forgets that an apply is due if the newest commit may not be applied again. Only call it if that commit is known.
-func (a *applies) skipSchedule() (skipped bool, err error) {
-	if known, head := a.about(); !known.ApplyDue || known.of(head).repeatable() {
-		// Every poll calls this, and an update would try again to save whatever couldn't be saved, and report it each time.
-		return false, nil
-	}
-	return true, a.update(func(known *applied) { known.ApplyDue = false })
+	return a.update(func(known *applied) {
+		known.ApplyDue = true
+		known.Attempts.tryNow()
+	})
 }
 
 // scheduleDrift asks for a drift check, unless one is waiting already. One that is running has begun before this time, so there has to be
@@ -499,19 +544,23 @@ func (k applied) of(head string) applyAttempts {
 // next says what to do about the newest commit of the branch. wanted means that it still has to be applied, and due that this
 // can start now.
 func (a *applies) next(settings string, blocked bool) (head string, wanted, due bool) {
-	known, head := a.about()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	known, head := a.saved, a.head
 	if head == "" || known.Commit == "" {
 		return head, false, false
 	}
 	attempts := known.of(head)
+	// An attempt that can't be saved must not start. Each poll tries to save what is missing, and the first one that can goes on.
+	due = attempts.due() && !a.unsaved
 	scheduled := attempts.repeatable() && (known.ApplyDue || attempts.Running && attempts.Scheduled)
-	changed := known.Partial || head != known.Commit && known.Unchanged != unchangedBranch{head, known.Commit, settings}
+	changed := known.Partial || known.Lost != "" || !known.unchanged(head, settings)
 	switch {
 	case a.onPush && changed && !attempts.GaveUp:
-		return head, true, attempts.due() && (!attempts.Blocked || !blocked)
+		return head, true, due && (!attempts.Blocked || !blocked)
 	case a.applying() && scheduled:
 		// Nothing says on the commit that this one waits for the end of a block, because it may be applied already.
-		return head, true, attempts.due() && !blocked
+		return head, true, due && !blocked
 	}
 	return head, false, false
 }
@@ -537,24 +586,32 @@ func (a *applies) updateAttempts(head string, change func(*applied, *applyAttemp
 	})
 }
 
-// begin records that an attempt starts, and returns its number. After an error it must not start.
+// begin records that an attempt starts, and returns its number. After an error it must not start. That is also so if the branch has
+// another commit by now, because the attempts for this one would replace what is known about that.
 func (a *applies) begin(head string) (number int, err error) {
-	err = a.updateAttempts(head, func(known *applied, attempts *applyAttempts) {
-		if attempts.GaveUp {
-			*attempts = applyAttempts{Head: head}
-		}
-		// Another time that passes from now on asks for another apply.
-		attempts.Scheduled, known.ApplyDue = known.ApplyDue, false
-		attempts.Began = now()
-		attempts.Count, attempts.Running, attempts.Applying, attempts.Blocked = attempts.Count+1, true, false, false
-		number = attempts.Count
-	})
-	if err != nil {
-		// Otherwise every poll would try again and report it.
-		_ = a.postpone(head)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if head != a.head {
+		return 0, errOutdated
 	}
-	return number, err
+	before := a.saved
+	attempts := before.of(head)
+	if attempts.GaveUp {
+		attempts = applyAttempts{Head: head}
+	}
+	attempts.Began = now()
+	attempts.Count, attempts.Running, attempts.Applying, attempts.Blocked, attempts.Postponed = attempts.Count+1, true, false, false, false
+	// Another time that passes from now on asks for another apply.
+	attempts.Scheduled, a.saved.ApplyDue = before.ApplyDue, false
+	a.saved.Attempts = attempts
+	if err := a.save(); err != nil {
+		a.saved = before
+		return 0, reason.Wrap("GRUNTLED_STATE_DIR can't be written to, so no apply can start", err)
+	}
+	return attempts.Count, nil
 }
+
+var errOutdated = reason.New("there is a newer commit already")
 
 // started records that something may be applied from now on. After an error, nothing may be.
 func (a *applies) started(head string) error {
@@ -573,6 +630,7 @@ func (a *applies) cancel(head string) error {
 func (a *applies) postpone(head string) error {
 	return a.updateAttempts(head, func(known *applied, attempts *applyAttempts) {
 		attempts.takeBack(known)
+		attempts.Postponed = true
 		attempts.postpone(a.shortest)
 	})
 }

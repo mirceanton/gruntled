@@ -20,7 +20,7 @@ type ServerStatus struct {
 	// Repo is owner/name, and Branch is the one that gets applied.
 	Repo   string `json:"repo"`
 	Branch string `json:"branch"`
-	// PolledAt is when GitHub last listed the pull requests.
+	// PolledAt is when a poll last worked. If the server needs the newest commit of the branch, one that couldn't ask for it didn't.
 	PolledAt     time.Time         `json:"polled_at"`
 	PullRequests []OpenPullRequest `json:"pull_requests"`
 	// PollInterval is how many seconds the server waits between polls while GitHub is available. It is 0 if that isn't known.

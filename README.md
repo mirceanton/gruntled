@@ -356,7 +356,8 @@ Nothing in the UI can change anything. The pages also work without JavaScript.
     that covers every unit and finds nothing closes the issue.
   - Two servers for the same repo share that issue, so turn it on for only one of them.
 - `GRUNTLED_HEARTBEAT_URL` is called after each poll that worked, so that an outside service notices when the server or its whole machine is
-  down. The address is never logged.
+  down. If the server applies or checks for drift, a poll also fails when `GRUNTLED_BRANCH` can't be found, for example after it was renamed.
+  The address is never logged.
 - [`examples/prometheus-alerts.yml`](examples/prometheus-alerts.yml) has alert rules for all of this.
 - `GRUNTLED_RETAIN_APPLIES` (`90d`) and `GRUNTLED_RETAIN_RUNS` (`30d`) say how long applies and other runs are kept. The last run of
   each kind with each result always stays, and so does that of each open pull request. So does an apply that never said how it

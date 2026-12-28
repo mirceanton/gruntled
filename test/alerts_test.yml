@@ -84,8 +84,8 @@ tests:
         exp_alerts:
           - exp_labels: {severity: critical, job: gruntled, instance: a}
             exp_annotations: &poll
-              summary: gruntled hasn't reached GitHub for 15 minutes
-              description: New commits aren't noticed. The log of the server says why.
+              summary: gruntled couldn't look for new commits for 15 minutes
+              description: GitHub can't be reached, or GRUNTLED_BRANCH doesn't exist any more. The log of the server says why.
           - exp_labels: {severity: critical, job: gruntled, instance: b}
             exp_annotations: *poll
 

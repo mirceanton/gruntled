@@ -101,6 +101,28 @@ func (g *GitHub) BranchHead(ctx context.Context, branch string) (string, error) 
 	return found.Object.SHA, nil
 }
 
+// headLimit is how long FetchHead may take.
+const headLimit = 30 * time.Second
+
+// FetchHead implements Forge.
+func (g *GitHub) FetchHead(ctx context.Context, branch string) (commit string, err error) {
+	// The server doesn't notice anything else meanwhile.
+	limited, cancel := context.WithTimeout(ctx, headLimit)
+	defer cancel()
+	token, err := g.signIn(limited)
+	if err != nil {
+		return "", err
+	}
+	commit, err = git.RemoteHead(limited, g.config.GitURL, authorization(token), branch)
+	switch {
+	case err != nil:
+		return "", unavailable(err)
+	case !commitHash.MatchString(commit):
+		return "", reason.New("GitHub doesn't have the branch")
+	}
+	return commit, nil
+}
+
 // Fetch implements Forge.
 func (g *GitHub) Fetch(ctx context.Context, dir, branch, commit string) error {
 	return g.fetch(ctx, func(header string) error { return git.Fetch(ctx, dir, g.config.GitURL, header, branch, commit) })
@@ -116,7 +138,7 @@ func (g *GitHub) fetch(ctx context.Context, fetch func(header string) error) err
 	if err != nil {
 		return err
 	}
-	err = fetch("Authorization: Basic " + base64.StdEncoding.EncodeToString([]byte("x-access-token:"+token)))
+	err = fetch(authorization(token))
 	switch {
 	case err == nil:
 		return nil
@@ -131,6 +153,10 @@ func (g *GitHub) fetch(ctx context.Context, fetch func(header string) error) err
 	default:
 		return reason.Wrap("the clone can't be updated", err)
 	}
+}
+
+func authorization(token string) (header string) {
+	return "Authorization: Basic " + base64.StdEncoding.EncodeToString([]byte("x-access-token:"+token))
 }
 
 func unavailable(err error) error {

@@ -1,6 +1,7 @@
 package forge_test
 
 import (
+	"errors"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -128,5 +129,19 @@ func TestBranchHead(t *testing.T) {
 	}
 	if got, err := g.BranchHead(t.Context(), "missing"); err == nil || got != "" {
 		t.Errorf("got %q, %v for a branch that doesn't exist", got, err)
+	}
+	// Git finds this name too when it looks for the other one.
+	hub.Checkout(t, "a/refs/heads/release/v1")
+	hub.Push(t)
+	hub.AnswerBranch(strings.Repeat("a", 40))
+	if got, err := g.FetchHead(t.Context(), "release/v1"); err != nil || got != commit {
+		t.Errorf("got %s, %v from git, want %s", got, err, commit)
+	}
+	if got, err := g.FetchHead(t.Context(), "missing"); err == nil || got != "" || errors.Is(err, forge.ErrUnavailable) {
+		t.Errorf("got %q, %v from git for a branch that doesn't exist", got, err)
+	}
+	hub.SetDown(true)
+	if got, err := g.FetchHead(t.Context(), "release/v1"); !errors.Is(err, forge.ErrUnavailable) || got != "" {
+		t.Errorf("got %q, %v from git during an outage", got, err)
 	}
 }

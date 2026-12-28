@@ -168,6 +168,10 @@ func (s *simulation) BranchHead(context.Context, string) (string, error) {
 	return "", errors.New("not in this simulation")
 }
 
+func (s *simulation) FetchHead(context.Context, string) (string, error) {
+	return "", errors.New("not in this simulation")
+}
+
 func (s *simulation) FetchBranch(context.Context, string, string) error {
 	return errors.New("not in this simulation")
 }

@@ -28,8 +28,8 @@ groups:
         labels:
           severity: critical
         annotations:
-          summary: gruntled hasn't reached GitHub for 15 minutes
-          description: New commits aren't noticed. The log of the server says why.
+          summary: gruntled couldn't look for new commits for 15 minutes
+          description: GitHub can't be reached, or GRUNTLED_BRANCH doesn't exist any more. The log of the server says why.
 
       - alert: GruntledAppliesBlocked
         expr: gruntled_apply_blocked{job="gruntled"} == 1

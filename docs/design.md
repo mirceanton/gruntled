@@ -721,7 +721,8 @@ Plans don't lock, so they can't leave a stale lock behind. After an apply change
 
 On the server, this comes before it:
 
-1. Each poll asks for the newest commit of `main`, if applying or checking for drift is turned on. If that fails, the PRs are polled all the same.
+1. Each poll asks for the newest commit of `main`, if applying or checking for drift is turned on. If that fails, for example because the branch was
+   renamed, the PRs are planned all the same, but the poll doesn't count as successful, see section 11. Otherwise nobody would notice that nothing is applied.
 2. The server cleans up, reads the secrets and checks itself, as for a plan.
 3. It writes the attempt to `last-applied.json`, fetches `main` and compares it with the last successful apply. If no infrastructure
    file differs, nothing is applied and no check is posted, unless a schedule asked for the apply.
@@ -738,7 +739,8 @@ The checkout is deleted before the next plan, drift check or apply, unless there
 `errored.tfstate` in it. If there is such a file without a block, the server adds one.
 
 An attempt that fails in these steps doesn't count, because GitHub or the server is to blame. It is repeated after a wait that
-starts at the poll interval and doubles, up to 15 minutes. A commit that can't be checked out for a reason of its own, such as an
+starts at the poll interval and doubles, up to 15 minutes. A restart and a scheduled time end that wait, because the reason may be gone.
+While `last-applied.json` can't be saved, no attempt starts. Each poll tries to save it, and the attempt starts with the first one that can. A commit that can't be checked out for a reason of its own, such as an
 `errored.tfstate` in it, fails at once and isn't tried again. Every attempt from the plan on counts. Until an attempt gets to that,
 the commit has no check, and only the server's log says what is wrong, such as a missing secret.
 
@@ -750,7 +752,7 @@ start.
 
 | What happens | `attempts` in `last-applied.json` | What the server does next |
 |---|---|---|
-| `main` has a new commit | Those of the commit before are forgotten | Starts an attempt |
+| `main` has another commit | Those of the commit before are forgotten. If an attempt for that is running, it becomes `outdated`, and they are forgotten when it ends | Starts an attempt if something has to be applied |
 | An attempt starts | `count` is one higher, `running` | Fetches and compares |
 | No infrastructure file differs | Empty. `unchanged` names the commit | Nothing |
 | Applies are blocked | `count` is one lower, `blocked` | Waits for `gruntled unblock`, then starts an attempt |
@@ -765,9 +767,14 @@ start.
 | The server is killed while `running` | The next server treats it as a failed attempt, or sets `gave_up` if there is a block or an `errored.tfstate` | As after a failed attempt |
 | The server is killed while `applying` | `gave_up` | Nothing until the next push |
 
-Going back to an earlier commit counts as a new push. If `main` goes back to what was applied last and nothing is missing, the attempts for the other
-commit are forgotten, so it is applied if it comes again. The exception is a commit that may have lost a state. `lost_state` names each of these until another commit was
-applied successfully, whatever `main` had in between, and the next commit is applied even if it changes no infrastructure files. If `GRUNTLED_BRANCH` is changed, the newest commit of the new branch is compared with the last
+Going back to an earlier commit counts as a new push. So a commit that was given up is applied if it comes again, whatever `main` had in between and
+even if nothing was done about that. The exception is a commit that may have lost a state. `lost_state` names each of these until another commit was
+applied successfully, and the next commit is applied even if it changes no infrastructure files or is what was applied last.
+
+GitHub's API can answer with an older commit for a while. A single answer like that must not make the server forget attempts or a scheduled apply. So
+before it forgets anything, it asks the git remote for the newest commit as well, and takes that. If it can't, the poll counts as one that couldn't ask for `main`.
+
+If `GRUNTLED_BRANCH` is changed, the newest commit of the new branch is compared with the last
 successful apply like any other, so it is applied at once if infrastructure files differ.
 
 **If something can't be saved** at the end of an apply, for example because a volume is full, the server first makes space: it deletes the
@@ -975,7 +982,8 @@ A run's directory is created and deleted under a name that starts with `.tmp-` a
 ### `status.json`
 
 The UI container can't reach GitHub, so the server saves what it learns there after every successful poll, but not
-when it lists the PRs again before a post. After a poll that couldn't list them, it only updates `blocked`:
+when it lists the PRs again before a post. After a poll that couldn't list them, it only updates `blocked`. After one that listed them but
+couldn't ask for a `main` that the server needs, it updates everything but `polled_at`. If there never was a successful poll, it saves nothing then:
 
 ```json
 {
@@ -1385,7 +1393,7 @@ All variables use the `GRUNTLED_` prefix.
 | `RETRY_MAX_BACKOFF` | `15m` | Longest wait |
 | `RETAIN_APPLIES` | `90d` | How long to keep applies |
 | `RETAIN_RUNS` | `30d` | How long to keep other runs |
-| `HEARTBEAT_URL` | empty | Called with GET after each successful poll, for at most 10 seconds. It never delays a poll |
+| `HEARTBEAT_URL` | empty | Called with GET after each successful poll, see section 11, for at most 10 seconds. It never delays a poll |
 | `SHUTDOWN_TIMEOUT` | `15m` | Must match the container's stop timeout |
 | `SECRETS_DIR` | `/secrets` | Where secret files are read from |
 | `RESULTS_DIR` | `/data/results` in the image, see section 4 | Where runs are saved |
@@ -1473,7 +1481,7 @@ What the pages do where the mocks leave it open, or show something that isn't sa
 - The history says how long runs are kept only if a server has saved that, because nothing else deletes them.
 - The history lists the newest 1,000 runs. Older ones still open from their links, and the overview looks through all runs for the
   last apply, the last drift check and the plans of open PRs.
-- If the last poll was more than the poll interval plus 20 minutes ago, the header says that there is no news from it, whatever
+- If the last successful poll was more than the poll interval plus 20 minutes ago, the header says that there is no news from it, whatever
   the last run says. "Applies blocked" comes before what is running.
 - Times are in the time zone that `TZ` names, or UTC.
 
@@ -1506,7 +1514,7 @@ The server answers `/metrics` in Prometheus' text format, and `/healthz`. All me
 
 | Metric | Use |
 |---|---|
-| `gruntled_last_successful_poll_timestamp_seconds` | App has stopped working |
+| `gruntled_last_successful_poll_timestamp_seconds` | App has stopped working, or `main` is gone |
 | `gruntled_last_run_timestamp_seconds{kind,result}` | Schedules have stopped running |
 | `gruntled_run_duration_seconds{kind}` | Slow runs |
 | `gruntled_units{kind,status}` | Failed or blocked units |
@@ -1524,7 +1532,7 @@ because a hook of a plan can cause a block too, and is 1 if the blocks can't be 
   `unknown` is normal before the first check, while an apply is running, and after an apply until the next check. It is also `unknown` if
   `last-applied.json` can't be read. So `unknown` raises no alert, but too long without a check that worked does.
 - `gruntled_apply_gave_up` is 1 from the moment a commit is given up, for whatever reason, until an apply succeeds or `main` goes back to what
-  was applied last without anything missing. If a state may be lost, only an apply ends it. A restart doesn't change it. It is also 1 if `last-applied.json` can't be
+  was applied last, or to a commit that is known to change no infrastructure files since, without anything missing. If a state may be lost, only an apply ends it. A restart doesn't change it. It is also 1 if `last-applied.json` can't be
   read, or can't be written at a first start, because nothing is applied then.
 - `result` is `planned`, `failed`, `interrupted`, `not_finished` or `unknown` for a plan. The time is when the last saved run with that
   result ended, or started if its end isn't known.
@@ -1540,6 +1548,8 @@ because a hook of a plan can cause a block too, and is 1 if the blocks can't be 
   infrastructure files or that is never planned doesn't count, even if saving or posting that has failed so far. It is missing until GitHub has listed the PRs. A commit
   of `main` that has to be applied counts as well, also while it waits for another attempt or for the end of a block, and so does a
   drift check that is due.
+- A poll is successful if it could list the PRs and, if applying or checking for drift is turned on, ask for the newest commit of `main`. The
+  heartbeat and `polled_at` in `status.json` follow the same rule.
 - The times and units come from the results directory, so they survive a restart. A time is 0 if there is none. For polls,
   that is long enough ago to raise an alert. For drift checks it isn't: the alert also needs a schedule that has existed for the whole period.
 - One rule covers all ages, for the times in the metrics and for the periods after which runs are deleted. They stay right if the
