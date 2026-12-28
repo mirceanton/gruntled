@@ -47,7 +47,7 @@ func TestStandInKeepsTheJournal(t *testing.T) {
 		{name: "OpenTofu is killed", tofu: asks + "kill -9 $$"},
 		{name: "the stand-in is killed", tofu: asks + killed},
 		// OpenTofu has no lock before the question. Someone else can have it.
-		{name: "the stand-in is killed before the question", tofu: killed, lock: aboutLock, safe: true},
+		{name: "the stand-in is killed before the question", tofu: "sleep 1; " + killed, lock: aboutLock, safe: true},
 		{name: "the stand-in is killed before it answers", tofu: strings.Replace(asks, "read", "while ! grep -q locked \"$JOURNAL\"; do sleep 0.01; done; "+killed+"read", 1), lock: aboutLock, safe: true, left: true},
 		{name: "a script during the plan", args: hook, onPath: true, planning: true, safe: true},
 		{name: "a script is killed during the plan", tofu: killed, args: hook, onPath: true, planning: true},

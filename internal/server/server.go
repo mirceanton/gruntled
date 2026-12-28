@@ -152,7 +152,8 @@ func newServer(config config, github forge.Forge, log *slog.Logger) *server {
 	if err != nil {
 		s.report("attempts to plan a pull request may be forgotten", reason.Wrap(stateProblem, err))
 	}
-	// A run of the command line can be in there too, but only a server's applies and plans hold on to a commit of GitHub.
+	// This server has started none yet and no other one is running, so these were killed. The command line can use the directory too, but
+	// Unended leaves out its runs. After an error, the rest stays as it is.
 	unended, err := store.Unended(config.run.Results)
 	if err != nil {
 		s.report("some runs of an earlier server may never be marked as interrupted", reason.Wrap("GRUNTLED_RESULTS_DIR can't be read", err))

@@ -1678,7 +1678,8 @@ Levels 1 to 3 are self-contained: one command starts the containers, runs the te
 They also run in CI. Level 3 must cover:
 
 - A container killed mid-apply, one stopped normally mid-apply, and one that can't wait for the apply when it is stopped.
-- A lock that a killed apply left, and one of someone else in its place.
+- A lock that a killed apply is proven to have held, and one that someone else in the same container took while the apply was running.
+- A server that is killed while a hook runs a plain `tofu apply`, during the plan and during the apply.
 - A second container on the same volume, and one that starts after another was killed.
 - A plan that is outdated, and one that never ends.
 - A PR that crashes the server at each attempt, and one with links that would need more memory than the server has.

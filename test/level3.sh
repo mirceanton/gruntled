@@ -277,6 +277,18 @@ docker kill "${prefix}stopping" >/dev/null
 docker exec "${prefix}stops" touch /data/killed
 wait_for_file stops /data/restart
 docker start "${prefix}stopping" >/dev/null
+for hook in hook-plan hook-apply; do
+  wait_for_file stops "/data/$hook" stopping
+  docker kill "${prefix}stopping" >/dev/null
+  docker start "${prefix}stopping" >/dev/null
+  # Until the server has found out what happened, it is too early for this.
+  until docker exec "${prefix}stops" grep -q '"gave_up": true' /data/state/last-applied.json; do sleep 0.5; done
+  if ! output=$(docker exec "${prefix}stopping" gruntled unblock 2>&1); then
+    echo "FAIL: unblock didn't clear the block after $hook: $output" >&2
+    exit 1
+  fi
+  docker exec "${prefix}stops" touch "/data/$hook-unblocked"
+done
 wait_for_file stops /data/locked-again stopping
 docker kill "${prefix}stopping" >/dev/null
 docker exec "${prefix}stops" touch /data/killed-again
@@ -345,8 +357,8 @@ done
 
 # The end of the tests that began before those about applies.
 expect_tests stops stopping
-wait_for_log stopping "someone else has locked the state of a unit"
-if [[ $(docker logs "${prefix}stopping" 2>&1) == *someone@elsewhere* ]]; then
+wait_for_log stopping "the state of a unit is locked"
+if [[ $(docker logs "${prefix}stopping" 2>&1) == *"$(docker inspect --format '{{.Config.Hostname}}' "${prefix}stopping")"* ]]; then
   echo "FAIL: the server's log says who holds a lock" >&2
   exit 1
 fi
