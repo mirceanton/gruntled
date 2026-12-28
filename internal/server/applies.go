@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -40,6 +41,9 @@ type applied struct {
 	ApplyDue bool `json:"apply_due,omitempty"`
 	// GaveUp means that some commit was given up since the last successful apply.
 	GaveUp bool `json:"apply_gave_up,omitempty"`
+	// Lost has the commits that may have lost a state since the last successful apply, with spaces between them. Attempts is only about
+	// the newest commit.
+	Lost string `json:"lost_state,omitempty"`
 	// Drift is the drift check that has to be done, and Checked is what the last one found. An apply that starts forgets that.
 	Drift   driftCheck  `json:"drift_check,omitzero"`
 	Checked driftResult `json:"last_drift_check,omitzero"`
@@ -250,9 +254,10 @@ func (a *applies) load(mayBeLost func() bool) (crashed string, err error) {
 	}
 	before := saved
 	saved.unscheduled(a.onSchedule, a.checksDrift)
-	if saved.Attempts.GaveUp && saved.Attempts.Why == "" {
-		// An older version of gruntled only said this about the commit.
+	if saved.Attempts.stateMayBeLost() {
+		// An older version of gruntled only said this about the attempts.
 		saved.GaveUp = true
+		saved.lose(saved.Attempts.Head)
 	}
 	a.saved, a.unread = saved, nil
 	if !saved.Attempts.Running && !saved.Drift.Running {
@@ -307,6 +312,13 @@ func (k *applied) partial(began time.Time) {
 	k.Drift, k.Checked = k.Drift.afterApply(), driftResult{}
 }
 
+// lose records that a commit may have lost a state.
+func (k *applied) lose(head string) {
+	if !slices.Contains(strings.Fields(k.Lost), head) {
+		k.Lost = strings.TrimSpace(k.Lost + " " + head)
+	}
+}
+
 // now returns a time that is the same after it was saved and read.
 func now() time.Time { return time.Now().UTC().Round(0) }
 
@@ -317,6 +329,9 @@ func (a *applies) end(known *applied, attempts *applyAttempts, why gaveUpFor) {
 		why = allAttempts
 	}
 	attempts.GaveUp, attempts.Why, attempts.waiting = why != "", why, waiting{}
+	if attempts.stateMayBeLost() {
+		known.lose(attempts.Head)
+	}
 	if attempts.GaveUp {
 		// The next time of the schedule is soon enough. One that has passed since the attempt began still counts.
 		known.GaveUp, attempts.Scheduled = true, false
@@ -360,12 +375,12 @@ func (a *applies) see(head string) (first bool, err error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.head = head
-	if known := &a.saved; known.GaveUp && known.Commit == head && !known.Partial && known.Attempts.Head != head && !known.Attempts.stateMayBeLost() {
-		// The branch is back at what was applied last, and nothing of it is missing.
-		known.GaveUp = false
-		if err := a.save(); err != nil {
-			return false, err
-		}
+	if known := &a.saved; known.Commit == head && !known.Partial && known.Lost == "" && known.Attempts.Head != head &&
+		known.Attempts != (applyAttempts{}) && !known.Attempts.Running {
+		// The branch is back at what was applied last, and nothing of it is missing. If the other commit comes again, that is a new push.
+		known.Attempts, known.GaveUp = applyAttempts{}, false
+		// If this fails, saveRest reports it and tries again.
+		_ = a.save()
 	}
 	if a.saved.Commit != "" || !a.applying() {
 		return false, nil
@@ -390,16 +405,11 @@ func (a *applies) scheduleApply() error {
 
 // skipSchedule forgets that an apply is due if the newest commit may not be applied again. Only call it if that commit is known.
 func (a *applies) skipSchedule() (skipped bool, err error) {
-	if known, _ := a.about(); !known.ApplyDue {
+	if known, head := a.about(); !known.ApplyDue || known.of(head).repeatable() {
 		// Every poll calls this, and an update would try again to save whatever couldn't be saved, and report it each time.
 		return false, nil
 	}
-	err = a.update(func(known *applied) {
-		if known.ApplyDue && !known.of(a.head).repeatable() {
-			known.ApplyDue, skipped = false, true
-		}
-	})
-	return skipped, err
+	return true, a.update(func(known *applied) { known.ApplyDue = false })
 }
 
 // scheduleDrift asks for a drift check, unless one is waiting already. One that is running has begun before this time, so there has to be
@@ -431,7 +441,8 @@ func (a *applies) toCheck() (commit string, converged bool) {
 func (a *applies) gaveUp() bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.unread != nil || a.saved.GaveUp
+	// Without a commit to start from, nothing is applied until that can be saved.
+	return a.unread != nil || a.saved.GaveUp || a.saved.Commit == "" && a.unsaved
 }
 
 // driftState returns one of driftStates.
@@ -478,6 +489,9 @@ func (a *applies) checkCrashed() *time.Time {
 func (k applied) of(head string) applyAttempts {
 	if k.Attempts.Head == head {
 		return k.Attempts
+	}
+	if slices.Contains(strings.Fields(k.Lost), head) {
+		return applyAttempts{Head: head, GaveUp: true, Why: lostState}
 	}
 	return applyAttempts{Head: head}
 }
@@ -536,7 +550,8 @@ func (a *applies) begin(head string) (number int, err error) {
 		number = attempts.Count
 	})
 	if err != nil {
-		_ = a.cancel(head)
+		// Otherwise every poll would try again and report it.
+		_ = a.postpone(head)
 	}
 	return number, err
 }

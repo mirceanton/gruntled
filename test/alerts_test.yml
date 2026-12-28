@@ -118,7 +118,7 @@ tests:
           - exp_labels: {severity: critical, job: gruntled, instance: a}
             exp_annotations:
               summary: gruntled gave up applying a commit
-              description: Push another commit once the cause is fixed. GRUNTLED_APPLY_SCHEDULE only tries this one again if it neither took too long nor may have lost a state. The log of the server says why. This alert lasts until an apply succeeds.
+              description: Push another commit once the cause is fixed. GRUNTLED_APPLY_SCHEDULE only tries this one again if it neither took too long nor may have lost a state. The log of the server says why. This alert lasts until an apply succeeds or the branch goes back to what was applied last with nothing missing.
       - {eval_time: 14m, alertname: GruntledApplyGaveUp}
 
   - name: drift, then a check that isn't complete, then a failed apply

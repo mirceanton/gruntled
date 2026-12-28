@@ -49,7 +49,8 @@ groups:
           summary: gruntled gave up applying a commit
           description: >-
             Push another commit once the cause is fixed. GRUNTLED_APPLY_SCHEDULE only tries this one again if it neither took too
-            long nor may have lost a state. The log of the server says why. This alert lasts until an apply succeeds.
+            long nor may have lost a state. The log of the server says why. This alert lasts until an apply succeeds
+            or the branch goes back to what was applied last with nothing missing.
 
       - alert: GruntledDrift
         expr: gruntled_drift_state{job="gruntled", state="drifted"} == 1

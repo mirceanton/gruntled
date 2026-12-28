@@ -331,7 +331,8 @@ Nothing in the UI can change anything. The pages also work without JavaScript.
   - One that takes longer than `GRUNTLED_RUN_TIMEOUT` (`30m`) is stopped and not tried again, because it would only take as long again. So
     set the limit higher than your longest apply. It covers the plan before the apply too.
   - An apply during which the server was killed isn't tried again either, because a state may be lost. The log says so. Push a new commit.
-  - Going back to an older commit counts as a new push, even if that commit was applied or given up before.
+  - Going back to an older commit counts as a new push, even if that commit was applied or given up before. Only
+    one that may have lost a state has to wait until another commit was applied.
   - Changing `GRUNTLED_BRANCH` applies the new branch at once if its infrastructure files differ from what was applied last.
   - As long as the server can't apply at all, for example because a secret is missing or a volume is full, the commit gets no check. Only the
     log says why. The apply starts once that is solved.

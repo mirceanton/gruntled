@@ -21,6 +21,9 @@ func TestServerProcess(t *testing.T) {
 	if os.Getenv("SERVER_TO_KILL") == "" {
 		t.Skip("only startKillable runs this")
 	}
+	if os.Getenv("SERVER_CLOCK") == "fixed" {
+		server.AdvanceClock(t)
+	}
 	if err := server.Run(t.Context(), os.Stdout); err != nil {
 		t.Fatal(err)
 	}

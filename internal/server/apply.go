@@ -129,7 +129,7 @@ func (s *server) afterGivingUp(attempts applyAttempts) string {
 // at any time loses nothing.
 func (s *server) watchSchedules(ctx context.Context) {
 	for ctx.Err() == nil {
-		s.askSchedules()
+		_ = s.askSchedules()
 		// The clock can be changed, so this never sleeps for long.
 		wait := s.config.pollInterval
 		for _, table := range []*timetable{s.applyTimes, s.driftTimes} {
@@ -142,22 +142,25 @@ func (s *server) watchSchedules(ctx context.Context) {
 		case <-time.After(wait):
 		}
 	}
-	s.askSchedules()
+	// No poll comes after this one.
+	s.remembered(s.askSchedules())
 }
 
-// askSchedules saves what has to be done because its time has come. It is safe for concurrent use.
-func (s *server) askSchedules() {
+// askSchedules saves what has to be done because its time has come. If that fails, the next poll reports it and tries again. It is safe
+// for concurrent use.
+func (s *server) askSchedules() (err error) {
 	if s.applies == nil || !s.applies.loaded() {
-		return
+		return nil
 	}
 	if at := s.applyTimes.passed(); !at.IsZero() {
-		s.remembered(s.applies.scheduleApply())
+		err = s.applies.scheduleApply()
 		s.log.Info("an apply is due", "scheduled", at)
 	}
 	if at := s.driftTimes.passed(); !at.IsZero() {
-		s.remembered(s.applies.scheduleDrift(at))
+		err = errors.Join(err, s.applies.scheduleDrift(at))
 		s.log.Info("a drift check is due", "scheduled", at)
 	}
+	return err
 }
 
 // pollBranch queues what the newest commit of the branch needs. It returns what waits for that, the results that must be posted
@@ -486,7 +489,7 @@ func (s *server) fetchApply(ctx context.Context, head string) (wanted bool, err 
 	if newest != head {
 		return false, reason.Wrap("there is a newer commit already, which the next poll finds", errors.New(newest))
 	}
-	if known.Partial || lost || known.of(head).Scheduled {
+	if known.Partial || lost || known.Lost != "" || known.of(head).Scheduled {
 		return true, nil
 	}
 	changes, err := git.Compare(ctx, s.clone(), known.Commit, head)

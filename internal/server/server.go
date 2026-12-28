@@ -241,7 +241,7 @@ func (s *server) report(message string, err error, about ...any) {
 // results that must be posted. It reports whether GitHub was available.
 func (s *server) poll(ctx context.Context) (available bool) {
 	loading := s.loadApplies()
-	s.askSchedules()
+	_ = s.askSchedules()
 	open, err := s.list(ctx)
 	replace(s.polled, s.lists.add(s.linked(open), err == nil))
 	blocked := s.blockedApplies()

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -30,6 +31,8 @@ func scheduled(t *testing.T, settings ...string) (e *environment, nextDay func()
 		t.Setenv(name, value)
 	}
 	advance := server.AdvanceClock(t)
+	// For startKillable, whose server is another process.
+	t.Setenv("SERVER_CLOCK", "fixed")
 	return e, func() { advance(day) }
 }
 
@@ -600,26 +603,104 @@ func TestTimesDuringARun(t *testing.T) {
 	}
 }
 
-// After a commit that can't be checked out, going back leaves nothing to do.
-func TestGivenUpCommitIsTakenBack(t *testing.T) {
-	e, _ := scheduled(t, "GRUNTLED_APPLY_ON_PUSH")
-	stop := e.started(t)
-	stop()
-	var saved struct{ Commit string }
-	if err := json.Unmarshal([]byte(e.lastApplied(t)), &saved); err != nil {
-		t.Fatal(err)
-	}
-	for why, want := range map[string]string{"checkout": "0", "lost_state": "1"} {
-		write(t, filepath.Join(e.state(), "last-applied.json"), fmt.Sprintf(
-			`{"schema": 1, "commit": %q, "apply_gave_up": true, "attempts": {"head": %q, "count": 1, "gave_up": true, "gave_up_for": %q}}`,
-			saved.Commit, strings.Repeat("d", 40), why))
-		stop := e.start(t)
-		e.waitForPoll(t)
-		if !e.hasMetric(t, "gruntled_apply_gave_up "+want) {
-			t.Errorf("%s: the metric isn't %s", why, want)
+// force makes main point at a commit that was pushed before.
+func (e *environment) force(t *testing.T, commit string) {
+	t.Helper()
+	e.github.Checkout(t, "main")
+	for _, args := range [][]string{{"reset", "--quiet", "--hard", commit}, {"push", "--quiet", "--force", "origin", "main"}} {
+		if output, err := exec.Command("git", append([]string{"-C", e.github.Work}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("%v\n%s", err, output)
 		}
-		stop()
 	}
+}
+
+// Going back to what was applied last and then forward again is a new push, unless a state may be lost.
+func TestGivenUpCommitIsPushedAgain(t *testing.T) {
+	for _, settings := range [][]string{{"GRUNTLED_APPLY_ON_PUSH"}, {"GRUNTLED_APPLY_SCHEDULE"}} {
+		for _, restart := range []bool{false, true} {
+			for _, lost := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s, restart: %t, lost: %t", settings[0], restart, lost), func(t *testing.T) {
+					e, nextDay := scheduled(t, settings...)
+					t.Setenv("GRUNTLED_RUN_TIMEOUT", "3s")
+					before := e.push(t, "network", noChanges)
+					stop := e.started(t)
+					hold := filepath.Join(e.calls, "hold")
+					write(t, hold, "")
+					commit := e.push(t, "network", create)
+					e.waitForHead(t, commit)
+					nextDay()
+					eventually(t, "the end of the attempt", func() bool { return e.applyAttempts(t).GaveUp })
+					remove(t, hold)
+					if lost {
+						stop()
+						write(t, filepath.Join(e.state(), "last-applied.json"), strings.ReplaceAll(e.lastApplied(t), `"time_limit"`, `"lost_state"`))
+						stop = e.start(t)
+						e.waitForPoll(t)
+					}
+					e.force(t, before)
+					e.waitForHead(t, before)
+					e.waitForPoll(t)
+					want := "gruntled_apply_gave_up 0"
+					if lost {
+						want = "gruntled_apply_gave_up 1"
+					}
+					if !e.hasMetric(t, want) {
+						t.Errorf("after going back, there is no %s", want)
+					}
+					if restart {
+						stop()
+						e.start(t)
+						e.waitForPoll(t)
+					}
+					e.force(t, commit)
+					e.waitForHead(t, commit)
+					nextDay()
+					if !lost {
+						e.waitForApplied(t, commit)
+						return
+					}
+					e.waitForPoll(t)
+					e.waitForPoll(t)
+					if !e.hasMetric(t, want) || len(e.of(t, "apply")) != 1 {
+						t.Errorf("got applies %v and\n%s", e.of(t, "apply"), e.metrics(t))
+					}
+					// As the README says, an empty commit applies whatever is left.
+					next := e.push(t, "", "")
+					e.waitForHead(t, next)
+					nextDay()
+					e.waitForApplied(t, next)
+					if !e.hasMetric(t, "gruntled_apply_gave_up 0") {
+						t.Error("the metric stays after an apply")
+					}
+				})
+			}
+		}
+	}
+}
+
+// A state directory that nobody can write to is one problem, and not one for each poll.
+func TestDueApplyThatCannotBeSaved(t *testing.T) {
+	e, nextDay := scheduled(t, "GRUNTLED_APPLY_SCHEDULE")
+	e.started(t)
+	hold := filepath.Join(e.calls, "hold")
+	write(t, hold, "")
+	e.waitForPoll(t)
+	writable := readOnly(t, e.state())
+	nextDay()
+	eventually(t, "the time", func() bool { return strings.Contains(e.log.String(), "an apply is due") })
+	for range 10 {
+		e.waitForPoll(t)
+	}
+	if n := strings.Count(e.log.String(), "what was applied may be forgotten after a restart"); n != 1 {
+		t.Errorf("reported %d times", n)
+	}
+	// Attempts to apply it wait longer each time.
+	if n := strings.Count(e.log.String(), "could not apply"); n < 1 || n > 9 {
+		t.Errorf("tried %d times", n)
+	}
+	writable()
+	remove(t, hold)
+	e.waitForRuns(t, "apply", 1)
 }
 
 // What is missing dates from the attempt, not from the restart.
@@ -732,5 +813,17 @@ func TestScheduleNeverRepeats(t *testing.T) {
 				e.waitForPoll(t)
 			}
 		})
+	}
+}
+
+// Otherwise tests that kill a server could get an extra run at 03:00.
+func TestServerProcessHasTheFixedClock(t *testing.T) {
+	e, _ := scheduled(t, "GRUNTLED_DRIFT_SCHEDULE")
+	kill := e.startKillable(t)
+	eventually(t, "the status", func() bool { return exists(filepath.Join(e.results, "status.json")) })
+	kill()
+	status, err := store.ReadServerStatus(e.results)
+	if err != nil || status.NextDriftCheck == nil || !status.NextDriftCheck.Equal(time.Date(2027, 3, 11, 3, 0, 0, 0, time.UTC)) {
+		t.Errorf("got %+v, %v", status, err)
 	}
 }

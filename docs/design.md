@@ -765,7 +765,9 @@ start.
 | The server is killed while `running` | The next server treats it as a failed attempt, or sets `gave_up` if there is a block or an `errored.tfstate` | As after a failed attempt |
 | The server is killed while `applying` | `gave_up` | Nothing until the next push |
 
-Going back to an earlier commit counts as a new push. If `GRUNTLED_BRANCH` is changed, the newest commit of the new branch is compared with the last
+Going back to an earlier commit counts as a new push. If `main` goes back to what was applied last and nothing is missing, the attempts for the other
+commit are forgotten, so it is applied if it comes again. The exception is a commit that may have lost a state. `lost_state` names each of these until another commit was
+applied successfully, whatever `main` had in between, and the next commit is applied even if it changes no infrastructure files. If `GRUNTLED_BRANCH` is changed, the newest commit of the new branch is compared with the last
 successful apply like any other, so it is applied at once if infrastructure files differ.
 
 **If something can't be saved** at the end of an apply, for example because a volume is full, the server first makes space: it deletes the
@@ -1510,7 +1512,7 @@ The server answers `/metrics` in Prometheus' text format, and `/healthz`. All me
 | `gruntled_units{kind,status}` | Failed or blocked units |
 | `gruntled_volume_full{volume}` | No new runs start |
 | `gruntled_drift_state{state}` | Drifted, incomplete or not converged |
-| `gruntled_apply_gave_up` | All attempts have failed |
+| `gruntled_apply_gave_up` | A commit was given up |
 | `gruntled_apply_blocked` | Manual recovery needed |
 | `gruntled_queue_length` | Work is piling up |
 
@@ -1522,7 +1524,8 @@ because a hook of a plan can cause a block too, and is 1 if the blocks can't be 
   `unknown` is normal before the first check, while an apply is running, and after an apply until the next check. It is also `unknown` if
   `last-applied.json` can't be read. So `unknown` raises no alert, but too long without a check that worked does.
 - `gruntled_apply_gave_up` is 1 from the moment a commit is given up, for whatever reason, until an apply succeeds or `main` goes back to what
-  was applied last without anything missing. A restart doesn't change it. It is also 1 if `last-applied.json` can't be read.
+  was applied last without anything missing. If a state may be lost, only an apply ends it. A restart doesn't change it. It is also 1 if `last-applied.json` can't be
+  read, or can't be written at a first start, because nothing is applied then.
 - `result` is `planned`, `failed`, `interrupted`, `not_finished` or `unknown` for a plan. The time is when the last saved run with that
   result ended, or started if its end isn't known.
 - Each attempt of an apply is a run of its own, so the last apply is the last attempt. One whose state may not be saved counts as `failed`,
