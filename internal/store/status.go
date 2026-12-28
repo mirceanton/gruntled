@@ -20,7 +20,7 @@ type ServerStatus struct {
 	// Repo is owner/name, and Branch is the one that gets applied.
 	Repo   string `json:"repo"`
 	Branch string `json:"branch"`
-	// PolledAt is when GitHub last listed the pull requests.
+	// PolledAt is when a poll last worked. If the server needs the newest commit of the branch, one that couldn't ask for it didn't.
 	PolledAt     time.Time         `json:"polled_at"`
 	PullRequests []OpenPullRequest `json:"pull_requests"`
 	// PollInterval is how many seconds the server waits between polls while GitHub is available. It is 0 if that isn't known.
@@ -28,8 +28,13 @@ type ServerStatus struct {
 	// RetainApplies and RetainRuns are how many seconds applies and other runs are kept. They are 0 if that isn't known.
 	RetainApplies int64 `json:"retain_applies,omitempty"`
 	RetainRuns    int64 `json:"retain_runs,omitempty"`
-	// Blocked is set while applies are blocked, and NextDriftCheck while one is scheduled, which the server can't do yet.
-	Blocked        *Blocked   `json:"blocked,omitempty"`
+	// Blocked is set while applies are blocked.
+	Blocked *Blocked `json:"blocked,omitempty"`
+	// NotConverged is when the first apply started that didn't succeed since the last one that did. It is nil if there was none.
+	NotConverged *time.Time `json:"not_converged_since,omitempty"`
+	// DriftCheckCrashed is when the last drift check was given up because the server crashed during each attempt. It is nil if it wasn't.
+	DriftCheckCrashed *time.Time `json:"drift_check_crashed_at,omitempty"`
+	// NextDriftCheck is nil unless there is a schedule for it. One that is overdue is in the past.
 	NextDriftCheck *time.Time `json:"next_drift_check,omitempty"`
 }
 

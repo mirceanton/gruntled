@@ -168,6 +168,10 @@ func (s *simulation) BranchHead(context.Context, string) (string, error) {
 	return "", errors.New("not in this simulation")
 }
 
+func (s *simulation) FetchHead(context.Context, string) (string, error) {
+	return "", errors.New("not in this simulation")
+}
+
 func (s *simulation) FetchBranch(context.Context, string, string) error {
 	return errors.New("not in this simulation")
 }
@@ -192,6 +196,14 @@ func (s *simulation) UpsertComment(_ context.Context, summary result.PublicSumma
 	defer s.mu.Unlock()
 	s.comments[summary.PR] = append(s.comments[summary.PR], time.Since(s.start))
 	return true, nil
+}
+
+func (s *simulation) UpsertDriftIssue(context.Context, result.PublicSummary) error {
+	return errors.New("not in this simulation")
+}
+
+func (s *simulation) CloseDriftIssue(context.Context) error {
+	return errors.New("not in this simulation")
 }
 
 // listed returns when the server has listed pull requests. Unlike the fields, it can be used while the server runs.

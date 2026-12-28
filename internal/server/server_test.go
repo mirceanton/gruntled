@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/exec"
@@ -27,6 +28,7 @@ import (
 	"github.com/mirceanton/gruntled/internal/server"
 	"github.com/mirceanton/gruntled/internal/store"
 	"github.com/mirceanton/gruntled/internal/terragrunt"
+	"github.com/mirceanton/gruntled/internal/ui"
 	"github.com/mirceanton/gruntled/test/github"
 )
 
@@ -1985,6 +1987,11 @@ func TestInvalidConfiguration(t *testing.T) {
 		// Anything else could mean either.
 		"GRUNTLED_APPLY_ON_PUSH":      "yes",
 		"GRUNTLED_RETRY_MAX_ATTEMPTS": "0",
+		"GRUNTLED_APPLY_SCHEDULE":     "daily",
+		"GRUNTLED_DRIFT_SCHEDULE":     "0 0 31 2 *",
+		// Without a schedule, nothing would ever close it.
+		"GRUNTLED_DRIFT_ISSUE": "true",
+		"TZ":                   "Europe/Bukarest",
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Setenv(name, value)
@@ -1992,6 +1999,28 @@ func TestInvalidConfiguration(t *testing.T) {
 				t.Errorf("got error %v", err)
 			}
 		})
+	}
+}
+
+// Otherwise the server would post links to a UI that doesn't start.
+func TestPublicURLThatTheUIRefuses(t *testing.T) {
+	setUp(t)
+	for _, address := range []string{
+		"https://gruntled.example.invalid/a%2Fb", "https://gruntled.example.invalid/{id}", "https://gruntled.example.invalid/a//b",
+		"https://gruntled.example.invalid/.hidden", "https://:8080", "ftp://gruntled.example.invalid",
+		"https://gruntled.example.invalid/?a=b", "https://gruntled.example.invalid/#top", "https://user:pass@gruntled.example.invalid/",
+	} {
+		t.Setenv("GRUNTLED_PUBLIC_URL", address)
+		// If the server accepts it, it stops right away.
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		serverErr := server.Run(ctx, &syncBuffer{})
+		_, uiErr := ui.New(ui.Config{Results: t.TempDir(), PublicURL: address, Now: time.Now}, slog.New(slog.DiscardHandler))
+		for who, err := range map[string]error{"serve": serverErr, "ui": uiErr} {
+			if err == nil || !strings.Contains(err.Error(), "GRUNTLED_PUBLIC_URL") || strings.Contains(err.Error(), "pass") {
+				t.Errorf("%s: %s: got %v", address, who, err)
+			}
+		}
 	}
 }
 

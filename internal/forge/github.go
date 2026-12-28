@@ -101,6 +101,28 @@ func (g *GitHub) BranchHead(ctx context.Context, branch string) (string, error) 
 	return found.Object.SHA, nil
 }
 
+// headLimit is how long FetchHead may take.
+const headLimit = 30 * time.Second
+
+// FetchHead implements Forge.
+func (g *GitHub) FetchHead(ctx context.Context, branch string) (commit string, err error) {
+	// The server doesn't notice anything else meanwhile.
+	limited, cancel := context.WithTimeout(ctx, headLimit)
+	defer cancel()
+	token, err := g.signIn(limited)
+	if err != nil {
+		return "", err
+	}
+	commit, err = git.RemoteHead(limited, g.config.GitURL, authorization(token), branch)
+	switch {
+	case err != nil:
+		return "", unavailable(err)
+	case !commitHash.MatchString(commit):
+		return "", reason.New("GitHub doesn't have the branch")
+	}
+	return commit, nil
+}
+
 // Fetch implements Forge.
 func (g *GitHub) Fetch(ctx context.Context, dir, branch, commit string) error {
 	return g.fetch(ctx, func(header string) error { return git.Fetch(ctx, dir, g.config.GitURL, header, branch, commit) })
@@ -116,7 +138,7 @@ func (g *GitHub) fetch(ctx context.Context, fetch func(header string) error) err
 	if err != nil {
 		return err
 	}
-	err = fetch("Authorization: Basic " + base64.StdEncoding.EncodeToString([]byte("x-access-token:"+token)))
+	err = fetch(authorization(token))
 	switch {
 	case err == nil:
 		return nil
@@ -131,6 +153,10 @@ func (g *GitHub) fetch(ctx context.Context, fetch func(header string) error) err
 	default:
 		return reason.Wrap("the clone can't be updated", err)
 	}
+}
+
+func authorization(token string) (header string) {
+	return "Authorization: Basic " + base64.StdEncoding.EncodeToString([]byte("x-access-token:"+token))
 }
 
 func unavailable(err error) error {
@@ -197,6 +223,64 @@ func (g *GitHub) UpsertComment(ctx context.Context, summary result.PublicSummary
 	}
 	err = g.call(ctx, method, path, map[string]string{"body": comment(summary, g.link(summary))}, nil)
 	return err == nil, err
+}
+
+// UpsertDriftIssue implements Forge.
+func (g *GitHub) UpsertDriftIssue(ctx context.Context, summary result.PublicSummary) error {
+	found, err := g.findDriftIssues(ctx, "open")
+	if err == nil && len(found) == 0 {
+		found, err = g.findDriftIssues(ctx, "closed")
+	}
+	if err != nil {
+		return err
+	}
+	method, path := http.MethodPost, fmt.Sprintf("/repos/%s/issues", g.config.Repo)
+	content := map[string]string{"title": title(summary), "body": comment(summary, g.link(summary))}
+	if len(found) > 0 {
+		method, path = http.MethodPatch, fmt.Sprintf("%s/%d", path, found[0])
+		content["state"] = "open"
+	}
+	return g.call(ctx, method, path, content, nil)
+}
+
+// CloseDriftIssue implements Forge.
+func (g *GitHub) CloseDriftIssue(ctx context.Context) error {
+	found, err := g.findDriftIssues(ctx, "open")
+	if err != nil {
+		return err
+	}
+	for _, number := range found {
+		if err := g.call(ctx, http.MethodPatch, fmt.Sprintf("/repos/%s/issues/%d", g.config.Repo, number), map[string]string{"state": "closed"}, nil); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// findDriftIssues returns the numbers of the issues about drift that this App opened and that have a state. There is more than one
+// only if GitHub didn't list the first one soon enough. Anyone can write the same marker, and pull requests are listed as issues too.
+func (g *GitHub) findDriftIssues(ctx context.Context, state string) (numbers []int, err error) {
+	const perPage = 100
+	for page := 1; ; page++ {
+		var found []struct {
+			Number      int
+			Body        string
+			App         *postedBy `json:"performed_via_github_app"`
+			PullRequest *struct{} `json:"pull_request"`
+		}
+		path := fmt.Sprintf("/repos/%s/issues?state=%s&per_page=%d&page=%d", g.config.Repo, state, perPage, page)
+		if err := g.call(ctx, http.MethodGet, path, nil, &found); err != nil {
+			return nil, err
+		}
+		for _, issue := range found {
+			if issue.PullRequest == nil && g.own(issue.App) && strings.HasPrefix(issue.Body, commentMarker(result.PublicSummary{Kind: result.KindDrift})) {
+				numbers = append(numbers, issue.Number)
+			}
+		}
+		if len(found) < perPage || len(numbers) > 0 && state == "closed" {
+			return numbers, nil
+		}
+	}
 }
 
 // postedBy is the App that posted something. It is nil for a person.

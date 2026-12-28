@@ -40,6 +40,8 @@ const (
 	UnsavedState NotPlanned = "unsaved_state"
 	// AppliesBlocked means that an apply didn't start, because an earlier one may not have saved a state.
 	AppliesBlocked NotPlanned = "applies_blocked"
+	// NotConverged means that drift wasn't checked, because the last apply didn't succeed.
+	NotConverged NotPlanned = "not_converged"
 	// GaveUp means that every attempt to plan the commit failed, or never ended, for a reason that isn't certain.
 	GaveUp NotPlanned = "gave_up"
 )

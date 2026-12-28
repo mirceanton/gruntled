@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/mirceanton/gruntled/internal/result"
 	"github.com/mirceanton/gruntled/internal/store"
@@ -65,6 +66,17 @@ func (v *view) overview() overviewBody {
 		// Whatever it found was before the apply.
 		drift = nil
 	}
+	// The runs don't show this if a server was killed during an apply. The status can be older than the last apply.
+	var notConverged *time.Time
+	if v.server != nil && v.server.NotConverged != nil && (apply == nil || apply.StartedAt.Before(*v.server.NotConverged) || !applied) {
+		notConverged, drift = v.server.NotConverged, nil
+	}
+	// The runs don't show this either, because none of them has ended.
+	var crashed *time.Time
+	if v.server != nil && v.server.DriftCheckCrashed != nil && (drift == nil || drift.StartedAt.Before(*v.server.DriftCheckCrashed)) &&
+		(apply == nil || apply.StartedAt.Before(*v.server.DriftCheckCrashed)) {
+		crashed, drift = v.server.DriftCheckCrashed, nil
+	}
 	switch {
 	case v.unreadable:
 		body.Status = statusCard{Tone: "warn", Icon: "circle-question-mark", Title: "The server’s status can’t be read",
@@ -73,20 +85,30 @@ func (v *view) overview() overviewBody {
 		body.Status = v.headline(apply)
 		body.Status.Meta, body.Status.GitHub = nil, ""
 		body.Status.Text = "The apply was " + v.moment(apply.StartedAt).sentence() + ". " + body.Status.Text
+	case notConverged != nil:
+		body.Status = statusCard{Tone: "bad", Icon: "circle-x", Title: "The last apply didn’t succeed",
+			Text: "An apply that started " + v.moment(*notConverged).sentence() + " didn’t succeed, so nobody knows whether the infrastructure matches the code. " +
+				"Drift isn’t checked until an apply succeeds."}
+	case crashed != nil:
+		body.Status = statusCard{Tone: "bad", Icon: "circle-x", Title: "The last drift check failed",
+			Text: "gruntled was stopped during each attempt, the last time before " + v.moment(*crashed).sentence() + ". So nobody knows whether the infrastructure matches the code." + v.nextDriftCheck()}
 	case drift != nil:
 		body.Status = v.headline(drift)
 		body.Status.Meta, body.Status.GitHub = nil, ""
 	case apply != nil:
 		body.Status = statusCard{Tone: "ok", Icon: "circle-check", Title: "The last apply succeeded",
-			Text: amount(len(apply.Units), "unit") + " applied " + v.moment(apply.StartedAt).sentence() + ". Drift hasn’t been checked since."}
+			Text: amount(len(apply.Units), "unit") + " applied " + v.moment(apply.StartedAt).sentence() + ". Drift hasn’t been checked since." + v.nextDriftCheck()}
 	default:
 		body.Status = statusCard{Tone: "quiet", Icon: "radar", Title: "Drift hasn’t been checked yet",
-			Text: "After a drift check, this shows whether the infrastructure matches the code."}
+			Text: "After a drift check, this shows whether the infrastructure matches the code." + v.nextDriftCheck()}
 	}
 	if !applied {
 		text := "Infrastructure and code may differ until an apply succeeds."
 		if apply.AllApplied {
 			text = v.incomplete(apply)
+		}
+		if notConverged != nil && v.server.NextDriftCheck != nil {
+			text += " Drift isn’t checked until then."
 		}
 		body.Attention = append(body.Attention, attention{
 			Tone: "bad", Icon: "rocket", Title: v.headline(apply).Title, Text: text,

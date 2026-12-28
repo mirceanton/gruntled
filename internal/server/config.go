@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -12,8 +11,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mirceanton/gruntled/internal/clock"
+	"github.com/mirceanton/gruntled/internal/cron"
 	"github.com/mirceanton/gruntled/internal/forge"
 	"github.com/mirceanton/gruntled/internal/git"
+	"github.com/mirceanton/gruntled/internal/publicurl"
 	"github.com/mirceanton/gruntled/internal/reason"
 	"github.com/mirceanton/gruntled/internal/run"
 	"github.com/mirceanton/gruntled/internal/store"
@@ -33,12 +35,18 @@ type config struct {
 	retention store.Retention
 	// metricsAddress is where the metrics and the health check are served.
 	metricsAddress string
+	// heartbeatURL is called after each poll that worked, unless it is empty. It can hold a token, so it is private.
+	heartbeatURL string
 	// secretsDir holds one directory of secrets for Terragrunt and one for the server itself.
 	secretsDir, workDir, cacheDir, stateDir string
 	run                                     run.Config
 	// applyOnPush means that new commits on the branch are applied, and retry says how often.
 	applyOnPush bool
 	retry       run.Retry
+	// applySchedule and driftSchedule say when to apply the branch and to check for drift. They are nil if they are off. driftIssue
+	// means that the result of drift checks is shown in an issue.
+	applySchedule, driftSchedule *cron.Schedule
+	driftIssue                   bool
 	// infraPaths holds the patterns of the files that plans read, and infraSetting is what they were made from.
 	infraPaths   []string
 	infraSetting string
@@ -50,6 +58,7 @@ func configFromEnv(ctx context.Context) (config, error) {
 	c := config{
 		branch:         setting("BRANCH", "main"),
 		metricsAddress: metricsAddress(),
+		heartbeatURL:   setting("HEARTBEAT_URL", ""),
 		secretsDir:     setting("SECRETS_DIR", "/secrets"),
 		workDir:        setting("WORK_DIR", run.ServerWork),
 		cacheDir:       setting("CACHE_DIR", "/data/cache"),
@@ -70,9 +79,11 @@ func configFromEnv(ctx context.Context) (config, error) {
 	if c.github.AppID == "" {
 		return c, errors.New("GRUNTLED_GITHUB_APP_ID is required")
 	}
-	if public, err := url.Parse(c.github.PublicURL); err != nil || public.Host == "" ||
-		public.Scheme != "http" && public.Scheme != "https" {
-		return c, errors.New("GRUNTLED_PUBLIC_URL must be the URL of the private UI")
+	if _, _, err := publicurl.Parse(c.github.PublicURL); err != nil {
+		return c, err
+	}
+	if err := heartbeatURL(c.heartbeatURL); err != nil {
+		return c, err
 	}
 	if !git.ValidBranch(ctx, c.branch) {
 		return c, errors.New("GRUNTLED_BRANCH must be the name of a branch")
@@ -99,12 +110,23 @@ func configFromEnv(ctx context.Context) (config, error) {
 		return c, err
 	}
 	c.run.State, c.run.WorkDir = c.stateDir, c.workDir
-	switch setting("APPLY_ON_PUSH", "false") {
-	case "true":
-		c.applyOnPush = true
-	case "false":
-	default:
-		return c, errors.New("GRUNTLED_APPLY_ON_PUSH must be true or false")
+	if c.applyOnPush, err = isOn("APPLY_ON_PUSH"); err != nil {
+		return c, err
+	}
+	if err := clock.CheckZone(); err != nil {
+		return c, err
+	}
+	if c.applySchedule, err = schedule("APPLY_SCHEDULE"); err != nil {
+		return c, err
+	}
+	if c.driftSchedule, err = schedule("DRIFT_SCHEDULE"); err != nil {
+		return c, err
+	}
+	if c.driftIssue, err = isOn("DRIFT_ISSUE"); err != nil {
+		return c, err
+	}
+	if c.driftIssue && c.driftSchedule == nil {
+		return c, errors.New("GRUNTLED_DRIFT_ISSUE needs a GRUNTLED_DRIFT_SCHEDULE, or nothing would ever update the issue")
 	}
 	if c.retry, err = run.RetryFromEnv(); err != nil {
 		return c, err
@@ -112,6 +134,32 @@ func configFromEnv(ctx context.Context) (config, error) {
 	c.infraSetting = setting("INFRA_PATHS", defaultInfraPaths)
 	c.infraPaths, err = parseInfraPaths(c.infraSetting, c.run.WorkingDir)
 	return c, err
+}
+
+// applies reports whether the server applies the branch, for whatever reason.
+func (c config) applies() bool { return c.applyOnPush || c.applySchedule != nil }
+
+// isOn reads a setting that is off by default.
+func isOn(name string) (bool, error) {
+	switch setting(name, "false") {
+	case "true":
+		return true, nil
+	case "false":
+		return false, nil
+	}
+	return false, fmt.Errorf("GRUNTLED_%s must be true or false", name)
+}
+
+func schedule(name string) (*cron.Schedule, error) {
+	text := setting(name, "")
+	if text == "" {
+		return nil, nil
+	}
+	schedule, err := cron.Parse(text)
+	if err != nil {
+		return nil, fmt.Errorf("GRUNTLED_%s can't be used: %w", name, err)
+	}
+	return schedule, nil
 }
 
 // comparison names everything that decides whether a commit changes infrastructure files.

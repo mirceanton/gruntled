@@ -8,7 +8,7 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 # shellcheck source=test/common.sh
 source "$root/test/common.sh"
-remove_on_exit runner second bound-first bound-second ui level3 crashing crashes rustfs network network2 secrets secrets2 data data2 downloads killed network3 secrets3 data3 filled small network4 secrets4 data4 tight tiny network5 secrets5 data5 applies applying applying-ui network6 secrets6 data6 image
+remove_on_exit runner second bound-first bound-second ui level3 crashing crashes rustfs network network2 secrets secrets2 data data2 downloads killed network3 secrets3 data3 filled small network4 secrets4 data4 tight tiny network5 secrets5 data5 applies applying applying-ui network6 secrets6 data6 schedules scheduled scheduled-often scheduled-again scheduled-ui network7 secrets7 data7 image
 
 start_rustfs &
 docker build --quiet --tag "${prefix}image" "$root" >/dev/null
@@ -284,6 +284,41 @@ log=$(docker logs "${prefix}applying" 2>&1)
 for private in FAKE-SENSITIVE-MARKER terraform_data random_ gruntled-test-fake-secret errored.tfstate; do
   if [[ $log == *"$private"* ]]; then
     echo "FAIL: the log of a server that applies contains '$private'" >&2
+    exit 1
+  fi
+done
+
+# Schedules: an apply without a push, and drift checks with an issue about their result.
+docker network create "${prefix}network7" >/dev/null
+docker network connect --alias rustfs "${prefix}network7" "${prefix}rustfs"
+start_tests schedules 7 Schedules
+# start_scheduled <name> <schedule>: starts a server that applies then, checks for drift every minute and has an issue about it.
+start_scheduled() {
+  start_runner "$1" 7 --memory 2g --memory-swap 2g --env "GRUNTLED_APPLY_SCHEDULE=$2" \
+    --env 'GRUNTLED_DRIFT_SCHEDULE=* * * * *' --env GRUNTLED_DRIFT_ISSUE=true \
+    --env GRUNTLED_HEARTBEAT_URL=http://github:9200/ping/fake-heartbeat-token
+}
+# replace_scheduled <name> <new name> <schedule> <file>: replaces a server, and tells the tests once the new one is healthy.
+replace_scheduled() {
+  docker stop "$prefix$1" >/dev/null
+  start_scheduled "$2" "$3"
+  wait_until_healthy "$2"
+  docker exec "${prefix}schedules" touch "$4"
+}
+# Every part takes as long as it needs, so a slow machine misses nothing. The first and the last server only apply on a leap day.
+start_scheduled scheduled '0 0 29 2 *'
+docker run --detach --name "${prefix}scheduled-ui" --memory 512m --network "${prefix}network7" --network-alias ui --read-only --cap-drop ALL \
+  --mount "type=volume,source=${prefix}data7,target=/data/results,volume-subpath=results,readonly" \
+  --env GRUNTLED_PUBLIC_URL=https://gruntled.example.invalid "${prefix}image" ui >/dev/null
+wait_for_file schedules /data/unapplied scheduled
+replace_scheduled scheduled scheduled-often '*/3 * * * *' /data/often
+wait_for_file schedules /data/applied scheduled-often
+replace_scheduled scheduled-often scheduled-again '0 0 29 2 *' /data/again
+expect_tests schedules scheduled-again
+log=$(for name in scheduled scheduled-often scheduled-again; do docker logs "$prefix$name" 2>&1; done)
+for private in FAKE-SENSITIVE-MARKER terraform_data gruntled-test-fake-secret fake-heartbeat-token; do
+  if [[ $log == *"$private"* ]]; then
+    echo "FAIL: the log of a server with schedules contains '$private'" >&2
     exit 1
   fi
 done
