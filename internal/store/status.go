@@ -32,6 +32,8 @@ type ServerStatus struct {
 	Blocked *Blocked `json:"blocked,omitempty"`
 	// NotConverged is when the first apply started that didn't succeed since the last one that did. It is nil if there was none.
 	NotConverged *time.Time `json:"not_converged_since,omitempty"`
+	// DriftCheckCrashed is when the last drift check was given up because the server crashed during each attempt. It is nil if it wasn't.
+	DriftCheckCrashed *time.Time `json:"drift_check_crashed_at,omitempty"`
 	// NextDriftCheck is nil unless there is a schedule for it. One that is overdue is in the past.
 	NextDriftCheck *time.Time `json:"next_drift_check,omitempty"`
 }

@@ -345,15 +345,20 @@ The same goes if the last applied commit is gone because someone replaced the hi
 
 **Schedules.** `APPLY_SCHEDULE` and `DRIFT_SCHEDULE` are set separately, and both are off by default. They have the five fields of cron:
 minute, hour, day of the month, month and day of the week. Lists, ranges, steps and English names such as `mon` work. If both days are
-given, either is enough. Times are in the zone that `TZ` names, or UTC. Polls look at the schedules, so a run can start one poll
+given, either is enough. Times are in the zone that `TZ` names, or UTC. Polls start what is due, so a run can start one poll
 interval late.
 
 - A time that passes while no server is running is skipped. The next one counts.
 - A time that passes while the server is busy or GitHub is unavailable is kept. If several pass until then, they count as one. So at most
   one apply and one drift check wait, and the apply goes first.
-- What is due is in `last-applied.json`, so a restart doesn't lose it.
+- What is due is saved in `last-applied.json` when its time comes, without waiting for a poll or GitHub, so a restart doesn't lose it.
+- A time that passes during a run of the same kind counts too: the run began before it, so there is another one afterwards.
+- If a schedule is turned off, the next start forgets what it had asked for.
+- If `TZ` isn't a known time zone, `serve` and `ui` refuse to start, because everything would be in UTC otherwise.
 - When clocks go forward, a time that doesn't exist that day comes right after the gap. When they go back, a time that exists twice comes once.
 - If the clock is set back by more than 5 minutes, the next time is worked out again.
+- **Limit:** a machine that starts with a clock far in the past works out the next time from that. When the clock is corrected, that time has
+  passed, so a scheduled apply can start right away.
 - While applies are blocked, a scheduled apply waits and starts after `gruntled unblock`. It posts no check meanwhile, because
   the commit may be applied already.
 - Section 9 says which commits a schedule never applies again.
@@ -754,7 +759,8 @@ start.
 | Every unit was applied | Empty. `commit` and `run` are the new ones | Nothing |
 | The attempt failed | Not `running`. `wait`, or `gave_up` after the last attempt | Starts an attempt after the wait, or nothing until the next push or schedule |
 | It took too long, or a state may be lost | `gave_up`. `gave_up_for` says why | Nothing until the next push |
-| A schedule asks for an apply | Outside `attempts`, `scheduled` is set until an attempt starts, and then in `attempts` | Starts an attempt, even if nothing has changed. If it fails, `scheduled` is set again until the last attempt |
+| A schedule asks for an apply | `apply_due` is set next to `attempts`. The attempt that starts turns it into its own `scheduled` | Starts an attempt, even if nothing has changed. If it fails, `apply_due` is set again, but not after the last attempt |
+| A schedule asks for one while an attempt is running | `apply_due` | Starts another attempt afterwards, if section 9 allows it |
 | The server is stopped normally | `count` is one lower, not `running` | The next server starts an attempt |
 | The server is killed while `running` | The next server treats it as a failed attempt, or sets `gave_up` if there is a block or an `errored.tfstate` | As after a failed attempt |
 | The server is killed while `applying` | `gave_up` | Nothing until the next push |
@@ -802,18 +808,29 @@ result stays "not converged" until applying is turned on again and an apply succ
 | `clean` | Every unit succeeded with no changes |
 | `drifted` | Every unit succeeded and at least one has changes |
 | `incomplete` | Any unit failed, was blocked or is unknown, even if others show drift |
-
 | `not_converged` | The last apply didn't succeed, so nothing was checked |
 
 Only `clean` can close the drift issue.
 
 `not_converged` has no run. It begins as soon as an apply ends without success, not only with the next check. Its time is when the first apply started that didn't succeed since the last
-one that did. `last-applied.json` has it as `partial_since`, and `status.json` as `not_converged_since`. An apply that starts
+one that did. If the server was killed, that is when the attempt began. `last-applied.json` has it as `partial_since`, and `status.json` as `not_converged_since`. An apply that starts
 also forgets the result of the last check, because that was about something else. So neither the UI nor the metrics show an
 old `clean` as the current state.
 
 If the server is to blame because a check couldn't start, the check is repeated after a wait, like an apply. A check that crashes the server 5 times
-is `incomplete`. A drift check has the lowest priority, but once it runs it isn't interrupted, so a PR can wait for up to `RUN_TIMEOUT`.
+is `incomplete`. None of its runs has an end, so `status.json` says when it was given up, as `drift_check_crashed_at`. A drift check has the lowest priority, but once it runs it isn't interrupted, so a PR can wait for up to `RUN_TIMEOUT`.
+
+| What happens | `drift_check` in `last-applied.json` | What the server does next |
+|---|---|---|
+| A first start | `pending`, `first` | Checks |
+| A time of the schedule comes | `pending`, `due_since` | Checks, after applies and plans |
+| Another one comes while the check waits | The same | One check for both |
+| A check starts | `running`. `commit` is what it checks | Checks |
+| A time comes while it is running | `again_since` | Another check afterwards |
+| The check has a result | Empty, or `pending` for `again_since`. The result is in `last_drift_check` | Posts the result if `DRIFT_ISSUE` is on |
+| The server is to blame, or is stopped | `pending`, not `running`. `wait` if it is to blame | Checks again |
+| The server is killed | `crashes` is one higher | Checks again, or after 5 times the result is `incomplete` |
+| An apply starts | Only what the schedule asked for stays. `last_drift_check` is empty | Checks after the apply |
 
 ### First start
 
@@ -986,6 +1003,7 @@ when it lists the PRs again before a post. After a poll that couldn't list them,
   example because a hook of a plan left the state. `since` is `0001-01-01T00:00:00Z` if nobody knows that either.
 - `not_converged_since` is there only if the last apply didn't succeed, see "Drift" in section 5. It is missing while an apply is running. The runs don't always
   say this: a server that was killed leaves an apply that never ended.
+- `drift_check_crashed_at` is there only if the last drift check was given up after 5 crashes. The UI then shows that instead of an older check.
 - `next_drift_check` is there only with a drift schedule. If a check is due but hasn't ended yet, this is the time in the past when it should have
   started, and the UI says that it is late.
 - The last apply and the last drift check aren't in it, because the runs themselves say more.
@@ -1080,8 +1098,10 @@ With `DRIFT_ISSUE`, one issue shows the last drift check. It has the same table 
 |---|---|
 | `clean` | Closed. If there is none, none is created |
 | `drifted` | Open, "Drift in N units" |
-| `incomplete` | Open, "Not every unit could be checked for drift", or "The drift check failed" if its units aren't known |
+| `incomplete` | Open, "Not every unit could be checked for drift", or "The drift check failed" if its units aren't known or its run can't be read any more. Without a run, there is no link |
 | `not_converged` | Open, and says that the last apply didn't succeed. It has no table and no link |
+
+**Limit:** two servers with the same App for the same repo, for example for two working directories, share this issue and overwrite each other's result. Turn it on for one of them only.
 
 The same issue is updated and reopened each time. It is found by an invisible marker, and only an issue that the App itself created counts, so
 nobody else's is changed. If somebody closes it, the next check that isn't clean opens it again. A new result replaces one that couldn't be
@@ -1517,8 +1537,8 @@ because a hook of a plan can cause a block too, and is 1 if the blocks can't be 
   infrastructure files or that is never planned doesn't count, even if saving or posting that has failed so far. It is missing until GitHub has listed the PRs. A commit
   of `main` that has to be applied counts as well, also while it waits for another attempt or for the end of a block, and so does a
   drift check that is due.
-- The times and units come from the results directory, so they survive a restart. A time is 0 if there is none, which is long enough ago
-  to raise an alert.
+- The times and units come from the results directory, so they survive a restart. A time is 0 if there is none. For polls,
+  that is long enough ago to raise an alert. For drift checks it isn't: the alert also needs a schedule that has existed for the whole period.
 - One rule covers all ages, for the times in the metrics and for the periods after which runs are deleted. They stay right if the
   system's clock is changed after the server has noticed something. The server works out how long ago something was when it notices it, and from then on only time that really passes counts. A
   time in the metrics is now minus that age. Time during which the machine was suspended doesn't count.
@@ -1540,7 +1560,8 @@ started for the longest wait between polls plus 20 minutes. GitHub being unavail
 restart wouldn't help and could cut off a run.
 
 Alert when applies are blocked, all attempts fail, drift is found, a drift check is incomplete, no drift check has worked for too long, no poll succeeds for 15 minutes, a volume is full, or the metrics disappear.
-[`examples/prometheus-alerts.yml`](../examples/prometheus-alerts.yml) has a rule for each, and `test/alerts.sh` tests them with `promtool`. "Not converged" has none of its own, because the alert that all attempts failed says the same. Alerts follow the existing Alertmanager route to Pushover.
+[`examples/prometheus-alerts.yml`](../examples/prometheus-alerts.yml) has a rule for each, and `test/alerts.sh` tests them with `promtool`. "Not converged" has none of its own. While applying is on, the
+apply is either tried again or given up, and that raises an alert. With applying off, only the alert that no drift check has worked for too long covers it. Alerts follow the existing Alertmanager route to Pushover.
 
 Monitoring on the same host can't report that host's outage. `HEARTBEAT_URL` lets an outside service do that.
 

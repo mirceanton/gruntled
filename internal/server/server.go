@@ -38,7 +38,7 @@ type server struct {
 	answers *answers
 	// applies remembers what was applied and checked for drift. It is nil if the server does neither.
 	applies *applies
-	// applyTimes and driftTimes say when the schedules ask for something. Only polls use them.
+	// applyTimes and driftTimes say when the schedules ask for something.
 	applyTimes, driftTimes *timetable
 	// compares holds the commits that were compared while the server can't plan anything, because that is worth doing only
 	// once.
@@ -147,6 +147,8 @@ func newServer(config config, github forge.Forge, log *slog.Logger) *server {
 	}
 	if config.applies() || config.driftSchedule != nil {
 		s.applies = newApplies(config)
+	} else {
+		s.remembered(forgetSchedules(config.stateDir))
 	}
 	s.applyTimes, s.driftTimes = newTimetable(config.applySchedule), newTimetable(config.driftSchedule)
 	if config.heartbeatURL != "" {
@@ -179,6 +181,9 @@ func (s *server) run(ctx context.Context) {
 	working.Go(func() { s.deleteOldRuns(ctx) })
 	if s.beat != nil {
 		working.Go(func() { s.sendHeartbeats(ctx) })
+	}
+	if s.config.applySchedule != nil || s.config.driftSchedule != nil {
+		working.Go(func() { s.watchSchedules(ctx) })
 	}
 	s.watch(ctx)
 	working.Wait()
@@ -236,6 +241,7 @@ func (s *server) report(message string, err error, about ...any) {
 // results that must be posted. It reports whether GitHub was available.
 func (s *server) poll(ctx context.Context) (available bool) {
 	loading := s.loadApplies()
+	s.askSchedules()
 	open, err := s.list(ctx)
 	replace(s.polled, s.lists.add(s.linked(open), err == nil))
 	blocked := s.blockedApplies()
@@ -385,7 +391,7 @@ func (s *server) saveStatus(open []pullRequest, blocked *store.Blocked) {
 		PollInterval:  int64(math.Ceil(s.config.pollInterval.Seconds())),
 		RetainApplies: int64(math.Ceil(s.config.retention.Applies.Seconds())), RetainRuns: int64(math.Ceil(s.config.retention.Others.Seconds()))}
 	if s.applies != nil {
-		status.NotConverged, status.NextDriftCheck = s.applies.notConverged(), s.nextDriftCheck()
+		status.NotConverged, status.DriftCheckCrashed, status.NextDriftCheck = s.applies.notConverged(), s.applies.checkCrashed(), s.nextDriftCheck()
 	}
 	for _, pr := range open {
 		status.PullRequests = append(status.PullRequests,
@@ -401,9 +407,9 @@ func (s *server) nextDriftCheck() *time.Time {
 	if s.config.driftSchedule == nil {
 		return nil
 	}
-	next := s.driftTimes.next.UTC()
-	if known, _ := s.applies.about(); !known.Drift.Scheduled.IsZero() {
-		next = known.Drift.Scheduled
+	next := s.driftTimes.comes().UTC()
+	if known, _ := s.applies.about(); !known.Drift.DueSince.IsZero() {
+		next = known.Drift.DueSince
 	}
 	return &next
 }

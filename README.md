@@ -353,6 +353,7 @@ Nothing in the UI can change anything. The pages also work without JavaScript.
   - The metric `gruntled_drift_state` has the result.
   - `GRUNTLED_DRIFT_ISSUE=true` also keeps one GitHub issue about it. The App needs the permission to write issues for that. Only a check
     that covers every unit and finds nothing closes the issue.
+  - Two servers for the same repo share that issue, so turn it on for only one of them.
 - `GRUNTLED_HEARTBEAT_URL` is called after each poll that worked, so that an outside service notices when the server or its whole machine is
   down. The address is never logged.
 - [`examples/prometheus-alerts.yml`](examples/prometheus-alerts.yml) has alert rules for all of this.

@@ -941,7 +941,8 @@ resource "terraform_data" "replica" {`)
 	}
 }
 
-// TestSchedules plays GitHub for a server that checks for drift every minute and applies main once, a few minutes after its start.
+// TestSchedules plays GitHub for servers that check for drift every minute. test/level3.sh starts them one after another, and only the
+// second one applies.
 func TestSchedules(t *testing.T) {
 	var beats, storageDown atomic.Int64
 	target, err := url.Parse(s3Endpoint)
@@ -998,16 +999,23 @@ func TestSchedules(t *testing.T) {
 	edit(t, filepath.Join(hub.Work, "backend.hcl"), s3Endpoint, "http://github:9100")
 	created := hub.Push(t)
 	waitFor(t, "a scheduled check", func() bool { return len(runs(t, "drift")) > before })
-	if len(runs(t, "apply")) > 0 {
-		t.Fatal("this test needs a check before the apply, so test/level3.sh has to plan that for later")
-	}
 	state("clean")
+	replaced := func(done, next string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join("/data", done), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, "the next server", func() bool { return exists(filepath.Join("/data", next)) })
+	}
+	replaced("unapplied", "often")
 
 	t.Log("the scheduled apply")
 	waitFor(t, "the apply", func() bool { return len(hub.Checks(created)) == 1 })
 	if check := hub.Checks(created)[0]; check.Conclusion != "success" || check.Output.Title != "Applied to 7 units" {
 		t.Errorf("got %+v", check)
 	}
+	replaced("applied", "again")
+	applies := len(runs(t, "apply"))
 	state("clean")
 	if issues := hub.OwnIssues(); len(issues) > 0 {
 		t.Errorf("got issues %+v although nothing has drifted", issues)
@@ -1031,8 +1039,8 @@ func TestSchedules(t *testing.T) {
 	issue("closed", "")
 	state("clean")
 	expectUI(t, public+"/", "match the code", "The next drift check is at")
-	if found := runs(t, "apply"); len(found) != 1 {
-		t.Errorf("got applies %v, want one", found)
+	if found := runs(t, "apply"); len(found) != applies {
+		t.Errorf("got applies %v, want %d", found, applies)
 	}
 	for _, issue := range hub.Issues() {
 		if issue.Number == theirs && (issue.State != "open" || issue.Title != "Drift") {

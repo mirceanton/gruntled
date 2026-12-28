@@ -1,9 +1,8 @@
 package server
 
 import (
+	"sync"
 	"time"
-	// The image has no time zones of its own, and TZ says which one the schedules are in.
-	_ "time/tzdata"
 
 	"github.com/mirceanton/gruntled/internal/cron"
 )
@@ -14,14 +13,17 @@ const clockSetBack = 5 * time.Minute
 // wallClock says what time it is for the schedules. Tests replace it.
 var wallClock = time.Now
 
-// timetable says when a schedule comes next. Only polls use it.
+// timetable says when a schedule comes next. It is safe for concurrent use.
 //
-// It starts with the server, so what a schedule had before that is skipped. From then on, a time that passes is kept until a poll
+// It starts with the server, so what a schedule had before that is skipped. From then on, a time that passes is kept until somebody
 // asks, however long that takes. If there were several until then, they count as one.
 type timetable struct {
 	// schedule is nil if there is none.
 	schedule *cron.Schedule
-	next     time.Time
+
+	// mu protects everything below.
+	mu   sync.Mutex
+	next time.Time
 	// asked is when somebody last asked.
 	asked time.Time
 }
@@ -35,11 +37,20 @@ func newTimetable(schedule *cron.Schedule) *timetable {
 	return t
 }
 
+// comes returns when the schedule comes next. It is zero without one.
+func (t *timetable) comes() time.Time {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.next
+}
+
 // passed returns the time that has passed since the last call. It is zero if there was none.
 func (t *timetable) passed() (at time.Time) {
 	if t.schedule == nil {
 		return time.Time{}
 	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	now := wallClock().Round(0)
 	setBack := now.Before(t.asked.Add(-clockSetBack))
 	t.asked = now

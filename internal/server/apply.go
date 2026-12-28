@@ -125,16 +125,34 @@ func (s *server) afterGivingUp(attempts applyAttempts) string {
 	return "isn't tried again until the branch changes"
 }
 
-// askSchedules notes what has to be done because its time has come.
-func (s *server) askSchedules() {
-	if at := s.applyTimes.passed(); !at.IsZero() {
-		asked, err := s.applies.schedule()
-		s.remembered(err)
-		if asked {
-			s.log.Info("an apply is due", "scheduled", at)
-		} else {
-			s.log.Warn("the scheduled apply is skipped, because the newest commit may not be applied again. Push another one", "scheduled", at)
+// watchSchedules saves what is due as soon as its time comes, until ctx is cancelled. It needs neither a poll nor GitHub, so a restart
+// at any time loses nothing.
+func (s *server) watchSchedules(ctx context.Context) {
+	for ctx.Err() == nil {
+		s.askSchedules()
+		// The clock can be changed, so this never sleeps for long.
+		wait := s.config.pollInterval
+		for _, table := range []*timetable{s.applyTimes, s.driftTimes} {
+			if left := table.comes().Sub(wallClock()); left > 0 {
+				wait = min(wait, left)
+			}
 		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(wait):
+		}
+	}
+	s.askSchedules()
+}
+
+// askSchedules saves what has to be done because its time has come. It is safe for concurrent use.
+func (s *server) askSchedules() {
+	if s.applies == nil || !s.applies.loaded() {
+		return
+	}
+	if at := s.applyTimes.passed(); !at.IsZero() {
+		s.remembered(s.applies.scheduleApply())
+		s.log.Info("an apply is due", "scheduled", at)
 	}
 	if at := s.driftTimes.passed(); !at.IsZero() {
 		s.remembered(s.applies.scheduleDrift(at))
@@ -161,10 +179,16 @@ func (s *server) pollBranch(ctx context.Context, blocked bool) (waiting []store.
 		fail("could not look for new commits to apply", "", err)
 	} else if first, err := s.applies.see(found); err != nil {
 		fail("nothing is applied", stateProblem, err)
-	} else if first {
-		s.log.Info("nobody knows what was applied before, so nothing is applied until the next change. Checking for drift instead", "commit", found)
+	} else {
+		if first {
+			s.log.Info("nobody knows what was applied before, so nothing is applied until the next change. Checking for drift instead", "commit", found)
+		}
+		skipped, err := s.applies.skipSchedule()
+		s.remembered(err)
+		if skipped {
+			s.log.Warn("the scheduled apply is skipped, because the newest commit may not be applied again. Push another one", "commit", found)
+		}
 	}
-	s.askSchedules()
 	head, wanted, due := s.applies.next(s.config.comparison(), blocked)
 	if wanted {
 		waiting = append(waiting, toApply(head))
@@ -231,12 +255,17 @@ func (s *server) postDrift(ctx context.Context, found driftResult) error {
 			return err
 		}
 	} else {
-		summary := result.Summarise("", result.KindDrift, 0, found.Commit[:7], terragrunt.Versions{}, nil)
-		summary.NotPlanned = result.NotConverged
-		if found.Result != notConverged {
-			var err error
-			if summary, err = store.DriftSummary(s.config.run.Results, found.Run); err != nil {
-				return reason.Wrap("the saved result can't be read", err)
+		// Without units, this says that the drift check failed.
+		summary := result.Summarise("", result.KindDrift, 0, found.Commit[:min(7, len(found.Commit))], terragrunt.Versions{}, nil)
+		if found.Result == notConverged {
+			summary.NotPlanned = result.NotConverged
+		} else if found.Run != "" {
+			saved, err := store.DriftSummary(s.config.run.Results, found.Run)
+			if err == nil {
+				summary = saved
+			} else {
+				// Trying again would find the same, and the issue would go on showing an older result.
+				s.report("the issue about drift only says that the check failed", reason.Wrap("the saved result can't be read", err), "run", found.Run)
 			}
 		}
 		if err := s.forge.UpsertDriftIssue(ctx, summary); err != nil {
@@ -511,7 +540,7 @@ func (s *server) checkForDrift(ctx context.Context, item queue.Item) {
 	}
 	found, err := driftResult{Result: notConverged, Commit: commit, At: now()}, error(nil)
 	if converged {
-		s.remembered(s.applies.beginDrift())
+		s.remembered(s.applies.beginDrift(commit))
 		found, err = s.checkDrift(ctx, commit)
 		s.history.SetRunning("")
 	} else {

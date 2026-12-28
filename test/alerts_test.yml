@@ -117,8 +117,8 @@ tests:
         exp_alerts:
           - exp_labels: {severity: critical, job: gruntled, instance: a}
             exp_annotations:
-              summary: Every attempt to apply a commit failed
-              description: It isn't tried again until the branch changes or a schedule asks for it. This lasts until an apply succeeds.
+              summary: gruntled gave up applying a commit
+              description: Push another commit once the cause is fixed. GRUNTLED_APPLY_SCHEDULE only tries this one again if it neither took too long nor may have lost a state. The log of the server says why. This alert lasts until an apply succeeds.
       - {eval_time: 14m, alertname: GruntledApplyGaveUp}
 
   - name: drift, then a check that isn't complete, then a failed apply
@@ -134,8 +134,8 @@ tests:
         exp_alerts:
           - exp_labels: {severity: warning, job: gruntled, instance: a, state: drifted}
             exp_annotations:
-              summary: The infrastructure doesn't match what was applied last
-              description: The private UI shows the differences. The next apply will undo them.
+              summary: The infrastructure doesn't match the code
+              description: The private UI shows the differences to what was applied last, or to the newest commit if this server applies nothing. An apply would undo them.
       - {eval_time: 8m, alertname: GruntledDriftCheckIncomplete}
       - {eval_time: 14m, alertname: GruntledDrift}
       - eval_time: 14m
@@ -166,6 +166,31 @@ tests:
             exp_annotations:
               summary: No drift check has worked for 2 days
               description: An old result says nothing about the infrastructure now.
+
+  - name: drift checks are turned on, on a new server and on one whose only check is from its first start
+    interval: 1m
+    input_series:
+      # The time in these tests starts in 1970, so a year has to pass before a time of 0 is as long ago as in reality. A negative time is
+      # the same.
+      - {series: 'gruntled_drift_state{job="gruntled",instance="new",state="unknown"}', values: "_x60 1x4400"}
+      - {series: 'gruntled_last_run_timestamp_seconds{job="gruntled",instance="new",kind="drift",result="clean"}', values: "-31536000x4500"}
+      - {series: 'gruntled_drift_state{job="gruntled",instance="old",state="unknown"}', values: "_x60 1x4400"}
+      - {series: 'gruntled_last_run_timestamp_seconds{job="gruntled",instance="old",kind="drift",result="clean"}', values: "-864000x4500"}
+      # Here they have worked for long, and are turned off.
+      - {series: 'gruntled_drift_state{job="gruntled",instance="off",state="unknown"}', values: "0x60 _x4400"}
+      - {series: 'gruntled_last_run_timestamp_seconds{job="gruntled",instance="off",kind="drift",result="clean"}', values: "-864000x4500"}
+    alert_rule_test:
+      - {eval_time: 3h, alertname: GruntledDriftNotChecked}
+      - {eval_time: 48h, alertname: GruntledDriftNotChecked}
+      - eval_time: 51h
+        alertname: GruntledDriftNotChecked
+        exp_alerts:
+          - exp_labels: {severity: warning, job: gruntled, instance: new}
+            exp_annotations: &unchecked
+              summary: No drift check has worked for 2 days
+              description: An old result says nothing about the infrastructure now.
+          - exp_labels: {severity: warning, job: gruntled, instance: old}
+            exp_annotations: *unchecked
 
   - name: a volume is full
     interval: 1m

@@ -35,9 +35,9 @@ type applied struct {
 	PartialSince time.Time       `json:"partial_since,omitzero"`
 	Unchanged    unchangedBranch `json:"unchanged,omitzero"`
 	Attempts     applyAttempts   `json:"attempts,omitzero"`
-	// Scheduled means that a time of GRUNTLED_APPLY_SCHEDULE has passed since the last attempt began, so the newest commit is applied
+	// ApplyDue means that a time of GRUNTLED_APPLY_SCHEDULE has passed since the last attempt began, so the newest commit is applied
 	// even if nothing has changed.
-	Scheduled bool `json:"scheduled,omitempty"`
+	ApplyDue bool `json:"apply_due,omitempty"`
 	// GaveUp means that some commit was given up since the last successful apply.
 	GaveUp bool `json:"apply_gave_up,omitempty"`
 	// Drift is the drift check that has to be done, and Checked is what the last one found. An apply that starts forgets that.
@@ -60,6 +60,8 @@ type applyAttempts struct {
 	// count, unless it had started to plan.
 	Count   int  `json:"count"`
 	Running bool `json:"running,omitempty"`
+	// Began is when the newest one started.
+	Began time.Time `json:"began,omitzero"`
 	// Applying means that something may have been applied since the attempt began. gruntled unblock doesn't change it. So if the
 	// server is killed, the next one knows that a state may be lost, even if there is no block any more.
 	Applying bool `json:"applying,omitempty"`
@@ -67,7 +69,7 @@ type applyAttempts struct {
 	// reason. It is empty if an older version of gruntled gave up.
 	GaveUp bool      `json:"gave_up,omitempty"`
 	Why    gaveUpFor `json:"gave_up_for,omitempty"`
-	// Scheduled means that a schedule asked for this attempt, see applied.Scheduled.
+	// Scheduled means that a schedule asked for this attempt, see applied.ApplyDue.
 	Scheduled bool `json:"scheduled,omitempty"`
 	// Blocked means that a run says that applies are blocked. The commit is applied once they aren't any more.
 	Blocked bool `json:"blocked,omitempty"`
@@ -112,7 +114,7 @@ func (k *applyAttempts) takeBack(known *applied) {
 
 // wantAgain keeps what a schedule asked for if the attempt didn't do it.
 func (k *applyAttempts) wantAgain(known *applied) {
-	known.Scheduled = known.Scheduled || k.Scheduled
+	known.ApplyDue = known.ApplyDue || k.Scheduled
 	k.Scheduled = false
 }
 
@@ -120,9 +122,14 @@ func (k *applyAttempts) wantAgain(known *applied) {
 type driftCheck struct {
 	Pending bool `json:"pending"`
 	Running bool `json:"running,omitempty"`
-	// Scheduled is the time of GRUNTLED_DRIFT_SCHEDULE that it is for. It is zero for the check that a server does instead of its
-	// first apply.
-	Scheduled time.Time `json:"scheduled,omitzero"`
+	// First means that a server does it instead of its first apply.
+	First bool `json:"first,omitempty"`
+	// DueSince is the time of GRUNTLED_DRIFT_SCHEDULE that it is for, if there is one.
+	DueSince time.Time `json:"due_since,omitzero"`
+	// AgainSince is the first time that has passed since the check that is running began.
+	AgainSince time.Time `json:"again_since,omitzero"`
+	// Commit is what the last attempt was about.
+	Commit string `json:"commit,omitempty"`
 	// Crashes is how many attempts never ended.
 	Crashes int `json:"crashes,omitempty"`
 	waiting
@@ -130,12 +137,41 @@ type driftCheck struct {
 
 // afterApply returns what is left to check once an apply has started. The check instead of a first apply has no use any more.
 func (d driftCheck) afterApply() driftCheck {
-	return driftCheck{Pending: d.Pending && !d.Scheduled.IsZero(), Scheduled: d.Scheduled}
+	return scheduledCheck(d.DueSince)
+}
+
+// scheduledCheck returns the check for a time of the schedule, or none if that is zero.
+func scheduledCheck(at time.Time) driftCheck { return driftCheck{Pending: !at.IsZero(), DueSince: at} }
+
+// stopped returns what is left to do after an attempt that found nothing out. At most one check waits, so what came due meanwhile
+// is done with it.
+func (d driftCheck) stopped() driftCheck {
+	d.Running = false
+	if d.DueSince.IsZero() {
+		d.DueSince = d.AgainSince
+	}
+	d.AgainSince = time.Time{}
+	return d
+}
+
+// unscheduled forgets what a schedule has asked for if it is turned off now.
+func (k *applied) unscheduled(applies, checks bool) {
+	if !applies {
+		k.ApplyDue, k.Attempts.Scheduled = false, false
+	}
+	if !checks && k.Drift != (driftCheck{}) {
+		k.Drift.Pending = k.Drift.First
+		k.Drift.DueSince, k.Drift.AgainSince = time.Time{}, time.Time{}
+		if !k.Drift.Pending {
+			k.Drift = driftCheck{}
+		}
+	}
 }
 
 // driftResult is what a drift check found.
 type driftResult struct {
-	// Result is empty if nothing was checked since the last apply. notConverged is the only one without a run.
+	// Result is empty if nothing was checked since the last apply. notConverged has no run, and neither has a check during which the
+	// server crashed too often.
 	Result result.Completion `json:"result"`
 	Commit string            `json:"commit"`
 	Run    string            `json:"run,omitempty"`
@@ -154,6 +190,8 @@ type applies struct {
 	// onPush means that new commits are applied, and onSchedule that a schedule can ask for an apply. If both are false, this only
 	// remembers drift checks.
 	onPush, onSchedule bool
+	// checksDrift means that there is a schedule for drift checks.
+	checksDrift bool
 	// shortest is the first wait after a failure that doesn't count.
 	shortest time.Duration
 
@@ -172,7 +210,7 @@ type applies struct {
 
 func newApplies(config config) *applies {
 	return &applies{dir: config.stateDir, retry: config.retry, shortest: config.pollInterval,
-		onPush: config.applyOnPush, onSchedule: config.applySchedule != nil, unread: errors.New("it wasn't read yet")}
+		onPush: config.applyOnPush, onSchedule: config.applySchedule != nil, checksDrift: config.driftSchedule != nil, unread: errors.New("it wasn't read yet")}
 }
 
 // errDamaged means that appliedFile couldn't be used. The server goes on as if it had never applied anything.
@@ -210,14 +248,24 @@ func (a *applies) load(mayBeLost func() bool) (crashed string, err error) {
 		a.unread = nil
 		return "", fmt.Errorf("%w: %w", errDamaged, err)
 	}
+	before := saved
+	saved.unscheduled(a.onSchedule, a.checksDrift)
+	if saved.Attempts.GaveUp && saved.Attempts.Why == "" {
+		// An older version of gruntled only said this about the commit.
+		saved.GaveUp = true
+	}
 	a.saved, a.unread = saved, nil
 	if !saved.Attempts.Running && !saved.Drift.Running {
+		if saved != before {
+			// If this fails, saveRest reports it and tries again.
+			_ = a.save()
+		}
 		return "", nil
 	}
 	if attempts := &a.saved.Attempts; attempts.Running {
 		crashed = attempts.Head
 		// Nobody knows how far it came.
-		a.saved.partial()
+		a.saved.partial(attempts.Began)
 		// If a state may be lost, this commit must not be applied again, not even after gruntled unblock. The operator can have
 		// run that before this server started, so a missing block proves nothing.
 		why := gaveUpFor("")
@@ -227,11 +275,12 @@ func (a *applies) load(mayBeLost func() bool) (crashed string, err error) {
 		a.end(&a.saved, attempts, why)
 	}
 	if drift := &a.saved.Drift; drift.Running {
-		drift.Running, drift.Crashes = false, drift.Crashes+1
-		drift.Pending = drift.Crashes < result.MaxAttempts
-		drift.postpone(a.shortest)
-		if !drift.Pending {
-			a.saved.Checked = driftResult{Result: result.Incomplete, Commit: a.saved.Commit, At: now()}
+		if drift.Crashes++; drift.Crashes < result.MaxAttempts {
+			*drift = drift.stopped()
+			drift.postpone(a.shortest)
+		} else {
+			a.saved.Checked = driftResult{Result: result.Incomplete, Commit: drift.Commit, At: now()}
+			*drift = scheduledCheck(drift.AgainSince)
 		}
 	}
 	return crashed, a.save()
@@ -249,10 +298,11 @@ func (k *applied) valid() bool {
 	return fullHash.MatchString(k.Commit) || k.Commit == "" && k.Run == "" && !k.Partial && k.Attempts == applyAttempts{}
 }
 
-// partial records that something may have been applied. What a drift check has found or would find now says nothing any more.
-func (k *applied) partial() {
+// partial records that something may have been applied by an attempt that began at some time. What a drift check has found or would
+// find now says nothing any more.
+func (k *applied) partial(began time.Time) {
 	if !k.Partial {
-		k.Partial, k.PartialSince = true, now()
+		k.Partial, k.PartialSince = true, began
 	}
 	k.Drift, k.Checked = k.Drift.afterApply(), driftResult{}
 }
@@ -268,8 +318,8 @@ func (a *applies) end(known *applied, attempts *applyAttempts, why gaveUpFor) {
 	}
 	attempts.GaveUp, attempts.Why, attempts.waiting = why != "", why, waiting{}
 	if attempts.GaveUp {
-		// The next time of the schedule is soon enough.
-		known.GaveUp, known.Scheduled, attempts.Scheduled = true, false, false
+		// The next time of the schedule is soon enough. One that has passed since the attempt began still counts.
+		known.GaveUp, attempts.Scheduled = true, false
 		return
 	}
 	attempts.wantAgain(known)
@@ -310,11 +360,18 @@ func (a *applies) see(head string) (first bool, err error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.head = head
+	if known := &a.saved; known.GaveUp && known.Commit == head && !known.Partial && known.Attempts.Head != head && !known.Attempts.stateMayBeLost() {
+		// The branch is back at what was applied last, and nothing of it is missing.
+		known.GaveUp = false
+		if err := a.save(); err != nil {
+			return false, err
+		}
+	}
 	if a.saved.Commit != "" || !a.applying() {
 		return false, nil
 	}
 	before := a.saved
-	a.saved = applied{Commit: head, Drift: driftCheck{Pending: true, Scheduled: before.Drift.Scheduled}}
+	a.saved = applied{Commit: head, ApplyDue: before.ApplyDue, Drift: driftCheck{Pending: true, First: true, DueSince: before.Drift.DueSince}}
 	if err := a.save(); err != nil {
 		// Without the file, the next server would start at a newer commit and never apply what is in between.
 		a.saved = before
@@ -326,24 +383,32 @@ func (a *applies) see(head string) (first bool, err error) {
 // applying reports whether this server applies anything.
 func (a *applies) applying() bool { return a != nil && (a.onPush || a.onSchedule) }
 
-// schedule asks for an apply of the newest commit, even if it is the one that was applied last. asked is false if nothing but
-// another commit may be applied.
-func (a *applies) schedule() (asked bool, err error) {
-	err = a.update(func(known *applied) {
-		asked = known.of(a.head).repeatable()
-		known.Scheduled = known.Scheduled || asked
-	})
-	return asked, err
+// scheduleApply asks for an apply of the newest commit, even if it is the one that was applied last.
+func (a *applies) scheduleApply() error {
+	return a.update(func(known *applied) { known.ApplyDue = true })
 }
 
-// scheduleDrift asks for a drift check, unless one is waiting already.
+// skipSchedule forgets that an apply is due if the newest commit may not be applied again. Only call it if that commit is known.
+func (a *applies) skipSchedule() (skipped bool, err error) {
+	err = a.update(func(known *applied) {
+		if known.ApplyDue && !known.of(a.head).repeatable() {
+			known.ApplyDue, skipped = false, true
+		}
+	})
+	return skipped, err
+}
+
+// scheduleDrift asks for a drift check, unless one is waiting already. One that is running has begun before this time, so there has to be
+// another.
 func (a *applies) scheduleDrift(at time.Time) error {
 	return a.update(func(known *applied) {
-		if !known.Drift.Pending {
-			known.Drift = driftCheck{Pending: true}
+		since := &known.Drift.DueSince
+		if known.Drift.Running {
+			since = &known.Drift.AgainSince
 		}
-		if known.Drift.Scheduled.IsZero() {
-			known.Drift.Scheduled = at.UTC()
+		known.Drift.Pending = true
+		if since.IsZero() {
+			*since = at.UTC()
 		}
 	})
 }
@@ -362,7 +427,7 @@ func (a *applies) toCheck() (commit string, converged bool) {
 func (a *applies) gaveUp() bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.unread != nil || a.saved.GaveUp || a.saved.Attempts.GaveUp
+	return a.unread != nil || a.saved.GaveUp
 }
 
 // driftState returns one of driftStates.
@@ -394,6 +459,17 @@ func (a *applies) notConverged() *time.Time {
 	return &since
 }
 
+// checkCrashed returns when the last drift check was given up because the server crashed during each attempt, or nil if it wasn't. No run
+// says so.
+func (a *applies) checkCrashed() *time.Time {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if found := a.saved.Checked; found.Result == result.Incomplete && found.Run == "" {
+		return &found.At
+	}
+	return nil
+}
+
 // of returns the attempts to apply a commit. Those of another commit don't matter, so a newer one never waits for them.
 func (k applied) of(head string) applyAttempts {
 	if k.Attempts.Head == head {
@@ -410,7 +486,7 @@ func (a *applies) next(settings string, blocked bool) (head string, wanted, due 
 		return head, false, false
 	}
 	attempts := known.of(head)
-	scheduled := attempts.repeatable() && (known.Scheduled || attempts.Running && attempts.Scheduled)
+	scheduled := attempts.repeatable() && (known.ApplyDue || attempts.Running && attempts.Scheduled)
 	changed := known.Partial || head != known.Commit && known.Unchanged != unchangedBranch{head, known.Commit, settings}
 	switch {
 	case a.onPush && changed && !attempts.GaveUp:
@@ -450,7 +526,8 @@ func (a *applies) begin(head string) (number int, err error) {
 			*attempts = applyAttempts{Head: head}
 		}
 		// Another time that passes from now on asks for another apply.
-		attempts.Scheduled, known.Scheduled = known.Scheduled, false
+		attempts.Scheduled, known.ApplyDue = known.ApplyDue, false
+		attempts.Began = now()
 		attempts.Count, attempts.Running, attempts.Applying, attempts.Blocked = attempts.Count+1, true, false, false
 		number = attempts.Count
 	})
@@ -464,7 +541,7 @@ func (a *applies) begin(head string) (number int, err error) {
 func (a *applies) started(head string) error {
 	return a.updateAttempts(head, func(known *applied, attempts *applyAttempts) {
 		attempts.Applying = true
-		known.partial()
+		known.partial(attempts.Began)
 	})
 }
 
@@ -509,24 +586,24 @@ func (a *applies) skip(head, settings string) error {
 // succeed records what was applied. What a schedule has asked for since the attempt began is still to be done.
 func (a *applies) succeed(head, id string) error {
 	return a.update(func(known *applied) {
-		*known = applied{Commit: head, Run: id, Scheduled: known.Scheduled, Drift: known.Drift.afterApply()}
+		*known = applied{Commit: head, Run: id, ApplyDue: known.ApplyDue, Drift: known.Drift.afterApply()}
 	})
 }
 
 // beginDrift records that a drift check starts.
-func (a *applies) beginDrift() error {
-	return a.update(func(known *applied) { known.Drift.Running = true })
+func (a *applies) beginDrift(commit string) error {
+	return a.update(func(known *applied) { known.Drift.Running, known.Drift.Commit = true, commit })
 }
 
 // endDrift records what a drift check has found.
 func (a *applies) endDrift(found driftResult) error {
-	return a.update(func(known *applied) { known.Drift, known.Checked = driftCheck{}, found })
+	return a.update(func(known *applied) { known.Drift, known.Checked = scheduledCheck(known.Drift.AgainSince), found })
 }
 
 // repeatDrift records that a drift check found nothing out. If it was cancelled, it doesn't have to wait.
 func (a *applies) repeatDrift(cancelled bool) error {
 	return a.update(func(known *applied) {
-		known.Drift.Running = false
+		known.Drift = known.Drift.stopped()
 		if !cancelled {
 			known.Drift.postpone(a.shortest)
 		}
@@ -540,6 +617,21 @@ func (a *applies) driftPosted(shown driftResult) error {
 			known.Checked.Posted = true
 		}
 	})
+}
+
+// forgetSchedules is for a server that neither applies nor checks for drift. What was due would be done much later otherwise, once
+// a schedule is set again. It changes nothing else, and says nothing about a file that it can't read.
+func forgetSchedules(dir string) error {
+	data, err := os.ReadFile(filepath.Join(dir, appliedFile))
+	var known applied
+	if err != nil || json.Unmarshal(data, &known) != nil || known.Schema != 1 || !known.valid() {
+		return nil
+	}
+	before := known
+	if known.unscheduled(false, false); known == before {
+		return nil
+	}
+	return store.SaveJSON(dir, appliedFile, known)
 }
 
 // keep remembers an apply of which something couldn't be saved.

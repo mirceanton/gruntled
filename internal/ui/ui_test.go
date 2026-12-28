@@ -117,6 +117,29 @@ func TestOverviewWhenNotConverged(t *testing.T) {
 	inOrder(t, r.get(t, "/", 200), "The last apply succeeded", "Drift hasn’t been checked since. The next drift check is at 22:24.")
 }
 
+// The runs of a check that killed the server never end, so an older one must not stand for it.
+func TestOverviewWhenDriftChecksCrashed(t *testing.T) {
+	r := newResults(t)
+	r.save(t, savedRun{kind: "drift", status: "succeeded", start: at(26, 9, 0), units: []unit{{name: "app", status: "no_changes"}}})
+	r.save(t, savedRun{kind: "drift", status: "running", start: at(26, 10, 0)})
+	r.serverStatus(t, now, nil, "drift_check_crashed_at", at(26, 10, 5).UTC(), "next_drift_check", at(26, 22, 24).UTC())
+	page := r.get(t, "/", 200)
+	inOrder(t, page, "The last drift check failed", "today at 10:05", "nobody knows whether the infrastructure matches the code. The next drift check is at 22:24.")
+	without(t, page, "match the code", "The only unit")
+
+	r.save(t, savedRun{kind: "drift", status: "succeeded", start: at(26, 11, 0), units: []unit{{name: "app", status: "no_changes"}}})
+	inOrder(t, r.get(t, "/", 200), "The only unit matches the code")
+}
+
+func TestUnknownTimeZone(t *testing.T) {
+	for zone, valid := range map[string]bool{"": true, "UTC": true, "Europe/Bucharest": true, ":Europe/Bucharest": true, "Europe/Bukarest": false, "Local": false, "/missing": false} {
+		t.Setenv("TZ", zone)
+		if _, err := ui.New(ui.Config{Results: t.TempDir()}, slog.New(slog.DiscardHandler)); (err == nil) != valid {
+			t.Errorf("%q: got %v", zone, err)
+		}
+	}
+}
+
 func TestOverviewWhenADriftCheckIsLate(t *testing.T) {
 	r := newResults(t)
 	r.save(t, savedRun{kind: "drift", status: "succeeded", start: at(26, 9, 0), units: []unit{{name: "app", status: "no_changes"}}})

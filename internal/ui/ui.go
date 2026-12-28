@@ -19,9 +19,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
-	// The image has no time zones of its own, and TZ says which one to show.
-	_ "time/tzdata"
 
+	"github.com/mirceanton/gruntled/internal/clock"
 	"github.com/mirceanton/gruntled/internal/health"
 	"github.com/mirceanton/gruntled/internal/publicurl"
 	"github.com/mirceanton/gruntled/internal/run"
@@ -167,6 +166,9 @@ type problem struct{ run string }
 func New(config Config, log *slog.Logger) (http.Handler, error) {
 	h := &handler{Config: config, log: log, building: make(chan struct{}, atOnce)}
 	base := ""
+	if err := clock.CheckZone(); err != nil {
+		return nil, err
+	}
 	if config.PublicURL != "" {
 		var err error
 		if h.publicHost, base, err = publicurl.Parse(config.PublicURL); err != nil {

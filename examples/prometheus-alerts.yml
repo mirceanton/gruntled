@@ -46,16 +46,20 @@ groups:
         labels:
           severity: critical
         annotations:
-          summary: Every attempt to apply a commit failed
-          description: It isn't tried again until the branch changes or a schedule asks for it. This lasts until an apply succeeds.
+          summary: gruntled gave up applying a commit
+          description: >-
+            Push another commit once the cause is fixed. GRUNTLED_APPLY_SCHEDULE only tries this one again if it neither took too
+            long nor may have lost a state. The log of the server says why. This alert lasts until an apply succeeds.
 
       - alert: GruntledDrift
         expr: gruntled_drift_state{job="gruntled", state="drifted"} == 1
         labels:
           severity: warning
         annotations:
-          summary: The infrastructure doesn't match what was applied last
-          description: The private UI shows the differences. The next apply will undo them.
+          summary: The infrastructure doesn't match the code
+          description: >-
+            The private UI shows the differences to what was applied last, or to the newest commit if this server applies nothing.
+            An apply would undo them.
 
       - alert: GruntledDriftCheckIncomplete
         expr: gruntled_drift_state{job="gruntled", state="incomplete"} == 1
@@ -66,12 +70,19 @@ groups:
           description: So nobody knows whether there is drift. The private UI shows which units failed.
 
       - alert: GruntledDriftNotChecked
-        # Set this to about twice the time between two checks in GRUNTLED_DRIFT_SCHEDULE. Without a schedule, there is no
-        # gruntled_drift_state and this never fires. It also fires if the last apply failed for so long, because drift isn't
-        # checked then.
+        # The period is 2 days, for a schedule with at least one check a day. Set it to about twice the time between two checks in
+        # all three places: the seconds, the offset and the summary. For a weekly check, that is 14 * 24 * 60 * 60, offset 14d and
+        # "14 days". Prometheus has to keep data for longer than that.
+        #
+        # Checks must have been scheduled for the whole period, or this would fire soon after they are turned on. That is what the
+        # part with the offset asks for, and a gap in it of up to an hour doesn't matter. If the instance label changes with each
+        # deployment, leave instance out everywhere here, or the period starts again each time.
+        #
+        # It also fires if the last apply failed for so long, because drift isn't checked then.
         expr: |
           time() - max by (job, instance) (gruntled_last_run_timestamp_seconds{job="gruntled", kind="drift", result=~"clean|drifted"}) > 2 * 24 * 60 * 60
             and on (job, instance) gruntled_drift_state{state="unknown"}
+            and on (job, instance) count_over_time(gruntled_drift_state{state="unknown"}[1h] offset 2d)
         for: 1h
         labels:
           severity: warning

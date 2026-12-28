@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mirceanton/gruntled/internal/clock"
 	"github.com/mirceanton/gruntled/internal/cron"
 	"github.com/mirceanton/gruntled/internal/forge"
 	"github.com/mirceanton/gruntled/internal/git"
@@ -110,6 +111,9 @@ func configFromEnv(ctx context.Context) (config, error) {
 	}
 	c.run.State, c.run.WorkDir = c.stateDir, c.workDir
 	if c.applyOnPush, err = isOn("APPLY_ON_PUSH"); err != nil {
+		return c, err
+	}
+	if err := clock.CheckZone(); err != nil {
 		return c, err
 	}
 	if c.applySchedule, err = schedule("APPLY_SCHEDULE"); err != nil {

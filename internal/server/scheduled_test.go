@@ -276,7 +276,7 @@ func TestDriftIsCheckedAgainstTheLastApply(t *testing.T) {
 	}
 	e.waitForState(t, "clean")
 	status, err := store.ReadServerStatus(e.results)
-	if err != nil || status.NextDriftCheck == nil || !status.NextDriftCheck.After(time.Now().Add(day)) || status.NotConverged != nil {
+	if err != nil || status.NextDriftCheck == nil || !status.NextDriftCheck.Equal(time.Date(2027, 3, 12, 3, 0, 0, 0, time.UTC)) || status.NotConverged != nil {
 		t.Errorf("got %+v, %v", status, err)
 	}
 	if issues := e.github.Issues(); len(issues) != 1 || issues[0].Number != theirs || issues[0].State != "open" {
@@ -391,10 +391,257 @@ func TestDriftCheckDuringAnOutage(t *testing.T) {
 	e, nextDay := scheduled(t, "GRUNTLED_APPLY_ON_PUSH", "GRUNTLED_DRIFT_SCHEDULE")
 	e.started(t)
 	e.github.SetDown(true)
+	e.waitForOutage(t)
 	nextDay()
-	time.Sleep(100 * time.Millisecond)
+	e.waitForOutage(t)
 	e.github.SetDown(false)
 	e.waitForRuns(t, "drift", 2)
+}
+
+// waitForOutage waits until a poll that begins from now on has found GitHub unavailable.
+func (e *environment) waitForOutage(t *testing.T) {
+	t.Helper()
+	failed := func() int { return strings.Count(e.log.String(), "GitHub is unavailable, waiting") }
+	before := failed()
+	eventually(t, "a poll that fails", func() bool { return failed() >= before+2 })
+}
+
+// What is due must be on disk before GitHub is back, or a restart in between would lose it.
+func TestDueDuringAnOutageAndARestart(t *testing.T) {
+	e, nextDay := scheduled(t, "GRUNTLED_APPLY_SCHEDULE", "GRUNTLED_DRIFT_SCHEDULE")
+	stop := e.started(t)
+	e.github.SetDown(true)
+	e.waitForOutage(t)
+	nextDay()
+	eventually(t, "both on disk", func() bool {
+		saved := e.lastApplied(t)
+		return strings.Contains(saved, `"apply_due": true`) && strings.Contains(saved, `"due_since"`)
+	})
+	stop()
+	e.start(t)
+	e.waitForOutage(t)
+	e.github.SetDown(false)
+	e.waitForRuns(t, "apply", 1)
+	e.waitForRuns(t, "drift", 2)
+}
+
+// A server can also be stopped between a time and its next poll.
+func TestDueBeforeTheNextPoll(t *testing.T) {
+	e, nextDay := scheduled(t, "GRUNTLED_APPLY_SCHEDULE")
+	stop := e.started(t)
+	stop()
+	t.Setenv("GRUNTLED_POLL_INTERVAL", "1h")
+	polls := strings.Count(e.github.Received(), "/pulls?")
+	stop = e.start(t)
+	// The server has read its state before it asks for this.
+	eventually(t, "the only poll", func() bool { return strings.Count(e.github.Received(), "/pulls?") > polls })
+	nextDay()
+	stop()
+	if !strings.Contains(e.lastApplied(t), `"apply_due": true`) {
+		t.Errorf("the time is lost: %s", e.lastApplied(t))
+	}
+}
+
+// Nobody wants what a schedule asked for once it is turned off, also if a server ran without any schedule before the next one is set.
+func TestSchedulesThatAreTurnedOff(t *testing.T) {
+	for name, between := range map[string]bool{"at once": false, "after a server that does neither": true} {
+		t.Run(name, func(t *testing.T) {
+			e, _ := scheduled(t, "GRUNTLED_APPLY_SCHEDULE", "GRUNTLED_DRIFT_SCHEDULE")
+			stop := e.started(t)
+			stop()
+			var saved map[string]any
+			if err := json.Unmarshal([]byte(e.lastApplied(t)), &saved); err != nil {
+				t.Fatal(err)
+			}
+			saved["apply_due"], saved["drift_check"] = true, map[string]any{"pending": true, "due_since": "2027-03-10T03:00:00Z"}
+			data, err := json.Marshal(saved)
+			if err != nil {
+				t.Fatal(err)
+			}
+			write(t, filepath.Join(e.state(), "last-applied.json"), string(data))
+			t.Setenv("GRUNTLED_APPLY_SCHEDULE", "")
+			t.Setenv("GRUNTLED_DRIFT_SCHEDULE", "")
+			if between {
+				stop = e.start(t)
+				e.waitForPoll(t)
+				stop()
+				t.Setenv("GRUNTLED_APPLY_SCHEDULE", "0 3 * * *")
+				t.Setenv("GRUNTLED_DRIFT_SCHEDULE", "0 3 * * *")
+			} else {
+				t.Setenv("GRUNTLED_APPLY_ON_PUSH", "true")
+			}
+			e.start(t)
+			e.waitForPoll(t)
+			e.waitForPoll(t)
+			if strings.Contains(e.lastApplied(t), "due") || len(e.of(t, "apply")) > 0 || len(e.of(t, "drift")) > 1 {
+				t.Errorf("got %v and %s", e.runs(t), e.lastApplied(t))
+			}
+		})
+	}
+}
+
+// No run says that a check was given up, because none of them has ended.
+func TestDriftChecksThatCrashTheServer(t *testing.T) {
+	for _, applies := range []bool{false, true} {
+		t.Run(fmt.Sprintf("a server that applies: %t", applies), func(t *testing.T) {
+			e, nextDay := scheduled(t, "GRUNTLED_DRIFT_SCHEDULE", "GRUNTLED_DRIFT_ISSUE")
+			e.github.AllowIssues()
+			commit := e.push(t, "network", noChanges)
+			applied := ""
+			if applies {
+				t.Setenv("GRUNTLED_APPLY_ON_PUSH", "true")
+				applied = commit
+			}
+			state := func(crashes int, checked string) string {
+				return fmt.Sprintf(`{"schema": 1, "commit": %q, "drift_check": {"pending": true, "running": true, "due_since": "2027-03-10T03:00:00Z", "commit": %q, "crashes": %d}}`,
+					applied, checked, crashes)
+			}
+			write(t, filepath.Join(e.state(), "last-applied.json"), state(3, commit))
+			// The fifth crash is a real one.
+			hold := filepath.Join(e.calls, "hold")
+			write(t, hold, "")
+			kill := e.startKillable(t)
+			eventually(t, "the last attempt", func() bool { return exists(filepath.Join(e.calls, "started")) })
+			kill()
+			remove(t, hold)
+			for range 2 {
+				stop := e.start(t)
+				eventually(t, "the issue", func() bool {
+					issues := e.github.OwnIssues()
+					return len(issues) == 1 && issues[0].State == "open" && strings.Contains(issues[0].Title, "The drift check failed") &&
+						strings.Contains(issues[0].Body, commit[:7]) && !strings.Contains(issues[0].Body, "Details:")
+				})
+				e.waitForPoll(t)
+				e.waitForState(t, "incomplete")
+				status, err := store.ReadServerStatus(e.results)
+				if err != nil || status.DriftCheckCrashed == nil || status.NextDriftCheck == nil || !status.NextDriftCheck.Equal(time.Date(2027, 3, 11, 3, 0, 0, 0, time.UTC)) {
+					t.Errorf("got %+v, %v", status, err)
+				}
+				stop()
+			}
+			e.start(t)
+			e.waitForPoll(t)
+			nextDay()
+			e.waitForState(t, "clean")
+			eventually(t, "the end of the issue", func() bool { return e.github.OwnIssues()[0].State == "closed" })
+		})
+	}
+}
+
+// Without its run, a result can't be shown. That must neither stop the server nor be tried forever.
+func TestDriftResultThatCannotBePosted(t *testing.T) {
+	for name, checked := range map[string]string{
+		"no commit":  `{"result": "incomplete", "commit": "", "at": "2026-12-28T00:00:00Z"}`,
+		"no run":     `{"result": "drifted", "commit": "c15c54e", "run": "20261227T230550Z-drift", "at": "2026-12-28T00:00:00Z"}`,
+		"not a hash": `{"result": "not_converged", "commit": "x", "at": "2026-12-28T00:00:00Z"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			e, _ := scheduled(t, "GRUNTLED_DRIFT_SCHEDULE", "GRUNTLED_DRIFT_ISSUE")
+			e.github.AllowIssues()
+			write(t, filepath.Join(e.state(), "last-applied.json"), `{"schema": 1, "commit": "", "last_drift_check": `+checked+`}`)
+			e.start(t)
+			eventually(t, "the end", func() bool { return strings.Contains(e.lastApplied(t), `"posted": true`) })
+			if issues := e.github.OwnIssues(); len(issues) != 1 || issues[0].State != "open" {
+				t.Errorf("got %+v", issues)
+			}
+		})
+	}
+}
+
+// What comes during a run isn't done by it.
+func TestTimesDuringARun(t *testing.T) {
+	due := func(e *environment, what string) {
+		t.Helper()
+		before := strings.Count(e.log.String(), what)
+		eventually(t, what, func() bool { return strings.Count(e.log.String(), what) > before })
+	}
+	t.Run("drift", func(t *testing.T) {
+		e, nextDay := scheduled(t, "GRUNTLED_DRIFT_SCHEDULE")
+		hold := filepath.Join(e.calls, "hold")
+		write(t, hold, "")
+		e.start(t)
+		e.waitForPoll(t)
+		nextDay()
+		e.waitForPlan(t)
+		// Two of them are one check.
+		nextDay()
+		due(e, "a drift check is due")
+		nextDay()
+		due(e, "a drift check is due")
+		remove(t, hold)
+		e.waitForRuns(t, "drift", 2)
+	})
+	for name, slow := range map[string]bool{"an apply that is given up": false, "an apply that no schedule may repeat": true} {
+		t.Run(name, func(t *testing.T) {
+			e, nextDay := scheduled(t, "GRUNTLED_APPLY_SCHEDULE")
+			t.Setenv("GRUNTLED_RETRY_MAX_ATTEMPTS", "1")
+			if slow {
+				t.Setenv("GRUNTLED_RUN_TIMEOUT", "5s")
+			}
+			e.started(t)
+			remove(t, filepath.Join(e.calls, "started"))
+			hold := filepath.Join(e.calls, "hold-apply")
+			write(t, hold, "")
+			e.failApplies(t)
+			nextDay()
+			eventually(t, "the apply", func() bool {
+				return exists(filepath.Join(e.calls, "applying")) || strings.Contains(e.lastApplied(t), `"applying": true`)
+			})
+			nextDay()
+			due(e, "an apply is due")
+			if slow {
+				eventually(t, "the skipped apply", func() bool { return strings.Contains(e.log.String(), "the scheduled apply is skipped") })
+				e.waitForRuns(t, "apply", 1)
+				return
+			}
+			remove(t, hold)
+			e.waitForRuns(t, "apply", 2)
+		})
+	}
+}
+
+// After a commit that can't be checked out, going back leaves nothing to do.
+func TestGivenUpCommitIsTakenBack(t *testing.T) {
+	e, _ := scheduled(t, "GRUNTLED_APPLY_ON_PUSH")
+	stop := e.started(t)
+	stop()
+	var saved struct{ Commit string }
+	if err := json.Unmarshal([]byte(e.lastApplied(t)), &saved); err != nil {
+		t.Fatal(err)
+	}
+	for why, want := range map[string]string{"checkout": "0", "lost_state": "1"} {
+		write(t, filepath.Join(e.state(), "last-applied.json"), fmt.Sprintf(
+			`{"schema": 1, "commit": %q, "apply_gave_up": true, "attempts": {"head": %q, "count": 1, "gave_up": true, "gave_up_for": %q}}`,
+			saved.Commit, strings.Repeat("d", 40), why))
+		stop := e.start(t)
+		e.waitForPoll(t)
+		if !e.hasMetric(t, "gruntled_apply_gave_up "+want) {
+			t.Errorf("%s: the metric isn't %s", why, want)
+		}
+		stop()
+	}
+}
+
+// What is missing dates from the attempt, not from the restart.
+func TestNotConvergedSinceTheAttempt(t *testing.T) {
+	e, _ := scheduled(t, "GRUNTLED_APPLY_ON_PUSH")
+	e.push(t, "network", noChanges)
+	stop := e.started(t)
+	stop()
+	var saved struct{ Commit string }
+	if err := json.Unmarshal([]byte(e.lastApplied(t)), &saved); err != nil {
+		t.Fatal(err)
+	}
+	// The commit is given up, so that no apply hides the time.
+	t.Setenv("GRUNTLED_RETRY_MAX_ATTEMPTS", "1")
+	write(t, filepath.Join(e.state(), "last-applied.json"), fmt.Sprintf(
+		`{"schema": 1, "commit": %q, "attempts": {"head": %q, "count": 1, "running": true, "began": "2026-12-26T10:00:00Z"}}`, saved.Commit, saved.Commit))
+	e.start(t)
+	e.waitForPoll(t)
+	status, err := store.ReadServerStatus(e.results)
+	if err != nil || status.NotConverged == nil || !status.NotConverged.Equal(time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)) {
+		t.Errorf("got %+v, %v", status, err)
+	}
 }
 
 // What this server applied when it still did says nothing about now, unless something of it may be missing.

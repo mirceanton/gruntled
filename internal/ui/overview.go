@@ -71,6 +71,12 @@ func (v *view) overview() overviewBody {
 	if v.server != nil && v.server.NotConverged != nil && (apply == nil || apply.StartedAt.Before(*v.server.NotConverged) || !applied) {
 		notConverged, drift = v.server.NotConverged, nil
 	}
+	// The runs don't show this either, because none of them has ended.
+	var crashed *time.Time
+	if v.server != nil && v.server.DriftCheckCrashed != nil && (drift == nil || drift.StartedAt.Before(*v.server.DriftCheckCrashed)) &&
+		(apply == nil || apply.StartedAt.Before(*v.server.DriftCheckCrashed)) {
+		crashed, drift = v.server.DriftCheckCrashed, nil
+	}
 	switch {
 	case v.unreadable:
 		body.Status = statusCard{Tone: "warn", Icon: "circle-question-mark", Title: "The server’s status can’t be read",
@@ -83,6 +89,9 @@ func (v *view) overview() overviewBody {
 		body.Status = statusCard{Tone: "bad", Icon: "circle-x", Title: "The last apply didn’t succeed",
 			Text: "An apply that started " + v.moment(*notConverged).sentence() + " didn’t succeed, so nobody knows whether the infrastructure matches the code. " +
 				"Drift isn’t checked until an apply succeeds."}
+	case crashed != nil:
+		body.Status = statusCard{Tone: "bad", Icon: "circle-x", Title: "The last drift check failed",
+			Text: "gruntled was stopped during each attempt, the last time before " + v.moment(*crashed).sentence() + ". So nobody knows whether the infrastructure matches the code." + v.nextDriftCheck()}
 	case drift != nil:
 		body.Status = v.headline(drift)
 		body.Status.Meta, body.Status.GitHub = nil, ""

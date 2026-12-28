@@ -143,7 +143,7 @@ func driftTitle(summary result.PublicSummary) string {
 func text(summary result.PublicSummary, link string) string {
 	if why := explain(summary); why != nil {
 		text := why.text + "\n"
-		if why.hasRun {
+		if why.hasRun && link != "" {
 			text += "\n" + removed(summary.RemovedUnits) + "Details: " + link + "\n"
 		}
 		return text

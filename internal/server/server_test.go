@@ -1991,6 +1991,7 @@ func TestInvalidConfiguration(t *testing.T) {
 		"GRUNTLED_DRIFT_SCHEDULE":     "0 0 31 2 *",
 		// Without a schedule, nothing would ever close it.
 		"GRUNTLED_DRIFT_ISSUE": "true",
+		"TZ":                   "Europe/Bukarest",
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Setenv(name, value)
