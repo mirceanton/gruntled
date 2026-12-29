@@ -31,6 +31,12 @@
       "description": "gruntled depends on how these behave in detail, so a person checks the rules in AGENTS.md before a new version is merged",
       "matchPackageNames": ["gruntwork-io/terragrunt", "ghcr.io/opentofu/opentofu"],
       "automerge": false
+    },
+    {
+      "description": "These aren't part of a release, so they must not cause one. Otherwise each release would, because Renovate then updates gruntled here",
+      "matchFileNames": ["examples/**", "docs/**"],
+      "semanticCommitType": "docs",
+      "commitMessagePrefix": "{{semanticCommitType}}({{semanticCommitScope}}):"
     }
   ]
 }
