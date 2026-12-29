@@ -21,7 +21,7 @@ For UI work, follow the approved mocks in [docs/ui/](docs/ui/README.md).
 
 ## Tool behaviour that will surprise you
 
-Observed with Terragrunt 1.2.4 and OpenTofu 1.13.14:
+Observed with Terragrunt 1.2.0 and OpenTofu 1.13.2:
 
 - Terragrunt exits 0 after an interrupted apply, even when its report lists failed units. The report decides the result.
 - Terragrunt kills OpenTofu 30 seconds after it is interrupted itself, and a second interrupt makes OpenTofu stop without

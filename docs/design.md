@@ -62,7 +62,7 @@ GitHub only ever receives unit names, counts, statuses, a risk level and a link.
 
 ## 3. What was tested
 
-Tested locally with Terragrunt 1.2.4 and OpenTofu 1.13.14, using throwaway units with local, fake and containerised S3 backends.
+Tested locally with Terragrunt 1.2.0 and OpenTofu 1.13.2, using throwaway units with local, fake and containerised S3 backends.
 
 | Finding | Effect on the design |
 |---|---|
@@ -926,7 +926,7 @@ A resource that is forgotten and then created again is high risk because of the 
   "commit": "c15c54e",
   "result": "complete",
   "risk": "high",
-  "tools": { "terragrunt": "1.2.4", "opentofu": "1.13.14" },
+  "tools": { "terragrunt": "1.2.0", "opentofu": "1.13.2" },
   "units": [
     {
       "name": "infrastructure/mikrotik/router-rb5009/services/firewall",
