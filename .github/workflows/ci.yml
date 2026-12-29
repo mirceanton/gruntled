@@ -21,7 +21,7 @@ jobs:
     name: Find out what changed
     # Renovate's branches are tested when they are pushed, so their pull requests don't need it again.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || !startsWith(github.head_ref, 'renovate/')
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 5
     outputs:
       cli: ${{ steps.changed.outputs.cli }}
@@ -40,7 +40,7 @@ jobs:
   lint:
     name: Lint and unit tests
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || !startsWith(github.head_ref, 'renovate/')
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -66,7 +66,7 @@ jobs:
     name: Level 1 tests
     needs: changes
     if: needs.changes.outputs.cli == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -78,7 +78,7 @@ jobs:
     name: Level 2 tests
     needs: changes
     if: needs.changes.outputs.cli == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -90,7 +90,7 @@ jobs:
     name: Level 3 tests
     needs: changes
     if: needs.changes.outputs.server == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     # They need about 24 minutes, and a test that waits for nothing needs 5 more until it prints why.
     timeout-minutes: 35
     steps:
@@ -103,7 +103,7 @@ jobs:
     name: Docker Compose example
     needs: changes
     if: needs.changes.outputs.compose == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

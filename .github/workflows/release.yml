@@ -22,7 +22,7 @@ jobs:
     name: Find out what changed
     # Renovate's branches are tested when they are pushed, so their pull requests don't need it again.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || !startsWith(github.head_ref, 'renovate/')
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 5
     outputs:
       image: ${{ steps.changed.outputs.image }}
@@ -108,7 +108,7 @@ jobs:
   rehearsal:
     name: Publish to a local registry
     needs: image
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     services:
       registry:
@@ -152,7 +152,7 @@ jobs:
     name: Publish the image
     if: github.event_name == 'push' && github.ref_type == 'tag'
     needs: [rehearsal, binary]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     permissions:
       contents: read
@@ -174,7 +174,7 @@ jobs:
     name: Create the release
     if: github.event_name == 'push' && github.ref_type == 'tag'
     needs: publish-image
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     permissions:
       contents: write
