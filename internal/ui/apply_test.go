@@ -92,7 +92,7 @@ func saveApply(t *testing.T, results, report, cleanup string) *run.Outcome {
 		filepath.Join(bin, "tofu"): `#!/bin/sh
 case "$1" in
   --version) echo OpenTofu v1.13.2 ;;
-  show) case "$3" in */app/*) echo '  # a.b will be created' ;; *) exit 1 ;; esac ;;
+  -chdir=*) case "$1" in */app/*) echo '  # a.b will be created' ;; *) exit 1 ;; esac ;;
 esac
 `,
 		filepath.Join(bin, "terragrunt"): `#!/bin/sh

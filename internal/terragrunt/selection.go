@@ -180,7 +180,7 @@ func scanDisk(ctx context.Context, dir string, missingSubmodules []string, log i
 	for name, file := range skipped {
 		// Terragrunt uses the right file if there is one, so the other doesn't matter.
 		if !hasUnit(name) {
-			found.addProblem(name, fmt.Sprintf("Terragrunt doesn't run %s: name it %s or %s, and write it in HCL.", file, unitFile, stackFile))
+			found.addProblem(name, fmt.Sprintf("gruntled doesn't support %s: name it %s or %s, and write it in HCL.", file, unitFile, stackFile))
 		}
 	}
 	for name := range generated {
@@ -202,8 +202,8 @@ func ignoredDirectory(name string) bool {
 	return name == ".git" || name == ".terraform" || name == cacheDir
 }
 
-// isConfigFile reports whether a file is meant to be a unit or a stack, even if Terragrunt skips it because it is JSON or
-// because of upper case letters.
+// isConfigFile reports whether a file is meant to be a unit or a stack, even if it is JSON or Terragrunt skips it because of
+// upper case letters.
 func isConfigFile(name string) bool {
 	name = strings.TrimSuffix(strings.ToLower(name), ".json")
 	return name == unitFile || name == stackFile
@@ -214,7 +214,7 @@ func containsIgnored(path string) bool {
 	return slices.ContainsFunc(strings.Split(path, "/"), ignoredDirectory)
 }
 
-// IsUnitFile reports whether Terragrunt looks for a unit or a stack in a file, whose path is relative to the working
+// IsUnitFile reports whether gruntled looks for a unit or a stack in a file, whose path is relative to the working
 // directory.
 func IsUnitFile(path string) bool {
 	name := filepath.Base(path)

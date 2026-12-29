@@ -43,6 +43,8 @@ const (
 	planFile     = "tfplan.tfplan"
 	// checkSuffix makes the name of the record that says whether a plan is full.
 	checkSuffix = ".check"
+	// showSuffix makes the name of the directory in which OpenTofu shows a plan, see linkModules.
+	showSuffix = ".show"
 )
 
 // ErrStandIn means that gruntled couldn't be put in place of OpenTofu, which has nothing to do with the project.
@@ -181,7 +183,38 @@ func recordCheck(plans string, args []string) error {
 	if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
 		return err
 	}
-	return saveRecord(file+checkSuffix, problem)
+	return errors.Join(saveRecord(file+checkSuffix, problem), linkModules(".", file+showSuffix))
+}
+
+// linkModules creates a directory with links to the directories in unit, where a plan is made. A saved plan has the code of its
+// modules, but since version 1.13.12 OpenTofu can only show it if their directories exist as well. Without links to files, it still
+// doesn't read the unit's own code, which would need the unit's variables.
+func linkModules(unit, links string) error {
+	unit, err := filepath.Abs(unit)
+	if err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(unit)
+	if err != nil {
+		return err
+	}
+	// Terragrunt may try a plan again.
+	if err := os.RemoveAll(links); err != nil {
+		return err
+	}
+	if err := os.Mkdir(links, 0o700); err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		path := filepath.Join(unit, entry.Name())
+		if info, err := os.Stat(path); err != nil || !info.IsDir() {
+			continue
+		}
+		if err := os.Symlink(path, filepath.Join(links, entry.Name())); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 const (

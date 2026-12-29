@@ -338,7 +338,7 @@ func rootName(dir string) (string, error) {
 // units may take up most bytes together, and used counts them.
 func show(ctx context.Context, dir string, env []string, file string, used *atomic.Int64, most int64, unit *Unit) {
 	text, stderr := limitedBuffer{most: most}, limitedBuffer{most: int64(maxErrorText)}
-	err := outputTo(ctx, dir, env, &text, &stderr, "tofu", "show", "-no-color", file)
+	err := outputTo(ctx, dir, env, &text, &stderr, "tofu", "-chdir="+file+showSuffix, "show", "-no-color", file)
 	if err == nil && (text.over || !takeSpace(used, int64(text.Len()), most)) {
 		err = errPlanTooLong
 		if unit.Result != Succeeded {

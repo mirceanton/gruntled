@@ -160,7 +160,10 @@ func (e *environment) secret(t *testing.T, name, value string) {
 // unit sets a unit's plan in the branch that is checked out. Without a plan, the unit fails.
 func (e *environment) unit(t *testing.T, name, plan string) {
 	t.Helper()
-	write(t, filepath.Join(e.github.Work, "infrastructure", name, "plan.json"), plan)
+	dir := filepath.Join(e.github.Work, "infrastructure", name)
+	write(t, filepath.Join(dir, "plan.json"), plan)
+	// The stand-in for OpenTofu applies only units with this file.
+	write(t, filepath.Join(dir, "terragrunt.hcl"), "")
 }
 
 // start runs a server until the test ends or stop is called.
@@ -468,7 +471,7 @@ func TestRunsWithoutUnitsFail(t *testing.T) {
 	}
 
 	e.github.Checkout(t, "main")
-	if err := os.Remove(filepath.Join(e.github.Work, "infrastructure/network/plan.json")); err != nil {
+	if err := os.RemoveAll(filepath.Join(e.github.Work, "infrastructure/network")); err != nil {
 		t.Fatal(err)
 	}
 	write(t, filepath.Join(e.github.Work, "infrastructure", "OTHER"), "")

@@ -272,7 +272,9 @@ func TestSourcesAreCurrent(t *testing.T) {
 		printf '%s\nterraform { source = "%s" }\n' "$root" "git::file://$OLDPWD" >default/terragrunt.hcl
 		printf '%s\nterraform { source = "%s" }\n' "$root" "git::file://$OLDPWD?ref=main" >branch/terragrunt.hcl
 		echo "$root" >call/terragrunt.hcl
-		printf 'module "a" { source = "%s" }\n' "git::file://$OLDPWD" >call/main.tf
+		mkdir call/child
+		echo 'resource "terraform_data" "a" { input = "one" }' >call/child/main.tf
+		printf 'module "a" { source = "%s" }\nmodule "b" { source = "./child" }\n' "git::file://$OLDPWD" >call/main.tf
 		for unit in unit generated; do
 			printf 'unit "%s" {\n  source = "%s"\n  path = "%s"\n}\n' $unit "git::file://$OLDPWD//$unit?ref=main" $unit
 		done >stack/terragrunt.stack.hcl

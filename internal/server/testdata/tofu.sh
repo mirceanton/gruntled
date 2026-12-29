@@ -3,7 +3,7 @@
 env >"@CALLS@/$$-tofu"
 case $1 in
   --version) echo "OpenTofu v1.13.2" ;;
-  show) echo "FAKE-SENSITIVE-MARKER-DO-NOT-PUBLISH" ;;
+  -chdir=*) echo "FAKE-SENSITIVE-MARKER-DO-NOT-PUBLISH" ;;
   apply)
     if [ "$2" = -hook ]; then
       # A hook of a test runs this.

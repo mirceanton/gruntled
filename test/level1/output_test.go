@@ -78,10 +78,11 @@ func TestSavedRun(t *testing.T) {
 	}
 	delete(summary, "run_id")
 	const noChanges = `{"create": 0, "update": 0, "replace": 0, "destroy": 0, "import": 0, "forget": 0, "move": 0, "output": 0}`
+	terragrunt, tofu := toolVersions(t)
 	var wantSummary map[string]any
 	if err := json.Unmarshal([]byte(`{
 		"schema": 1, "kind": "plan", "result": "incomplete", "risk": "high",
-		"tools": {"terragrunt": "1.2.0", "opentofu": "1.13.2"},
+		"tools": {"terragrunt": "`+terragrunt+`", "opentofu": "`+tofu+`"},
 		"units": [
 			{"name": "app/api", "status": "blocked", "provisional": true},
 			{"name": "app/web", "status": "blocked", "provisional": true},
@@ -470,7 +471,7 @@ func TestInterruptedWhileReadingResults(t *testing.T) {
 	for _, test := range []struct{ name, tool, when string }{
 		{"find", "terragrunt", `[ "$1" = find ]`},
 		// Terragrunt also runs tofu show, but with -json.
-		{"show", "tofu", `[ "$1 $2" = "show -no-color" ]`},
+		{"show", "tofu", `[ "$2 $3" = "show -no-color" ]`},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()

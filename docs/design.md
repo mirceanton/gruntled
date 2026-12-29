@@ -89,6 +89,8 @@ Tested locally with Terragrunt 1.2.0 and OpenTofu 1.13.2, using throwaway units 
 | Encrypted state worked with `dependency` outputs, on a local backend and on S3-style storage (RustFS) | Encryption is viable. Repeat the test on R2 |
 | With `use_lockfile` on RustFS, a second apply of the same unit was refused while the first ran | Locking can be tested fully in Docker |
 | With plan encryption on, saved plans are encrypted but `--json-out-dir` files are **plain text** | Write JSON to memory-backed storage and delete it after counting |
+| Since OpenTofu 1.13.12, `tofu show` can't show a saved plan unless the directories of its modules exist below the current one | Show it in a directory with links to them, see "Plan" in section 5 |
+| Since OpenTofu 1.13.11, an interrupt sometimes prints only `Stopping operation...`, without `Interrupt received.`. It still saves the state | Don't rely on either text |
 | When a state save fails, `errored.tfstate` is written inside `.terragrunt-cache` | Look for it after every apply, before any cleanup |
 | With state encryption on, `errored.tfstate` is encrypted too | It can safely stay on the volume until recovery |
 | Filter files, exclude files and many variables hide units from both `run --all` and `find` | Remove those settings, and look for units on disk too |
@@ -454,7 +456,8 @@ a restart loses none and tries them right away. The waits between attempts to pl
    `find` would miss them.
 5. Classify each unit and count its changes.
 6. Save `tofu show -no-color` output for each unit in the private bundle. Run `tofu` itself, because `terragrunt show`
-   refuses a plan made with mock outputs. It doesn't read the unit's code, so plan encryption must be set through
+   refuses a plan made with mock outputs. It runs in a directory in scratch that has links to the unit's directories, because
+   OpenTofu needs those of the modules. It doesn't read the unit's code, so plan encryption must be set through
    `TF_ENCRYPTION`. If the plan of a unit that succeeded can't be shown, the unit is `unknown`.
    A unit whose plan isn't full is `unknown` too, see below. So is one whose readable plan is too long to be saved, see
    "Private bundle" in section 6, because nobody could review it.
@@ -584,7 +587,7 @@ checks alike, because Terragrunt and OpenTofu say nothing about what they left o
 | A `.terragrunt-excludes` file in the working directory | The run stops with an error, because `find` can't ignore it |
 | An `exclude` block that applies to plans | The report says `excluded`, so the unit is `unknown` |
 | `TG_CONFIG` with another name for unit files | The run stops with an error, because `gruntled` doesn't look for such units |
-| A unit or stack file that Terragrunt skips: `terragrunt.hcl.json`, `terragrunt.stack.hcl.json`, or a name with upper case letters | The directory is `unknown` |
+| A unit or stack file that `gruntled` doesn't support: `terragrunt.hcl.json`, `terragrunt.stack.hcl.json`, or a name with upper case letters | The directory is `unknown`. Terragrunt runs `terragrunt.hcl.json` since version 1.2.3, but the stand-in refuses to apply it |
 | A link to a directory with unit or stack files, at any depth and through any further links | `unknown`, even with Terragrunt's `symlinks` experiment |
 | A link that can't be followed, or that leads to more than 100,000 files | `unknown` |
 | A submodule that isn't checked out, in the working directory or behind a link, including nested ones | `unknown` |
@@ -636,6 +639,7 @@ failed:
 |---|---|
 | Any argument that makes a plan not full, and any it doesn't recognise | The rest of the unit wouldn't be applied, or `-destroy` would destroy it |
 | A saved plan | It may contain a mock value |
+| A unit without a `terragrunt.hcl`, such as one with a `terragrunt.hcl.json` | Its plan is never shown |
 | `-lock=false` and `-state-out` | Another apply could run at the same time, or miss the state |
 | State in Terragrunt's cache, because the unit has no backend or a `local` one that saves there. The selected workspace counts too, whether a variable or a hook selected it | The cache is new in every run, so the next apply would create everything again |
 | State in memory, from the `inmem` backend | It is gone when OpenTofu ends |

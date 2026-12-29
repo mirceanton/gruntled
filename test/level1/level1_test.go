@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"syscall"
@@ -70,10 +71,23 @@ func copyProject(dir string) error {
 	return createState(dir)
 }
 
+// toolVersions returns the versions that the image should have. It reads them from the other Dockerfile, so an update has to change both.
+func toolVersions(t *testing.T) (terragrunt, tofu string) {
+	t.Helper()
+	text := readFile(t, "../Dockerfile")
+	terragruntVersion := regexp.MustCompile(`(?m)^ARG TERRAGRUNT_VERSION=(\S+)$`).FindStringSubmatch(text)
+	tofuVersion := regexp.MustCompile(`(?m)^FROM ghcr\.io/opentofu/opentofu:([0-9.]+)-minimal@`).FindStringSubmatch(text)
+	if terragruntVersion == nil || tofuVersion == nil {
+		t.Fatal("test/Dockerfile doesn't say which versions it uses")
+	}
+	return terragruntVersion[1], tofuVersion[1]
+}
+
 func TestToolVersions(t *testing.T) {
+	terragrunt, tofu := toolVersions(t)
 	for _, test := range []struct{ tool, want string }{
-		{"terragrunt", "1.2.0"},
-		{"tofu", "v1.13.2"},
+		{"terragrunt", "terragrunt version v" + terragrunt + "\n"},
+		{"tofu", "OpenTofu v" + tofu + "\n"},
 		{"git", "git version 2.56."},
 	} {
 		output, err := exec.Command(test.tool, "--version").Output()
@@ -119,14 +133,15 @@ func TestVersion(t *testing.T) {
 	if version := os.Getenv("GRUNTLED_VERSION"); version != "" {
 		gruntled = version
 	}
+	terragrunt, tofu := toolVersions(t)
 	for _, test := range []struct {
 		name, tool, commands string
 		wantExit             int
 		want                 string
 	}{
-		{"every tool", "", "", 0, "Terragrunt  v1.2.0\nOpenTofu    v1.13.2\n"},
-		{"broken tool", "tofu", "echo OpenTofu v1.13.2; exit 1", 1, "Terragrunt  v1.2.0\nOpenTofu    unknown\n"},
-		{"unrecognised version", "terragrunt", "echo latest", 1, "Terragrunt  unknown\nOpenTofu    v1.13.2\n"},
+		{"every tool", "", "", 0, "Terragrunt  v" + terragrunt + "\nOpenTofu    v" + tofu + "\n"},
+		{"broken tool", "tofu", "echo OpenTofu v1.13.2; exit 1", 1, "Terragrunt  v" + terragrunt + "\nOpenTofu    unknown\n"},
+		{"unrecognised version", "terragrunt", "echo latest", 1, "Terragrunt  unknown\nOpenTofu    v" + tofu + "\n"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
