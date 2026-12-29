@@ -1,64 +1,41 @@
-name: CI
+name: Test
 
-# The long jobs only run if something changed that they test, see .github/changed.sh. Started by hand, all of them run.
 on:
   workflow_dispatch:
+  # renovate.yml uses it.
+  workflow_call:
   pull_request:
+    # The tests run the commands in the two documents.
+    paths: &code
+      - "**.go"
+      - go.mod
+      - go.sum
+      - Dockerfile
+      - .dockerignore
+      - .goreleaser.yaml
+      - .github/check-unpublished.sh
+      - .github/workflows/test.yml
+      - internal/**
+      - test/**
+      - examples/**
+      - README.md
+      - docs/deployment.md
   push:
-    # Renovate merges most updates without a pull request, once these checks pass on its branch.
-    branches: [main, 'renovate/**']
+    branches: [main]
+    paths: *code
 
 permissions:
   contents: read
 
 concurrency:
-  # On main every commit has its own group, because each run only tests what its own push changed.
-  group: ci-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  changes:
-    name: Find out what changed
-    # Renovate's branches are tested when they are pushed, so their pull requests don't need it again.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || !startsWith(github.head_ref, 'renovate/')
-    runs-on: ubuntu-26.04
-    timeout-minutes: 5
-    outputs:
-      cli: ${{ steps.changed.outputs.cli }}
-      server: ${{ steps.changed.outputs.server }}
-      compose: ${{ steps.changed.outputs.compose }}
-      release: ${{ steps.changed.outputs.release }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-      - id: changed
-        run: .github/changed.sh | tee -a "$GITHUB_OUTPUT"
-        env:
-          BEFORE: ${{ github.event.before }}
-
-  lint:
-    name: Lint
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || !startsWith(github.head_ref, 'renovate/')
-    runs-on: ubuntu-26.04
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: go.mod
-          cache: false
-      - uses: golangci/golangci-lint-action@7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6 # v10.0.0
-        with:
-          version: v2.16.0
-      - run: find test .github internal -name '*.sh' -exec shellcheck {} +
-
   unit:
     name: Unit tests
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || !startsWith(github.head_ref, 'renovate/')
+    # Renovate's branches are tested when they are pushed, so their pull requests don't need it again.
+    if: &wanted github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || !startsWith(github.head_ref, 'renovate/')
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     steps:
@@ -79,8 +56,7 @@ jobs:
 
   level1:
     name: Level 1 tests (${{ matrix.arch }})
-    needs: changes
-    if: needs.changes.outputs.cli == 'true'
+    if: *wanted
     strategy:
       matrix:
         include:
@@ -96,8 +72,7 @@ jobs:
 
   level2:
     name: Level 2 tests
-    needs: changes
-    if: needs.changes.outputs.cli == 'true'
+    if: *wanted
     runs-on: ubuntu-26.04
     timeout-minutes: 45
     steps:
@@ -108,8 +83,7 @@ jobs:
 
   level3:
     name: Level 3 tests
-    needs: changes
-    if: needs.changes.outputs.server == 'true'
+    if: *wanted
     runs-on: ubuntu-26.04
     # They need about 24 minutes, and a test that waits for nothing needs 5 more until it prints why.
     timeout-minutes: 35
@@ -121,8 +95,7 @@ jobs:
 
   compose:
     name: Docker Compose example
-    needs: changes
-    if: needs.changes.outputs.compose == 'true'
+    if: *wanted
     runs-on: ubuntu-26.04
     timeout-minutes: 20
     steps:
@@ -133,8 +106,7 @@ jobs:
 
   release:
     name: Release without publishing
-    needs: changes
-    if: needs.changes.outputs.release == 'true'
+    if: *wanted
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     steps:

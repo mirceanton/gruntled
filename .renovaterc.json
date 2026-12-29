@@ -1,6 +1,6 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "extends": ["github>mirceanton/renovate-config//default.json5", "customManagers:dockerfileVersions"],
+  "extends": ["github>mirceanton/renovate-config//default.json5", "customManagers:dockerfileVersions", "customManagers:githubActionsVersions"],
   "ignorePaths": ["docs/ui/**", "test/project/**"],
   "helm-values": { "managerFilePatterns": ["/^examples/app-template-values\\.yaml$/"] },
   "customManagers": [

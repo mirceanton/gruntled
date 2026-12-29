@@ -261,7 +261,7 @@ Pushing a tag such as `v0.1.0` publishes the items below. Only tags of the form 
 pass on a machine of each architecture, with an image built from the same commit. The published image is built again and contains the
 same binary as the GitHub release. Its other packages can only differ if Alpine updates them in between.
 
-CI runs GoReleaser without publishing whenever a change affects what is released, and starts the image of each architecture.
+CI runs GoReleaser without publishing whenever code changes, and starts the image of each architecture.
 
 The image is published before the GitHub release. If a release fails in between, tag a new patch version, because the next
 attempt refuses to replace the image.
@@ -1819,7 +1819,8 @@ failure using Terragrunt alone, before `gruntled` is involved.
 ### Running the levels
 
 Levels 1 to 3 are self-contained: one command starts the containers, runs the tests and removes everything it created.
-They also run in CI, but only for changes that affect them. `.github/changed.sh` decides that, and runs everything if it can't tell. Level 3 must cover:
+They also run in CI, all of them whenever code changes. The paths that count as code are in `.github/workflows/test.yml`. The linters run on
+every change. Level 3 must cover:
 
 - A container killed mid-apply, one stopped normally mid-apply, and one that can't wait for the apply when it is stopped.
 - A lock that a killed apply is proven to have held, and one that someone else in the same container took while the apply was running.
