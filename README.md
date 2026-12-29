@@ -434,9 +434,6 @@ test/level1.sh   # builds the image and tests it against test/project, needs onl
 test/level2.sh   # the same tests and a few more, with encrypted state in an S3 container
 test/level3.sh   # runs the image as a server against a fake GitHub
 test/check.sh    # checks test/project itself, without gruntled
-test/alerts.sh   # tests the example alert rules
-test/compose.sh  # runs the Docker Compose example against a fake GitHub
-test/values.sh   # renders the example values for Kubernetes and checks the result
 ```
 
 After changing the UI's templates or styles, run `internal/ui/build-css.sh` and commit the stylesheet. It downloads Tailwind's

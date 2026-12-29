@@ -1,6 +1,6 @@
 FROM ghcr.io/opentofu/opentofu:1.13.14-minimal@sha256:4a7279de70791ed245ae136f5434632a18b34443549557d806fde49124806368 AS tofu
 
-FROM alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS terragrunt
+FROM --platform=$BUILDPLATFORM alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS terragrunt
 ARG TARGETARCH
 # renovate: datasource=github-releases depName=gruntwork-io/terragrunt extractVersion=^v(?<version>.+)$
 ARG TERRAGRUNT_VERSION=1.2.4
@@ -18,6 +18,11 @@ COPY internal ./internal
 ARG GRUNTLED_VERSION=dev
 RUN go build -trimpath -ldflags "-X main.version=${GRUNTLED_VERSION}" -o /out/gruntled .
 
+# A release replaces this stage with the binaries that GoReleaser built, which are in the same places. See .goreleaser.yaml.
+FROM scratch AS binary
+ARG TARGETPLATFORM
+COPY --from=build /out/gruntled /$TARGETPLATFORM/gruntled
+
 FROM build AS build-level1
 COPY test/level1 ./test/level1
 RUN go test -c -tags level1 -o /out/level1.test ./test/level1
@@ -32,12 +37,13 @@ COPY test/level1 ./test/level1
 RUN go test -c -tags level1,level2,level3 -o /out/level3.test ./test/level1
 
 FROM alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS gruntled
+ARG TARGETPLATFORM
 # Alpine removes old packages from its repository, so git is pinned to a minor version.
 # Some providers, such as 1Password's, are built for glibc. gcompat lets them run here.
 RUN apk add --no-cache gcompat 'git=~2.56'
 COPY --from=tofu /usr/local/bin/tofu /usr/local/bin/tofu
 COPY --from=terragrunt /usr/local/bin/terragrunt /usr/local/bin/terragrunt
-COPY --from=build /out/gruntled /usr/local/bin/gruntled
+COPY --from=binary /$TARGETPLATFORM/gruntled /usr/local/bin/gruntled
 # Only a container's own network can reach the UI and the metrics at these addresses, until someone publishes the ports.
 ENV GRUNTLED_RESULTS_DIR=/data/results GRUNTLED_SCRATCH_DIR=/scratch GRUNTLED_UI_ADDRESS=:8080 GRUNTLED_METRICS_ADDRESS=:8081
 WORKDIR /repo

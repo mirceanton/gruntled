@@ -250,15 +250,25 @@ needs no other program in the image. It asks the server or UI in its own contain
 
 ### Releases
 
+Every night, `.github/workflows/tag.yml` tags `main` if it has anything to release. The commit messages since the last tag decide the
+version: `fix` raises the patch version, `feat` the minor one, and a breaking change the major one. Other types release nothing. It can
+also be started by hand.
+
 Pushing a tag such as `v0.1.0` publishes the items below. Only tags of the form `vX.Y.Z` publish anything.
 
-- `ghcr.io/mirceanton/gruntled:v0.1.0`, for `linux/amd64` and `linux/arm64`. There is no `latest` tag, and a published
-  tag is never replaced.
-- A GitHub release with binaries for Linux on both architectures and for macOS on `amd64`. They need Terragrunt and OpenTofu on
-  `PATH`.
+- `ghcr.io/mirceanton/gruntled:v0.1.0`, for `linux/amd64` and `linux/arm64`. There is no `latest` tag.
+- A GitHub release with binaries for Linux on both architectures and for macOS on `amd64`, and their checksums. They need Terragrunt
+  and OpenTofu on `PATH`.
 
-The image for each architecture passes the level 1 tests on a machine of that architecture. Those same images are then
-published, without another build. Pull requests run every step except publishing.
+[GoReleaser](https://goreleaser.com) builds and publishes all of it, as `.goreleaser.yaml` says. The image contains the same binary as
+the GitHub release. Pull requests that change what is released run GoReleaser without publishing.
+
+The release itself runs no tests. The level 1 tests run on a machine of each architecture, on pull requests that change code and
+again on `main`, but nothing stops a tag on a commit that failed them.
+
+GitHub releases are immutable, so a published version keeps its tag and its binaries. That doesn't cover the image in the registry:
+running the workflow of a published release again would replace it. If a release fails before the GitHub release is published, it can
+be run again.
 
 ### Main packages
 
@@ -1679,7 +1689,7 @@ started for the longest wait between polls plus 20 minutes. GitHub being unavail
 restart wouldn't help and could cut off a run.
 
 Alert when applies are blocked, all attempts fail, drift is found, a drift check is incomplete, no drift check has worked for too long, no poll succeeds for 15 minutes, a volume is full, or the metrics disappear.
-[`examples/prometheus-alerts.yml`](../examples/prometheus-alerts.yml) has a rule for each, and `test/alerts.sh` tests them with `promtool`. "Not converged" has none of its own. While applying is on, the
+[`examples/prometheus-alerts.yml`](../examples/prometheus-alerts.yml) has a rule for each. "Not converged" has none of its own. While applying is on, the
 apply is either tried again or given up, and that raises an alert. With applying off, only the alert that no drift check has worked for too long covers it. Alerts follow the existing Alertmanager route to Pushover.
 
 Monitoring on the same host can't report that host's outage. `HEARTBEAT_URL` lets an outside service do that.
@@ -1813,7 +1823,8 @@ failure using Terragrunt alone, before `gruntled` is involved.
 ### Running the levels
 
 Levels 1 to 3 are self-contained: one command starts the containers, runs the tests and removes everything it created.
-They also run in CI, but only for changes that affect them. `.github/changed.sh` decides that, and runs everything if it can't tell. Level 3 must cover:
+They also run in CI, all of them: on pull requests that change code, on Renovate's branches and on `main`. The paths that count as code are in
+`.github/workflows/test.yml`. The linters run on every change. Level 3 must cover:
 
 - A container killed mid-apply, one stopped normally mid-apply, and one that can't wait for the apply when it is stopped.
 - A lock that a killed apply is proven to have held, and one that someone else in the same container took while the apply was running.
@@ -1842,9 +1853,7 @@ They also run in CI, but only for changes that affect them. `.github/changed.sh`
 - A failed drift check while a drift issue is open.
 - A sensitive marker value in the fixtures, which must never reach the fake GitHub API, container logs or public summary.
 
-The examples are tested next to the levels. `test/compose.sh` runs the Compose file itself, with an image that it builds, against the fake GitHub: a plan,
-a stop during an apply, and a block from the lost state to the next apply with the commands of the docs. `test/values.sh` renders the values with the
-chart version in the docs, and checks the result against the schemas of Kubernetes and for everything in the table of section 4.
+The files in `examples/` have no tests of their own.
 
 Level 5 never applies and never posts to GitHub, and its output stays on the machine running it. So the first apply by
 the server on each real repo remains the first true test of applying with that repo's providers.

@@ -2,9 +2,13 @@ version: "2"
 run:
   build-tags: [level1, level2, level3]
 linters:
+  # On top of the default ones.
+  enable: [bodyclose, copyloopvar, errorlint, misspell, nolintlint, unconvert]
   settings:
     errcheck:
       # Output is buffered, so errors show up when it is flushed.
       exclude-functions: [fmt.Fprintf, fmt.Fprintln]
+    misspell:
+      ignore-rules: [routeros]
 formatters:
   enable: [gofmt]
