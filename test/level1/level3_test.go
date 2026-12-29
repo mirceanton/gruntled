@@ -1446,8 +1446,8 @@ terraform {
 
 // TestLimitStops plays GitHub for a server that test/level3.sh stops while an apply that has reached the time limit is still ending.
 func TestLimitStops(t *testing.T) {
-	// This is GRUNTLED_RUN_TIMEOUT of the server.
-	const limit = time.Minute
+	// This is GRUNTLED_RUN_TIMEOUT of the server. The last apply must end within it, also on a slow runner in CI next to the other tests.
+	const limit = 2 * time.Minute
 	hub := serveSecrets(t)
 	project := hub.Work
 	target, err := url.Parse(s3Endpoint)

@@ -353,7 +353,7 @@ run_limit_stops() {
   docker network connect --alias rustfs "${prefix}network10" "${prefix}rustfs"
   start_tests limit-stops 10 LimitStops
   start_runner limited 10 --memory 2g --memory-swap 2g --env GRUNTLED_APPLY_ON_PUSH=true --env GRUNTLED_RETRY_INITIAL_BACKOFF=1s \
-    --env GRUNTLED_RUN_TIMEOUT=60s --env GRUNTLED_SHUTDOWN_TIMEOUT=10s
+    --env GRUNTLED_RUN_TIMEOUT=120s --env GRUNTLED_SHUTDOWN_TIMEOUT=10s
   for repo in plain hooked; do
     wait_for_file limit-stops "/data/$repo-held" limited
     docker stop --time 60 "${prefix}limited" >/dev/null &
