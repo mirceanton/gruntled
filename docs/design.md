@@ -263,7 +263,7 @@ Pushing a tag such as `v0.1.0` publishes the items below. Only tags of the form 
 [GoReleaser](https://goreleaser.com) builds and publishes all of it, as `.goreleaser.yaml` says. The image contains the same binary as
 the GitHub release. Pull requests that change what is released run GoReleaser without publishing.
 
-The release itself runs no tests. The level 1 tests run on a machine of each architecture whenever code changes, on the pull request and
+The release itself runs no tests. The level 1 tests run on a machine of each architecture, on pull requests that change code and
 again on `main`, but nothing stops a tag on a commit that failed them.
 
 GitHub releases are immutable, so a published version keeps its tag and its binaries. That doesn't cover the image in the registry:
@@ -1823,8 +1823,8 @@ failure using Terragrunt alone, before `gruntled` is involved.
 ### Running the levels
 
 Levels 1 to 3 are self-contained: one command starts the containers, runs the tests and removes everything it created.
-They also run in CI, all of them whenever code changes. The paths that count as code are in `.github/workflows/test.yml`. The linters run on
-every change. Level 3 must cover:
+They also run in CI, all of them: on pull requests that change code, on Renovate's branches and on `main`. The paths that count as code are in
+`.github/workflows/test.yml`. The linters run on every change. Level 3 must cover:
 
 - A container killed mid-apply, one stopped normally mid-apply, and one that can't wait for the apply when it is stopped.
 - A lock that a killed apply is proven to have held, and one that someone else in the same container took while the apply was running.

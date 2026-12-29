@@ -2,11 +2,9 @@ name: Test
 
 on:
   workflow_dispatch:
-  # renovate.yml uses it.
-  workflow_call:
   pull_request:
     # The level 3 tests run the commands in the README.
-    paths: &code
+    paths:
       - "**.go"
       - go.mod
       - go.sum
@@ -17,9 +15,10 @@ on:
       - internal/**
       - test/**
       - README.md
+  # Renovate merges most updates without a pull request, once the checks pass on its branch. There is no path filter here, because after a
+  # rebase it would only look at what the rebase changed, and Renovate would merge an update whose tests never ran.
   push:
-    branches: [main]
-    paths: *code
+    branches: [main, "renovate/**"]
 
 permissions:
   contents: read
@@ -31,8 +30,6 @@ concurrency:
 jobs:
   unit:
     name: Unit tests
-    # Renovate's branches are tested when they are pushed, so their pull requests don't need it again.
-    if: &wanted github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || !startsWith(github.head_ref, 'renovate/')
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     steps:
@@ -44,7 +41,6 @@ jobs:
 
   stylesheet:
     name: UI stylesheet is up to date
-    if: *wanted
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     steps:
@@ -55,7 +51,6 @@ jobs:
 
   level1:
     name: Level 1 tests (${{ matrix.arch }})
-    if: *wanted
     strategy:
       matrix:
         include:
@@ -71,7 +66,6 @@ jobs:
 
   level2:
     name: Level 2 tests
-    if: *wanted
     runs-on: ubuntu-26.04
     timeout-minutes: 45
     steps:
@@ -82,7 +76,6 @@ jobs:
 
   level3:
     name: Level 3 tests
-    if: *wanted
     runs-on: ubuntu-26.04
     # They need about 24 minutes, and a test that waits for nothing needs 5 more until it prints why.
     timeout-minutes: 35
