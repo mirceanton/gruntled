@@ -3,6 +3,7 @@ FROM ghcr.io/opentofu/opentofu:1.13.2-minimal@sha256:622dc6bb98b105c18f53cf419ab
 
 FROM alpine:3.25.1
 ARG TARGETARCH
+# renovate: datasource=github-releases depName=gruntwork-io/terragrunt extractVersion=^v(?<version>.+)$
 ARG TERRAGRUNT_VERSION=1.2.0
 RUN apk add --no-cache bash curl git jq
 RUN cd /tmp \

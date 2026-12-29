@@ -3,14 +3,15 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [main]
+    # Renovate merges most updates without a pull request, once these checks pass on its branch.
+    branches: [main, 'renovate/**']
 
 permissions:
   contents: read
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   lint:

@@ -1,17 +1,18 @@
 name: Release
 
-# Pull requests build and test everything, but only a version tag publishes.
+# Pull requests and Renovate's branches build and test everything, but only a version tag publishes.
 on:
   pull_request:
   push:
     tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+    branches: ["renovate/**"]
 
 permissions:
   contents: read
 
 concurrency:
   group: release-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 env:
   GRUNTLED_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || 'dev' }}
@@ -127,7 +128,7 @@ jobs:
 
   publish-image:
     name: Publish the image
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     needs: [rehearsal, binary]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -149,7 +150,7 @@ jobs:
 
   release:
     name: Create the release
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     needs: publish-image
     runs-on: ubuntu-24.04
     timeout-minutes: 10
