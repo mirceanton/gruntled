@@ -1809,7 +1809,7 @@ failure using Terragrunt alone, before `gruntled` is involved.
 ### Running the levels
 
 Levels 1 to 3 are self-contained: one command starts the containers, runs the tests and removes everything it created.
-They also run in CI. Level 3 must cover:
+They also run in CI, but only for changes that affect them. `.github/changed.sh` decides that, and runs everything if it can't tell. Level 3 must cover:
 
 - A container killed mid-apply, one stopped normally mid-apply, and one that can't wait for the apply when it is stopped.
 - A lock that a killed apply is proven to have held, and one that someone else in the same container took while the apply was running.

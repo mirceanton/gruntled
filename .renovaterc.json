@@ -1,0 +1,36 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["github>mirceanton/renovate-config//default.json5", "customManagers:dockerfileVersions"],
+  "ignorePaths": ["docs/ui/**", "test/project/**"],
+  "helm-values": { "managerFilePatterns": ["/^examples/app-template-values\\.yaml$/"] },
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "Images that the test scripts run",
+      "managerFilePatterns": ["/^test/.+\\.sh$/"],
+      "matchStrings": ["=(?<depName>[a-z0-9./-]+):(?<currentValue>v?\\d[^@\\s]*)@(?<currentDigest>sha256:[a-f0-9]{64})"],
+      "datasourceTemplate": "docker"
+    },
+    {
+      "customType": "regex",
+      "description": "The image in the Compose example. Renovate doesn't look for it outside of the services",
+      "managerFilePatterns": ["/^examples/compose\\.yaml$/"],
+      "matchStrings": ["x-image: &image (?<depName>[^\\s:]+):(?<currentValue>\\S+)"],
+      "datasourceTemplate": "docker"
+    },
+    {
+      "customType": "regex",
+      "description": "The chart that the docs install. test/values.sh reads its version from there",
+      "managerFilePatterns": ["/^docs/deployment\\.md$/"],
+      "matchStrings": ["oci://(?<depName>[^\\s:]+) --version (?<currentValue>\\S+)"],
+      "datasourceTemplate": "docker"
+    }
+  ],
+  "packageRules": [
+    {
+      "description": "gruntled depends on how these behave in detail, so a person checks the rules in AGENTS.md before a new version is merged",
+      "matchPackageNames": ["gruntwork-io/terragrunt", "ghcr.io/opentofu/opentofu"],
+      "automerge": false
+    }
+  ]
+}
