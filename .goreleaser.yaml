@@ -1,0 +1,30 @@
+# yaml-language-server: $schema=https://goreleaser.com/static/schema.json
+# Try it out without publishing anything: goreleaser release --snapshot --clean
+version: 2
+project_name: gruntled
+
+builds:
+  - env: [CGO_ENABLED=0]
+    targets: [linux_amd64, linux_arm64, darwin_amd64]
+    flags: [-trimpath]
+    ldflags: ["-X main.version={{ if .IsSnapshot }}dev{{ else }}{{ .Tag }}{{ end }}"]
+
+# The README downloads the bare binaries by these names.
+archives:
+  - formats: [binary]
+    name_template: "{{ .ProjectName }}_{{ .Os }}_{{ .Arch }}"
+
+checksum:
+  name_template: checksums.txt
+
+# There is no latest tag on purpose.
+dockers_v2:
+  - images: [ghcr.io/mirceanton/gruntled]
+    tags: ["{{ if .IsSnapshot }}dev{{ else }}{{ .Tag }}{{ end }}"]
+    platforms: [linux/amd64, linux/arm64]
+    # Puts the binaries from above into the image, in place of the Dockerfile's own build.
+    flags: [--build-context=binary=., --provenance=false]
+    sbom: false
+
+changelog:
+  use: github-native

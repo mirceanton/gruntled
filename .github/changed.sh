@@ -6,7 +6,7 @@ set -euo pipefail
 
 everything() {
   echo "Everything runs: $1" >&2
-  printf '%s=true\n' cli server compose image
+  printf '%s=true\n' cli server compose release
   exit
 }
 
@@ -49,7 +49,7 @@ no_server=(':!internal/server' ':!internal/ui' ':!internal/forge' ':!internal/qu
 tests=(test ':!test/alerts.sh' ':!test/alerts_test.yml' ':!test/values.sh' ':!test/compose.sh'
   ':!test/check.sh' ':!test/verify.sh' ':!test/summarise.jq' ':!test/Dockerfile')
 
-cli=false server=false compose=false image=false
+cli=false server=false compose=false release=false
 if changed "${code[@]}" "${no_server[@]}" || changed "${tests[@]}" ':!test/github' ':!test/level3.sh' ':!test/level1/level3_test.go'; then
   cli=true
 fi
@@ -59,6 +59,6 @@ if changed "${code[@]}" || changed "${tests[@]}" ':!test/level1.sh' ':!test/leve
   server=true
 fi
 if [[ $server == true ]] || changed test/compose.sh examples/compose.yaml docs/deployment.md; then compose=true; fi
-if changed "${code[@]}" .github/workflows/release.yml .github/publish-image.sh; then image=true; fi
+if changed "${code[@]}" .goreleaser.yaml .github/check-unpublished.sh; then release=true; fi
 
-printf '%s\n' "cli=$cli" "server=$server" "compose=$compose" "image=$image"
+printf '%s\n' "cli=$cli" "server=$server" "compose=$compose" "release=$release"
