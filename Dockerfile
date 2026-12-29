@@ -3,7 +3,7 @@ FROM ghcr.io/opentofu/opentofu:1.13.2-minimal@sha256:622dc6bb98b105c18f53cf419ab
 FROM alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS terragrunt
 ARG TARGETARCH
 # renovate: datasource=github-releases depName=gruntwork-io/terragrunt extractVersion=^v(?<version>.+)$
-ARG TERRAGRUNT_VERSION=1.2.0
+ARG TERRAGRUNT_VERSION=1.2.4
 WORKDIR /download
 RUN url="https://github.com/gruntwork-io/terragrunt/releases/download/v${TERRAGRUNT_VERSION}" \
   && wget -q "$url/terragrunt_linux_${TARGETARCH}" "$url/SHA256SUMS" \
