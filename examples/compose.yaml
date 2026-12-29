@@ -2,7 +2,7 @@
 # Docker, other machines on your network can reach ports on 127.0.0.1, and the UI has no login.
 name: gruntled
 
-x-image: &image ghcr.io/mirceanton/gruntled:v0.3.0
+x-image: &image ghcr.io/mirceanton/gruntled:v0.3.1
 # Where you open the UI. It is also in the links on GitHub.
 x-public-url: &public-url http://localhost:8080
 
