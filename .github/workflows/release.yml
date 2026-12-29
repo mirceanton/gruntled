@@ -1,6 +1,6 @@
 name: Release
 
-# Pull requests and Renovate's branches build and test everything, but only a version tag publishes.
+# Pull requests and Renovate's branches build and test everything if a change affects it, see .github/changed.sh. Only a version tag publishes.
 on:
   pull_request:
   push:
@@ -18,8 +18,28 @@ env:
   GRUNTLED_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || 'dev' }}
 
 jobs:
+  changes:
+    name: Find out what changed
+    # Renovate's branches are tested when they are pushed, so their pull requests don't need it again.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || !startsWith(github.head_ref, 'renovate/')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      image: ${{ steps.changed.outputs.image }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: changed
+        run: .github/changed.sh | tee -a "$GITHUB_OUTPUT"
+        env:
+          BEFORE: ${{ github.event.before }}
+
   image:
     name: Image (${{ matrix.arch }})
+    needs: changes
+    if: needs.changes.outputs.image == 'true'
     strategy:
       matrix:
         include:
@@ -49,6 +69,8 @@ jobs:
 
   binary:
     name: Binary (${{ matrix.os }}, ${{ matrix.arch }})
+    needs: changes
+    if: needs.changes.outputs.image == 'true'
     strategy:
       matrix:
         include:

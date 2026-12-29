@@ -1,6 +1,8 @@
 name: CI
 
+# The long jobs only run if something changed that they test, see .github/changed.sh. Started by hand, all of them run.
 on:
+  workflow_dispatch:
   pull_request:
   push:
     # Renovate merges most updates without a pull request, once these checks pass on its branch.
@@ -10,12 +12,34 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  # On main every commit has its own group, because each run only tests what its own push changed.
+  group: ci-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
+  changes:
+    name: Find out what changed
+    # Renovate's branches are tested when they are pushed, so their pull requests don't need it again.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || !startsWith(github.head_ref, 'renovate/')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      cli: ${{ steps.changed.outputs.cli }}
+      server: ${{ steps.changed.outputs.server }}
+      compose: ${{ steps.changed.outputs.compose }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: changed
+        run: .github/changed.sh | tee -a "$GITHUB_OUTPUT"
+        env:
+          BEFORE: ${{ github.event.before }}
+
   lint:
     name: Lint and unit tests
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || !startsWith(github.head_ref, 'renovate/')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -40,6 +64,8 @@ jobs:
 
   level1:
     name: Level 1 tests
+    needs: changes
+    if: needs.changes.outputs.cli == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -50,6 +76,8 @@ jobs:
 
   level2:
     name: Level 2 tests
+    needs: changes
+    if: needs.changes.outputs.cli == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -60,6 +88,8 @@ jobs:
 
   level3:
     name: Level 3 tests
+    needs: changes
+    if: needs.changes.outputs.server == 'true'
     runs-on: ubuntu-24.04
     # They need about 24 minutes, and a test that waits for nothing needs 5 more until it prints why.
     timeout-minutes: 35
@@ -71,6 +101,8 @@ jobs:
 
   compose:
     name: Docker Compose example
+    needs: changes
+    if: needs.changes.outputs.compose == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
