@@ -260,11 +260,11 @@ Pushing a tag such as `v0.1.0` publishes the items below. Only tags of the form 
 - A GitHub release with binaries for Linux on both architectures and for macOS on `amd64`, and their checksums. They need Terragrunt
   and OpenTofu on `PATH`.
 
-[GoReleaser](https://goreleaser.com) builds and publishes all of it, as `.goreleaser.yaml` says. Before that, the level 1 tests
-pass on a machine of each architecture, with an image built from the same commit. The published image is built again and contains the
-same binary as the GitHub release. Its other packages can only differ if Alpine updates them in between.
+[GoReleaser](https://goreleaser.com) builds and publishes all of it, as `.goreleaser.yaml` says. The image contains the same binary as
+the GitHub release. Pull requests that change what is released run GoReleaser without publishing.
 
-CI runs GoReleaser without publishing whenever code changes, and starts the image of each architecture.
+The release itself runs no tests. The level 1 tests run on a machine of each architecture whenever code changes, on the pull request and
+again on `main`, but nothing stops a tag on a commit that failed them.
 
 GitHub releases are immutable, so a published version keeps its tag and its binaries. That doesn't cover the image in the registry:
 running the workflow of a published release again would replace it. If a release fails before the GitHub release is published, it can

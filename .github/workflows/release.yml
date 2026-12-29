@@ -1,38 +1,50 @@
 name: Release
 
-# What it publishes is in .goreleaser.yaml. CI tries that out without publishing.
+# Publishes version tags, see .goreleaser.yaml. For pull requests and Renovate's branches it does the same without publishing.
 on:
+  pull_request:
+    paths:
+      - "**.go"
+      - go.mod
+      - go.sum
+      - .mise.toml
+      - Dockerfile
+      - .goreleaser.yaml
+      - .github/workflows/release.yml
+      - internal/**
   push:
     tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+    branches: ["renovate/**"]
 
 permissions:
   contents: read
 
 concurrency:
   group: release-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 jobs:
-  test:
-    name: Level 1 tests (${{ matrix.arch }})
-    strategy:
-      matrix:
-        include:
-          - { arch: amd64, runner: ubuntu-24.04 }
-          - { arch: arm64, runner: ubuntu-24.04-arm }
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 10
+  dry-run:
+    name: Dry run
+    if: github.ref_type != 'tag'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: test/level1.sh
-        env:
-          GRUNTLED_VERSION: ${{ github.ref_name }}
+          fetch-depth: 0
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
+      # The arm64 image installs packages, and only this builder can push both platforms as one image.
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          platforms: arm64
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - run: mise exec -- goreleaser release --snapshot --clean
 
-  release:
-    name: Publish the image and the binaries
-    needs: test
+  publish:
+    name: Publish
+    if: github.ref_type == 'tag'
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     permissions:
@@ -43,21 +55,18 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: go.mod
-          cache: false
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
+      # The arm64 image installs packages, and only this builder can push both platforms as one image.
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
         with:
           platforms: arm64
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - run: docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<<"$GITHUB_TOKEN"
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-      - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
-          version: v2.20.7
-          args: release --clean
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - run: mise exec -- goreleaser release --clean
         env:
           GITHUB_TOKEN: ${{ github.token }}
           GORELEASER_CURRENT_TAG: ${{ github.ref_name }}
