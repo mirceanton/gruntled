@@ -13,7 +13,6 @@ on:
       - Dockerfile
       - .dockerignore
       - .goreleaser.yaml
-      - .github/check-unpublished.sh
       - .github/workflows/test.yml
       - internal/**
       - test/**

@@ -250,10 +250,13 @@ needs no other program in the image. It asks the server or UI in its own contain
 
 ### Releases
 
+Every night, `.github/workflows/tag.yml` tags `main` if it has anything to release. The commit messages since the last tag decide the
+version: `fix` raises the patch version, `feat` the minor one, and a breaking change the major one. Other types release nothing. It can
+also be started by hand.
+
 Pushing a tag such as `v0.1.0` publishes the items below. Only tags of the form `vX.Y.Z` publish anything.
 
-- `ghcr.io/mirceanton/gruntled:v0.1.0`, for `linux/amd64` and `linux/arm64`. There is no `latest` tag, and a published
-  tag is never replaced.
+- `ghcr.io/mirceanton/gruntled:v0.1.0`, for `linux/amd64` and `linux/arm64`. There is no `latest` tag.
 - A GitHub release with binaries for Linux on both architectures and for macOS on `amd64`, and their checksums. They need Terragrunt
   and OpenTofu on `PATH`.
 
@@ -263,8 +266,9 @@ same binary as the GitHub release. Its other packages can only differ if Alpine 
 
 CI runs GoReleaser without publishing whenever code changes, and starts the image of each architecture.
 
-The image is published before the GitHub release. If a release fails in between, tag a new patch version, because the next
-attempt refuses to replace the image.
+GitHub releases are immutable, so a published version keeps its tag and its binaries. That doesn't cover the image in the registry:
+running the workflow of a published release again would replace it. If a release fails before the GitHub release is published, it can
+be run again.
 
 ### Main packages
 

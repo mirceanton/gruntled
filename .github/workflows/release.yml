@@ -54,7 +54,6 @@ jobs:
       - run: docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<<"$GITHUB_TOKEN"
         env:
           GITHUB_TOKEN: ${{ github.token }}
-      - run: .github/check-unpublished.sh "ghcr.io/mirceanton/gruntled:$GITHUB_REF_NAME"
       - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
         with:
           version: v2.20.7
