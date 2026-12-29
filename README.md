@@ -90,8 +90,8 @@ exits 0 only if every unit was planned.
 
 Every run covers every unit in full. Terragrunt's filter files and variables such as `TG_FILTER` are ignored, and a
 `.terragrunt-excludes` file stops the run. A unit that has an `exclude` block for plans, or is planned with arguments
-such as `-target` or `-refresh=false`, is reported as unknown. So is a unit that Terragrunt skips, for example because
-it is behind a link to a directory or its file is called `terragrunt.hcl.json`. The
+such as `-target` or `-refresh=false`, is reported as unknown. So is a unit that Terragrunt or
+`gruntled` skips, for example because it is behind a link to a directory or its file is called `terragrunt.hcl.json`. The
 [design](docs/design.md#full-coverage) has the details.
 
 Every run downloads module sources again, because Terragrunt's cache can hide changes to a module. The downloads go to a

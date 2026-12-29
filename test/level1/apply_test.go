@@ -592,6 +592,26 @@ func addUnits(t *testing.T, project string, units map[string][2]string) {
 	}
 }
 
+// Terragrunt 1.2.3 and later also run units in JSON. gruntled doesn't show what would change in them, so it must not apply them.
+func TestUnitInJSONIsNotApplied(t *testing.T) {
+	t.Parallel()
+	project, state := appliedProject(t), filepath.Join(t.TempDir(), "json.tfstate")
+	addUnits(t, project, map[string][2]string{"json": {"", "terraform {\n  backend \"local\" {\n    path = \"" + state + "\"\n  }\n}\nresource \"terraform_data\" \"a\" {}\n"}})
+	dir := filepath.Join(project, "infrastructure/json")
+	shell(t, dir, `rm terragrunt.hcl; echo '{}' >terragrunt.hcl.json`)
+	run := apply(t, project, 1)
+	run.checkStatuses(t, map[string]string{"json": "unknown", "network": "applied"})
+	if _, err := os.Stat(state); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("the unit was applied: %v", err)
+	}
+	// With the right name it would be.
+	shell(t, dir, `mv terragrunt.hcl.json terragrunt.hcl; echo >terragrunt.hcl`)
+	apply(t, project, 0).checkStatuses(t, map[string]string{"json": "applied"})
+	if _, err := os.Stat(state); err != nil {
+		t.Error(err)
+	}
+}
+
 // Terragrunt fills in mocks in many ways, most of them without a word, and all of these units would be applied with one.
 // The others only look like that, and must keep working.
 func TestMockValuesAreNotApplied(t *testing.T) {
@@ -957,7 +977,7 @@ func TestKilledTerragrunt(t *testing.T) {
 	}
 	run.checkApplied(t, false)
 	log := run.read(t, "private/log.txt")
-	for _, want := range []string{"Terragrunt ended while something was still being applied, so gruntled interrupts that", "OpenTofu printed all of this:", "Interrupt received."} {
+	for _, want := range []string{"Terragrunt ended while something was still being applied, so gruntled interrupts that", "OpenTofu printed all of this:", "Stopping operation..."} {
 		if !strings.Contains(log, want) {
 			t.Errorf("%q is missing from the log:\n%s", want, log)
 		}

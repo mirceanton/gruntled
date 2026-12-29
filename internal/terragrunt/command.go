@@ -64,6 +64,9 @@ func outputTo(ctx context.Context, dir string, env []string, stdout, stderr io.W
 	cmd := command(ctx, dir, env, name, args...)
 	cmd.Stdout, cmd.Stderr = stdout, stderr
 	if err := process.Run(cmd); err != nil {
+		if strings.HasPrefix(args[0], "-chdir=") {
+			args = args[1:]
+		}
 		return fmt.Errorf("%s %s: %w", name, args[0], err)
 	}
 	return nil

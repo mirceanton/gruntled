@@ -101,6 +101,7 @@ func TestStandInKeepsTheJournal(t *testing.T) {
 					"[ \"$1\" != apply ] || { now=$(date -u '+%Y-%m-%d %H:%M:%S'); sed -i.bak \"s/CREATED/$now.999999999 +0000 UTC/\" '" + dir + "/lock'; sleep 1; }\nJOURNAL='" + filepath.Join(state, "apply-journal") + "'\n" + test.tofu,
 				filepath.Join(bin, "terragrunt"):                      "#!/bin/sh\nwhile [ \"$1\" != --out ]; do shift; done\necho '{}' >\"$2\"\n",
 				filepath.Join(cwd, ".terraform", "terraform.tfstate"): `{"backend": {"type": "s3", "config": {"use_lockfile": true}}}`,
+				filepath.Join(cwd, unitFile):                          "",
 				filepath.Join(dir, "lock"):                            strings.Replace(test.lock, "2026-12-27 22:58:42.128985221 +0000 UTC", "CREATED", 1),
 			}
 			if !test.planning {

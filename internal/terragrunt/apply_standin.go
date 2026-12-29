@@ -531,11 +531,27 @@ func checkApply(scratch, unit, file string, args []string, stopped func() bool) 
 		return fmt.Errorf("gruntled refused to apply this unit: an earlier apply couldn't save its state, which is in %s",
 			filepath.Join(dir, unsavedState))
 	}
+	if err := checkUnitFile(scratch, unit); err != nil {
+		return err
+	}
 	if err := checkStateLocation(dir); err != nil {
 		return err
 	}
 	withPermit(stopped, func(ctx context.Context) { err = checkMocks(ctx, scratch, unit) })
 	return err
+}
+
+// checkUnitFile returns an error if a unit has no unit file that gruntled looks for. Since version 1.2.3, Terragrunt also runs those with a
+// terragrunt.hcl.json. gruntled doesn't show their plans, so it must not apply them either.
+func checkUnitFile(scratch, unit string) error {
+	project, err := readApplyContext(scratch)
+	if err != nil {
+		return err
+	}
+	if _, err := os.Stat(filepath.Join(project.Dir, unit, unitFile)); err != nil {
+		return fmt.Errorf("gruntled refused to apply this unit: it has no %s, and gruntled doesn't support other unit files", unitFile)
+	}
+	return nil
 }
 
 // withPermit calls do with a context that is cancelled once stopped returns true.
