@@ -5,7 +5,7 @@
 #       static_configs:
 #         - targets: ["<runner>:8081"]
 #
-# If the job has another name, replace every job="gruntled" below. test/alerts.sh tests this file.
+# If the job has another name, replace every job="gruntled" below.
 groups:
   - name: gruntled
     rules:

@@ -1,0 +1,86 @@
+name: Test
+
+on:
+  workflow_dispatch:
+  pull_request:
+    # The level 3 tests run the commands in the README.
+    paths:
+      - "**.go"
+      - go.mod
+      - go.sum
+      - .mise.toml
+      - Dockerfile
+      - .dockerignore
+      - .github/workflows/test.yml
+      - internal/**
+      - test/**
+      - README.md
+  # Renovate merges most updates without a pull request, once the checks pass on its branch. There is no path filter here, because after a
+  # rebase it would only look at what the rebase changed, and Renovate would merge an update whose tests never ran.
+  push:
+    branches: [main, "renovate/**"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit:
+    name: Unit tests
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
+      - run: mise exec -- go test ./...
+
+  stylesheet:
+    name: UI stylesheet is up to date
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: internal/ui/build-css.sh --check
+
+  level1:
+    name: Level 1 tests (${{ matrix.arch }})
+    strategy:
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-24.04 }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: test/level1.sh
+
+  level2:
+    name: Level 2 tests
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: test/level2.sh
+
+  level3:
+    name: Level 3 tests
+    runs-on: ubuntu-26.04
+    # They need about 24 minutes, and a test that waits for nothing needs 5 more until it prints why.
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: test/level3.sh
