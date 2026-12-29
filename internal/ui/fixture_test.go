@@ -267,7 +267,7 @@ func at(day, hour, minute int) time.Time {
 	return time.Date(2026, 12, day, hour, minute, 0, 0, now.Location())
 }
 
-// mocks saves the runs that docs/ui shows, and returns the IDs of the plan of #192 and of the failed apply.
+// mocks saves made-up runs, and returns the IDs of the plan of #192 and of the failed apply.
 func mocks(t *testing.T) (r results, planID, applyID string) {
 	t.Helper()
 	r = newResults(t)

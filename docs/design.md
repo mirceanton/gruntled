@@ -1562,8 +1562,6 @@ private log has the details, and nothing else.
 
 ### Pages
 
-The approved mocks are in [ui/](ui/README.md). Follow their layout, wording and behaviour.
-
 1. **Overview:** "Needs attention" first (blocked, failed or interrupted applies, drift, high-risk PRs), then open PRs, then recent runs.
 2. **Run:** summary table, then each unit's plan or error, with destroys and replaces first.
 3. **Runs:** all runs, filtered by kind and result.
@@ -1571,8 +1569,11 @@ The approved mocks are in [ui/](ui/README.md). Follow their layout, wording and 
 Pages are rendered on the server from the result files. There are no actions: anything but GET and HEAD is refused.
 `/healthz` answers 200 if the results can be read, and 503 if not.
 
-What the pages do where the mocks leave it open, or show something that isn't saved:
+How the pages behave:
 
+- Colour never stands alone. Every status and count also has a word.
+- Plans open and close with `<details>`, and the filters submit as an ordinary form, so both work without JavaScript.
+- Phones show only the units that need attention, and stack each row's badges and time under its title.
 - The top of the overview shows, in this order: blocked applies, a server status that can't be read, a last apply that didn't succeed, "not converged" if only `status.json` says so, the last drift check, or the
   last apply if no drift check has run since. If it knows none of these, it says so.
 - Units are grouped by directory. A directory that lies next to units, such as `services/dhcp`, belongs to its parent's group.
@@ -1612,8 +1613,7 @@ What the pages do where the mocks leave it open, or show something that isn't sa
 `internal/ui/build-css.sh` downloads a fixed version of the standalone program, checks its checksum before every use and builds
 the stylesheet. Tailwind looks for classes only in the templates and `app.js`, so Go code uses only classes that `app.css` defines,
 and a test checks that every class has a rule. The script has checksums for Linux and macOS on both architectures. The stylesheet is committed, so `go build` alone gives
-a complete binary, and neither the image nor a release build downloads Tailwind. CI builds it again and fails if it differs. From
-the mocks, the standalone program builds exactly the same stylesheet as the Node version.
+a complete binary, and neither the image nor a release build downloads Tailwind. CI builds it again and fails if it differs.
 
 `internal/ui/css/basecoat` holds unchanged copies from Basecoat 1.5.2, and `internal/ui/icons` from Lucide 1.96.0. The licences of
 everything included are embedded as well and served at `/assets/licenses.txt`.
