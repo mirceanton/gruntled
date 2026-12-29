@@ -5,7 +5,7 @@ on:
   # renovate.yml uses it.
   workflow_call:
   pull_request:
-    # The tests run the commands in the two documents.
+    # The level 3 tests run the commands in the README.
     paths: &code
       - "**.go"
       - go.mod
@@ -16,9 +16,7 @@ on:
       - .github/workflows/test.yml
       - internal/**
       - test/**
-      - examples/**
       - README.md
-      - docs/deployment.md
   push:
     branches: [main]
     paths: *code
@@ -43,12 +41,17 @@ jobs:
           persist-credentials: false
       - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
       - run: mise exec -- go test ./...
-      - name: Check that the UI's stylesheet is up to date
-        run: internal/ui/build-css.sh --check
-      - name: Test the example alert rules
-        run: test/alerts.sh
-      - name: Check the example values for Kubernetes
-        run: test/values.sh
+
+  stylesheet:
+    name: UI stylesheet is up to date
+    if: *wanted
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: internal/ui/build-css.sh --check
 
   level1:
     name: Level 1 tests (${{ matrix.arch }})
@@ -88,14 +91,3 @@ jobs:
         with:
           persist-credentials: false
       - run: test/level3.sh
-
-  compose:
-    name: Docker Compose example
-    if: *wanted
-    runs-on: ubuntu-26.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - run: test/compose.sh

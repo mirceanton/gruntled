@@ -20,7 +20,7 @@
     },
     {
       "customType": "regex",
-      "description": "The chart that the docs install. test/values.sh reads its version from there",
+      "description": "The chart that the docs install",
       "managerFilePatterns": ["/^docs/deployment\\.md$/"],
       "matchStrings": ["oci://(?<depName>[^\\s:]+) --version (?<currentValue>\\S+)"],
       "datasourceTemplate": "docker"

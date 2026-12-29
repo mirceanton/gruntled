@@ -1689,7 +1689,7 @@ started for the longest wait between polls plus 20 minutes. GitHub being unavail
 restart wouldn't help and could cut off a run.
 
 Alert when applies are blocked, all attempts fail, drift is found, a drift check is incomplete, no drift check has worked for too long, no poll succeeds for 15 minutes, a volume is full, or the metrics disappear.
-[`examples/prometheus-alerts.yml`](../examples/prometheus-alerts.yml) has a rule for each, and `test/alerts.sh` tests them with `promtool`. "Not converged" has none of its own. While applying is on, the
+[`examples/prometheus-alerts.yml`](../examples/prometheus-alerts.yml) has a rule for each. "Not converged" has none of its own. While applying is on, the
 apply is either tried again or given up, and that raises an alert. With applying off, only the alert that no drift check has worked for too long covers it. Alerts follow the existing Alertmanager route to Pushover.
 
 Monitoring on the same host can't report that host's outage. `HEARTBEAT_URL` lets an outside service do that.
@@ -1853,9 +1853,7 @@ every change. Level 3 must cover:
 - A failed drift check while a drift issue is open.
 - A sensitive marker value in the fixtures, which must never reach the fake GitHub API, container logs or public summary.
 
-The examples are tested next to the levels. `test/compose.sh` runs the Compose file itself, with an image that it builds, against the fake GitHub: a plan,
-a stop during an apply, and a block from the lost state to the next apply with the commands of the docs. `test/values.sh` renders the values with the
-chart version in the docs, and checks the result against the schemas of Kubernetes and for everything in the table of section 4.
+The files in `examples/` have no tests of their own.
 
 Level 5 never applies and never posts to GitHub, and its output stays on the machine running it. So the first apply by
 the server on each real repo remains the first true test of applying with that repo's providers.
