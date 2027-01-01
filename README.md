@@ -156,6 +156,43 @@ the commit.
   each kind with each result always stays, and so does that of each open pull request. So does an apply that never said how it
   ended, because someone may be running it with `gruntled apply`.
 
+#### Environment variables
+
+Secrets aren't variables. They are files in `GRUNTLED_SECRETS_DIR`, see [Deploying the server](docs/deployment.md).
+Periods are a number of days, such as `90d`, or a duration such as `12h`. Some variables also apply to the CLI and the UI.
+
+| Variable | Default | Description |
+|---|---|---|
+| `GRUNTLED_REPO` | required | Repo to run, as `owner/name` |
+| `GRUNTLED_GITHUB_APP_ID` | required | ID of the GitHub App |
+| `GRUNTLED_PUBLIC_URL` | required by `serve` | Base URL for links. The UI answers to this host too |
+| `GRUNTLED_BRANCH` | `main` | Branch to apply, and that pull requests must target to be planned |
+| `GRUNTLED_INFRA_PATHS` | `root.hcl,infrastructure/**` | Paths that trigger runs, separated by commas. See the [design](docs/design.md#10-configuration) for the patterns |
+| `GRUNTLED_POLL_INTERVAL` | `1m` | How often GitHub is polled |
+| `GRUNTLED_APPLY_ON_PUSH` | `false` | Apply when the branch changes. `true` or `false` |
+| `GRUNTLED_APPLY_SCHEDULE` | empty | Cron schedule for full applies |
+| `GRUNTLED_DRIFT_SCHEDULE` | empty | Cron schedule for drift checks |
+| `GRUNTLED_DRIFT_ISSUE` | `false` | Keep one GitHub issue about drift. Needs `GRUNTLED_DRIFT_SCHEDULE` |
+| `GRUNTLED_RUN_TIMEOUT` | `30m` | Limit for one attempt of the server. Set it higher than your longest apply |
+| `GRUNTLED_RETRY_MAX_ATTEMPTS` | `3` | Apply attempts, including the first |
+| `GRUNTLED_RETRY_INITIAL_BACKOFF` | `1m` | Wait before the first retry |
+| `GRUNTLED_RETRY_MAX_BACKOFF` | `15m` | Longest wait between retries |
+| `GRUNTLED_SHUTDOWN_TIMEOUT` | `15m` | How long the server may take to stop. The container's stop timeout must be a minute longer |
+| `GRUNTLED_HEARTBEAT_URL` | empty | Called after each successful poll |
+| `GRUNTLED_RETAIN_APPLIES` | `90d` | How long to keep applies |
+| `GRUNTLED_RETAIN_RUNS` | `30d` | How long to keep other runs |
+| `GRUNTLED_UI_ADDRESS` | `127.0.0.1:8080`, `:8080` in the image | Where `gruntled ui` listens |
+| `GRUNTLED_METRICS_ADDRESS` | `127.0.0.1:8081`, `:8081` in the image | Where the server answers for metrics and health |
+| `GRUNTLED_SECRETS_DIR` | `/secrets` | Where secret files are read from |
+| `GRUNTLED_RESULTS_DIR` | `/data/results` in the image, else `$XDG_STATE_HOME/gruntled` or `~/.local/state/gruntled` | Where runs are saved |
+| `GRUNTLED_SCRATCH_DIR` | `/scratch` in the image, else the system's temporary directory | Where plan files are kept during a run |
+| `GRUNTLED_WORK_DIR` | `/data/work` | Where the server keeps its clone and checkouts |
+| `GRUNTLED_CACHE_DIR` | `/data/cache` | Where the server keeps providers |
+| `GRUNTLED_STATE_DIR` | `/data/state`, CLI: `infrastructure/.gruntled` | Where blocks are kept, and what the server has applied |
+| `GRUNTLED_GITHUB_API_URL` | `https://api.github.com` | For tests with a fake GitHub |
+| `GRUNTLED_GIT_URL` | from `GRUNTLED_REPO` | For tests with a local git remote |
+| `TZ` | `UTC` | Time zone of the schedules and the UI |
+
 ## Installation
 
 Pick a version from the [releases](https://github.com/mirceanton/gruntled/releases).
