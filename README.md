@@ -1,7 +1,14 @@
-# gruntled
+<div align="center">
+
+<img src="internal/ui/assets/icon.svg" alt="" width="96">
+
+# Gruntled
 
 A private GitOps runner for [Terragrunt](https://terragrunt.gruntwork.io) and [OpenTofu](https://opentofu.org).
 
+</div>
+
+> [!NOTE]
 > **Status:** early development. Only first versions of `gruntled plan`, `gruntled apply`, `gruntled unblock`, `gruntled drift`,
 > `gruntled serve` and `gruntled ui` exist.
 
@@ -9,7 +16,7 @@ Running Terragrunt from a public repo's CI tends to put full plans in public log
 hardware instead. GitHub gets unit names, change counts, a risk level and a link. Full plans and errors stay in a
 private UI.
 
-## What it will do
+## What it does
 
 - **CLI:** `gruntled plan`, `apply` and `drift`, on a laptop or in CI.
 - **Server:** containers you run once per repo, on plain Docker or Kubernetes. It plans pull requests, applies `main`,
@@ -19,11 +26,174 @@ private UI.
 Results come from Terragrunt's run report and OpenTofu's plan JSON, not from log text. A failed or blocked unit is
 never reported as unchanged.
 
-## What it won't do
+## Features
 
-It has no approval step, policy engine or multi-repo support, and it never plans pull requests from forks.
+### Private UI
 
-## Installing
+`gruntled ui` shows saved runs in the browser: what needs attention, open pull requests, and every plan and error in full.
+
+![The overview page of the private UI, with made-up runs](docs/images/overview.png)
+
+A run shows every plan, riskiest first.
+
+![The page of a pull request's plan in the private UI](docs/images/run.png)
+
+> [!WARNING]
+> **The UI has no login of its own.** Everyone who can reach its port can read every plan, including values that a provider
+> forgot to mark as sensitive. Publish it on `127.0.0.1` only, as below, or put it behind a reverse proxy that asks for a login
+> and is the only one that can reach it.
+
+```sh
+docker run --rm --read-only --publish 127.0.0.1:8080:8080 \
+  --volume "$HOME/.local/state/gruntled:/data/results:ro" ghcr.io/mirceanton/gruntled:<version> ui
+```
+
+Then open <http://localhost:8080>. With the binary, run `gruntled ui`, which listens on `127.0.0.1:8080` only.
+
+- Give the container nothing but the results, read-only. It needs no secrets, and refuses to start if it finds the server's.
+- Behind a reverse proxy, set `GRUNTLED_PUBLIC_URL` to the URL that readers open, such as `https://gruntled.example.com`, and
+  let the proxy pass on the `Host` header. Under any other name than that, `localhost` or an IP address, the UI refuses to
+  answer, because a website could otherwise read it through your browser.
+- The URL can have a path, such as `https://gruntled.example.com/my-repo`, so that the UIs of several repos can share a host. Let
+  the proxy pass the path on unchanged. Set the same URL for `serve`, which uses it for links.
+- `GRUNTLED_UI_ADDRESS` changes where it listens, and `TZ`, such as `Europe/Bucharest`, the time zone it shows.
+- `/healthz` is for health checks. In Docker, add `--health-cmd "gruntled health ui"`.
+
+Nothing in the UI can change anything. The pages also work without JavaScript.
+
+### PR Comments & Checks
+
+The server plans each pull request that comes from a branch of the repo, targets the branch that it applies and changes
+infrastructure files. It reports the result in one comment, which it updates
+in place on each new commit, and in the check `gruntled plan` on the commit. Both show
+only unit names, statuses, change counts, the risk level and a link to the full plan in the private UI.
+
+![The comment that gruntled posts on a pull request](docs/images/pr-comment.png)
+
+![The gruntled plan check of a commit on GitHub](docs/images/pr-check.png)
+
+The check's result follows the plan:
+
+| Check | When |
+|---|---|
+| Passed | Every unit was planned, and the risk is low or medium, or nothing changes |
+| Neutral | Every unit was planned, but something is destroyed, replaced or forgotten, so the risk is high |
+| Failed | Not every unit was planned |
+
+A pull request that changes no infrastructure files gets a passing check without a plan. Forks are never planned, and
+their check says so. With `GRUNTLED_APPLY_ON_PUSH=true`, the result of each apply shows as the check `gruntled apply` on
+the commit.
+
+### Server
+
+[Deploying the server](docs/deployment.md) has examples for Docker Compose and Kubernetes. This is what the server does, and how to watch it:
+
+- `GRUNTLED_METRICS_ADDRESS` is where it answers `/metrics` for Prometheus and `/healthz` for health checks: `127.0.0.1:8081`, or
+  `:8081` in the image. Nothing private is served there, but there is no login either, so don't publish the port. The
+  [design](docs/design.md#metrics) lists the metrics.
+- `--health-cmd "gruntled health serve"` lets Docker check it. It is healthy as long as it keeps polling, even without GitHub, and
+  while it stops and still finishes an apply.
+- `GRUNTLED_APPLY_ON_PUSH=true` makes it apply when the branch changes.
+  - At its first start, or if its volume was lost, it applies nothing and checks for drift. From then on it applies each push that
+    changes infrastructure files, and shows the result as the check `gruntled apply` on the commit. Then it plans the open pull requests again.
+  - A failed apply is tried again, as described under [Applying](#applying). A newer push replaces it.
+  - One that takes longer than `GRUNTLED_RUN_TIMEOUT` (`30m`) is stopped and not tried again, because it would only take as long again. So
+    set the limit higher than your longest apply. It covers the plan before the apply too. This also holds if the server is stopped or killed while
+    that apply is still ending. The one exception is a kill at a time when `GRUNTLED_STATE_DIR` hasn't been writable since the limit, for example
+    because the volume is full. Then the next server doesn't know about the limit and can apply the commit again.
+  - When it is stopped, it lets a running apply finish. Set `GRUNTLED_SHUTDOWN_TIMEOUT` (`15m`) at least a minute above your longest
+    apply, and the container's stop timeout a minute above that. One minute before `GRUNTLED_SHUTDOWN_TIMEOUT` is over, or after half of it if that is later, the server interrupts the apply so that OpenTofu can
+    save its state. The next server applies the commit again, except with hooks, see below. A hook that ignores the interrupt is killed after about 30 seconds,
+    and the stop takes that much longer. That is what the minute more for the container is for.
+  - If it is killed during an apply, the next server applies the commit again only if every state is certainly saved, and gives up after 5 such
+    crashes. Otherwise applies are blocked, or the log says that the commit isn't applied again, not even on a schedule. Then check the
+    state and push a new commit.
+  - **With hooks or `run_cmd`, that is never certain,** because a script can apply something without `gruntled` noticing. So if any file in
+    the repo except Markdown contains `before_hook`, `after_hook`, `error_hook` or `run_cmd`, a commit whose apply was killed isn't applied again,
+    not even if it was killed during the plan. The same goes if you stop the server and it has to interrupt the apply before it ends, and if an
+    apply takes longer than `GRUNTLED_RUN_TIMEOUT`. An apply that finishes in time isn't affected. Stacks count like hooks too, unless their `terragrunt.stack.hcl` has only plain `unit` blocks with the path of a directory in the repo.
+    Then check the states that your hooks change, for example in [a checkout of your own](#a-checkout-in-the-servers-container), and push a new commit.
+  - **After a crash, you often have to remove a lock yourself.** The server clears one in S3 only if it knows for sure that the killed apply held
+    this very one. In tests, that wasn't so in about a third of the crashes, mostly because the apply was still planning. The next apply then
+    fails after 5 minutes, and the unit's private error says the `ID` of the lock and `Who` holds it. If that is the `lock_identity` in the
+    `run.json` of the killed run and nobody else is applying, make [a checkout in the container](#a-checkout-in-the-servers-container) of the commit that
+    the `run.json` names, and run this in the unit's directory there. The server can go on meanwhile. Push a new commit if the last attempt has failed:
+
+    ```sh
+    terragrunt force-unlock <ID>
+    ```
+  - Going back to an older commit counts as a new push, even if that commit was applied or given up before. Only
+    one that may have lost a state has to wait until another commit was applied.
+  - Changing `GRUNTLED_BRANCH` applies the new branch at once if its infrastructure files differ from what was applied last.
+  - As long as the server can't apply at all, for example because a secret is missing or a volume is full, the commit gets no check. Only the
+    log says why. The apply starts once that is solved.
+  - Results that can't be posted are posted later, but only for the newest 20 applies. So after a long outage a check can be missing.
+  - After a state that may not have been saved, nothing is applied until you have
+    [recovered it](#recovering-a-state) in the server's container and run `gruntled unblock` there. The commit that lost the state
+    isn't applied again, only the next one. The UI shows the block, and the metric `gruntled_apply_blocked` is 1.
+- `GRUNTLED_APPLY_SCHEDULE`, such as `0 4 * * *`, applies the newest commit at fixed times, even if nothing has changed. It also works
+  without `GRUNTLED_APPLY_ON_PUSH`.
+  - It applies a commit again after all attempts have failed, but never one that may have lost a state.
+  - A single apply that takes longer than `GRUNTLED_RUN_TIMEOUT` stops scheduled applies until the next push. The metric
+    `gruntled_apply_gave_up` is 1 then. With hooks or `run_cmd`, only another commit starts them again, as above.
+  - While applies are blocked, a scheduled apply waits. So `gruntled unblock` can start an apply right away.
+  - A time that passes while the server isn't running is skipped. One that passes while it is busy or GitHub is down is made up for once, also while
+    it finishes an apply before it stops. So is an apply that is interrupted because the server stops, or killed without losing a state.
+- `GRUNTLED_DRIFT_SCHEDULE`, such as `0 */6 * * *`, checks for drift at fixed times. Both schedules are in the time zone of `TZ`, or UTC.
+  - It compares with what the server applied last, so new commits don't count as drift. If the server applies nothing, it always compares with the
+    newest commit, so a change that is merged but not applied yet shows up as drift.
+  - If the last apply didn't succeed, the result is "not converged", and nothing is checked until an apply succeeds.
+  - The metric `gruntled_drift_state` has the result.
+  - `GRUNTLED_DRIFT_ISSUE=true` also keeps one GitHub issue about it. The App needs the permission to write issues for that. Only a check
+    that covers every unit and finds nothing closes the issue.
+  - Two servers for the same repo share that issue, so turn it on for only one of them.
+  - A check that is running when the server stops is cancelled, and the next server repeats it.
+- `GRUNTLED_HEARTBEAT_URL` is called after each poll that worked, so that an outside service notices when the server or its whole machine is
+  down. If the server applies or checks for drift, a poll also fails when `GRUNTLED_BRANCH` can't be found, for example after it was renamed.
+  The address is never logged.
+- [`examples/prometheus-alerts.yml`](examples/prometheus-alerts.yml) has alert rules for all of this.
+- `GRUNTLED_RETAIN_APPLIES` (`90d`) and `GRUNTLED_RETAIN_RUNS` (`30d`) say how long applies and other runs are kept. The last run of
+  each kind with each result always stays, and so does that of each open pull request. So does an apply that never said how it
+  ended, because someone may be running it with `gruntled apply`.
+
+#### Environment variables
+
+Secrets aren't variables. They are files in `GRUNTLED_SECRETS_DIR`, see [Deploying the server](docs/deployment.md).
+Periods are a number of days, such as `90d`, or a duration such as `12h`. Some variables also apply to the CLI and the UI.
+
+| Variable | Default | Description |
+|---|---|---|
+| `GRUNTLED_REPO` | required | Repo to run, as `owner/name` |
+| `GRUNTLED_GITHUB_APP_ID` | required | ID of the GitHub App |
+| `GRUNTLED_PUBLIC_URL` | required by `serve` | Base URL for links. The UI answers to this host too |
+| `GRUNTLED_BRANCH` | `main` | Branch to apply, and that pull requests must target to be planned |
+| `GRUNTLED_INFRA_PATHS` | `root.hcl,infrastructure/**` | Paths that trigger runs, separated by commas. See the [design](docs/design.md#10-configuration) for the patterns |
+| `GRUNTLED_POLL_INTERVAL` | `1m` | How often GitHub is polled |
+| `GRUNTLED_APPLY_ON_PUSH` | `false` | Apply when the branch changes. `true` or `false` |
+| `GRUNTLED_APPLY_SCHEDULE` | empty | Cron schedule for full applies |
+| `GRUNTLED_DRIFT_SCHEDULE` | empty | Cron schedule for drift checks |
+| `GRUNTLED_DRIFT_ISSUE` | `false` | Keep one GitHub issue about drift. Needs `GRUNTLED_DRIFT_SCHEDULE` |
+| `GRUNTLED_RUN_TIMEOUT` | `30m` | Limit for one attempt of the server. Set it higher than your longest apply |
+| `GRUNTLED_RETRY_MAX_ATTEMPTS` | `3` | Apply attempts, including the first |
+| `GRUNTLED_RETRY_INITIAL_BACKOFF` | `1m` | Wait before the first retry |
+| `GRUNTLED_RETRY_MAX_BACKOFF` | `15m` | Longest wait between retries |
+| `GRUNTLED_SHUTDOWN_TIMEOUT` | `15m` | How long the server may take to stop. The container's stop timeout must be a minute longer |
+| `GRUNTLED_HEARTBEAT_URL` | empty | Called after each successful poll |
+| `GRUNTLED_RETAIN_APPLIES` | `90d` | How long to keep applies |
+| `GRUNTLED_RETAIN_RUNS` | `30d` | How long to keep other runs |
+| `GRUNTLED_UI_ADDRESS` | `127.0.0.1:8080`, `:8080` in the image | Where `gruntled ui` listens |
+| `GRUNTLED_METRICS_ADDRESS` | `127.0.0.1:8081`, `:8081` in the image | Where the server answers for metrics and health |
+| `GRUNTLED_SECRETS_DIR` | `/secrets` | Where secret files are read from |
+| `GRUNTLED_RESULTS_DIR` | `/data/results` in the image, else `$XDG_STATE_HOME/gruntled` or `~/.local/state/gruntled` | Where runs are saved |
+| `GRUNTLED_SCRATCH_DIR` | `/scratch` in the image, else the system's temporary directory | Where plan files are kept during a run |
+| `GRUNTLED_WORK_DIR` | `/data/work` | Where the server keeps its clone and checkouts |
+| `GRUNTLED_CACHE_DIR` | `/data/cache` | Where the server keeps providers |
+| `GRUNTLED_STATE_DIR` | `/data/state`, CLI: `infrastructure/.gruntled` | Where blocks are kept, and what the server has applied |
+| `GRUNTLED_GITHUB_API_URL` | `https://api.github.com` | For tests with a fake GitHub |
+| `GRUNTLED_GIT_URL` | from `GRUNTLED_REPO` | For tests with a local git remote |
+| `TZ` | `UTC` | Time zone of the schedules and the UI |
+
+## Installation
 
 Pick a version from the [releases](https://github.com/mirceanton/gruntled/releases).
 
@@ -54,7 +224,9 @@ go install -ldflags "-X main.version=<version>" github.com/mirceanton/gruntled@<
 To try it without a release, build the image with `docker build --tag ghcr.io/mirceanton/gruntled:dev .` and use `dev` as
 the version.
 
-## Running
+## Local Operations
+
+### Planning
 
 Go to the root of the repo you want to plan, whose units must be under `infrastructure/`, and run:
 
@@ -165,7 +337,7 @@ which applies the rest. The counts are labelled "planned", because they come fro
   block, unchanged, or set the block's `mock_outputs_allowed_terraform_commands` to a list without `apply`, such as `["plan"]`. An
   empty list allows every command, and with `enabled = false` no list helps.
 
-### Recovering a state
+### Recovering a State
 
 When OpenTofu can't save a state, for example because the storage fails during an apply, it leaves it in a file called
 `errored.tfstate`. The run's private log and the private error text of the unit say where that is. Another apply would create the
@@ -326,105 +498,6 @@ The records are in `infrastructure/.gruntled/`, which git ignores, or in `GRUNTL
   ```
 
   If the second line is 200 too, the storage doesn't lock. Never let two applies overlap then.
-
-## Private UI
-
-`gruntled ui` shows saved runs in the browser: what needs attention, open pull requests, and every plan and error in full.
-
-> [!WARNING]
-> **The UI has no login of its own.** Everyone who can reach its port can read every plan, including values that a provider
-> forgot to mark as sensitive. Publish it on `127.0.0.1` only, as below, or put it behind a reverse proxy that asks for a login
-> and is the only one that can reach it.
-
-```sh
-docker run --rm --read-only --publish 127.0.0.1:8080:8080 \
-  --volume "$HOME/.local/state/gruntled:/data/results:ro" ghcr.io/mirceanton/gruntled:<version> ui
-```
-
-Then open <http://localhost:8080>. With the binary, run `gruntled ui`, which listens on `127.0.0.1:8080` only.
-
-- Give the container nothing but the results, read-only. It needs no secrets, and refuses to start if it finds the server's.
-- Behind a reverse proxy, set `GRUNTLED_PUBLIC_URL` to the URL that readers open, such as `https://gruntled.example.com`, and
-  let the proxy pass on the `Host` header. Under any other name than that, `localhost` or an IP address, the UI refuses to
-  answer, because a website could otherwise read it through your browser.
-- The URL can have a path, such as `https://gruntled.example.com/my-repo`, so that the UIs of several repos can share a host. Let
-  the proxy pass the path on unchanged. Set the same URL for `serve`, which uses it for links.
-- `GRUNTLED_UI_ADDRESS` changes where it listens, and `TZ`, such as `Europe/Bucharest`, the time zone it shows.
-- `/healthz` is for health checks. In Docker, add `--health-cmd "gruntled health ui"`.
-
-Nothing in the UI can change anything. The pages also work without JavaScript.
-
-## Server
-
-[Deploying the server](docs/deployment.md) has examples for Docker Compose and Kubernetes. This is what the server does, and how to watch it:
-
-- `GRUNTLED_METRICS_ADDRESS` is where it answers `/metrics` for Prometheus and `/healthz` for health checks: `127.0.0.1:8081`, or
-  `:8081` in the image. Nothing private is served there, but there is no login either, so don't publish the port. The
-  [design](docs/design.md#metrics) lists the metrics.
-- `--health-cmd "gruntled health serve"` lets Docker check it. It is healthy as long as it keeps polling, even without GitHub, and
-  while it stops and still finishes an apply.
-- `GRUNTLED_APPLY_ON_PUSH=true` makes it apply when the branch changes.
-  - At its first start, or if its volume was lost, it applies nothing and checks for drift. From then on it applies each push that
-    changes infrastructure files, and shows the result as the check `gruntled apply` on the commit. Then it plans the open pull requests again.
-  - A failed apply is tried again, as described [above](#applying). A newer push replaces it.
-  - One that takes longer than `GRUNTLED_RUN_TIMEOUT` (`30m`) is stopped and not tried again, because it would only take as long again. So
-    set the limit higher than your longest apply. It covers the plan before the apply too. This also holds if the server is stopped or killed while
-    that apply is still ending. The one exception is a kill at a time when `GRUNTLED_STATE_DIR` hasn't been writable since the limit, for example
-    because the volume is full. Then the next server doesn't know about the limit and can apply the commit again.
-  - When it is stopped, it lets a running apply finish. Set `GRUNTLED_SHUTDOWN_TIMEOUT` (`15m`) at least a minute above your longest
-    apply, and the container's stop timeout a minute above that. One minute before `GRUNTLED_SHUTDOWN_TIMEOUT` is over, or after half of it if that is later, the server interrupts the apply so that OpenTofu can
-    save its state. The next server applies the commit again, except with hooks, see below. A hook that ignores the interrupt is killed after about 30 seconds,
-    and the stop takes that much longer. That is what the minute more for the container is for.
-  - If it is killed during an apply, the next server applies the commit again only if every state is certainly saved, and gives up after 5 such
-    crashes. Otherwise applies are blocked, or the log says that the commit isn't applied again, not even on a schedule. Then check the
-    state and push a new commit.
-  - **With hooks or `run_cmd`, that is never certain,** because a script can apply something without `gruntled` noticing. So if any file in
-    the repo except Markdown contains `before_hook`, `after_hook`, `error_hook` or `run_cmd`, a commit whose apply was killed isn't applied again,
-    not even if it was killed during the plan. The same goes if you stop the server and it has to interrupt the apply before it ends, and if an
-    apply takes longer than `GRUNTLED_RUN_TIMEOUT`. An apply that finishes in time isn't affected. Stacks count like hooks too, unless their `terragrunt.stack.hcl` has only plain `unit` blocks with the path of a directory in the repo.
-    Then check the states that your hooks change, for example in [a checkout of your own](#a-checkout-in-the-servers-container), and push a new commit.
-  - **After a crash, you often have to remove a lock yourself.** The server clears one in S3 only if it knows for sure that the killed apply held
-    this very one. In tests, that wasn't so in about a third of the crashes, mostly because the apply was still planning. The next apply then
-    fails after 5 minutes, and the unit's private error says the `ID` of the lock and `Who` holds it. If that is the `lock_identity` in the
-    `run.json` of the killed run and nobody else is applying, make [a checkout in the container](#a-checkout-in-the-servers-container) of the commit that
-    the `run.json` names, and run this in the unit's directory there. The server can go on meanwhile. Push a new commit if the last attempt has failed:
-
-    ```sh
-    terragrunt force-unlock <ID>
-    ```
-  - Going back to an older commit counts as a new push, even if that commit was applied or given up before. Only
-    one that may have lost a state has to wait until another commit was applied.
-  - Changing `GRUNTLED_BRANCH` applies the new branch at once if its infrastructure files differ from what was applied last.
-  - As long as the server can't apply at all, for example because a secret is missing or a volume is full, the commit gets no check. Only the
-    log says why. The apply starts once that is solved.
-  - Results that can't be posted are posted later, but only for the newest 20 applies. So after a long outage a check can be missing.
-  - After a state that may not have been saved, nothing is applied until you have
-    [recovered it](#recovering-a-state) in the server's container and run `gruntled unblock` there. The commit that lost the state
-    isn't applied again, only the next one. The UI shows the block, and the metric `gruntled_apply_blocked` is 1.
-- `GRUNTLED_APPLY_SCHEDULE`, such as `0 4 * * *`, applies the newest commit at fixed times, even if nothing has changed. It also works
-  without `GRUNTLED_APPLY_ON_PUSH`.
-  - It applies a commit again after all attempts have failed, but never one that may have lost a state.
-  - A single apply that takes longer than `GRUNTLED_RUN_TIMEOUT` stops scheduled applies until the next push. The metric
-    `gruntled_apply_gave_up` is 1 then. With hooks or `run_cmd`, only another commit starts them again, as above.
-  - While applies are blocked, a scheduled apply waits. So `gruntled unblock` can start an apply right away.
-  - A time that passes while the server isn't running is skipped. One that passes while it is busy or GitHub is down is made up for once, also while
-    it finishes an apply before it stops. So is an apply that is interrupted because the server stops, or killed without losing a state.
-- `GRUNTLED_DRIFT_SCHEDULE`, such as `0 */6 * * *`, checks for drift at fixed times. Both schedules are in the time zone of `TZ`, or UTC.
-  - It compares with what the server applied last, so new commits don't count as drift. If the server applies nothing, it always compares with the
-    newest commit, so a change that is merged but not applied yet shows up as drift.
-  - If the last apply didn't succeed, the result is "not converged", and nothing is checked until an apply succeeds.
-  - The metric `gruntled_drift_state` has the result.
-  - `GRUNTLED_DRIFT_ISSUE=true` also keeps one GitHub issue about it. The App needs the permission to write issues for that. Only a check
-    that covers every unit and finds nothing closes the issue.
-  - Two servers for the same repo share that issue, so turn it on for only one of them.
-  - A check that is running when the server stops is cancelled, and the next server repeats it.
-- `GRUNTLED_HEARTBEAT_URL` is called after each poll that worked, so that an outside service notices when the server or its whole machine is
-  down. If the server applies or checks for drift, a poll also fails when `GRUNTLED_BRANCH` can't be found, for example after it was renamed.
-  The address is never logged.
-- [`examples/prometheus-alerts.yml`](examples/prometheus-alerts.yml) has alert rules for all of this.
-- `GRUNTLED_RETAIN_APPLIES` (`90d`) and `GRUNTLED_RETAIN_RUNS` (`30d`) say how long applies and other runs are kept. The last run of
-  each kind with each result always stays, and so does that of each open pull request. So does an apply that never said how it
-  ended, because someone may be running it with `gruntled apply`.
 
 ## Development
 
