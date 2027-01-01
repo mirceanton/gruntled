@@ -65,7 +65,7 @@ kubectl port-forward deployment/gruntled 8080
 
 - **Ports:** neither the UI (`8080`) nor the port for metrics and health checks (`8081`) has a login, so neither may be reachable from outside.
   The UI shows every plan in full. The examples open it only to your own machine. To share it,
-  put it [behind a proxy with a login](../README.md#private-ui). Port `8081` isn't published, but other containers on the same Docker network and other pods can reach it.
+  put it [behind a proxy with a login](server.md#private-ui). Port `8081` isn't published, but other containers on the same Docker network and other pods can reach it.
   Set `GRUNTLED_METRICS_ADDRESS` to `127.0.0.1:8081` if Prometheus doesn't need it.
 - **One server for each volume and repo:** don't scale it, and keep the strategy `Recreate`. For another repo, make a second deployment with
   its own name, port, volume and secrets.
@@ -76,7 +76,7 @@ kubectl port-forward deployment/gruntled 8080
 - **Memory:** don't set a tight limit, because Terragrunt runs many units at once. `/scratch` is in memory too, and needs more than 256 MiB of its own.
 - **Disk:** start with 10 GB. Providers take the most: a large one, such as AWS, needs almost 1 GB for each version, and old versions stay until you
   [delete them](#deleting-old-providers). If less than 256 MiB are free, each apply deletes the server's clone and downloads it again.
-- **Monitoring:** see [the README](../README.md#server), which also links to example alert rules.
+- **Monitoring:** see [the server](server.md#server), which also links to example alert rules.
 
 [Section 10 of the design](design.md#10-configuration) lists every setting with its default.
 
@@ -97,9 +97,9 @@ On Kubernetes, scale the deployment to 0, delete `/data/cache/providers` from an
 This needs `v0.3.0` or newer.
 
 1. Turn off everything else that applies this repo, such as a workflow in GitHub Actions.
-2. Set `mock_outputs_allowed_terraform_commands = ["plan"]` in every `dependency` with mocks. The README says [why](../README.md#applying), under "Mock values".
-3. If the state is in S3-compatible storage, check that [it really locks](../README.md#where-blocks-are-kept).
-4. If you use hooks or `run_cmd`, read what a [stop, a crash or the time limit](../README.md#server) means for them.
+2. Set `mock_outputs_allowed_terraform_commands = ["plan"]` in every `dependency` with mocks. [Applying](cli.md#applying) says why, under "Mock values".
+3. If the state is in S3-compatible storage, check that [it really locks](cli.md#where-blocks-are-kept).
+4. If you use hooks or `run_cmd`, read what a [stop, a crash or the time limit](server.md#server) means for them.
 5. Set `GRUNTLED_RUN_TIMEOUT` (`30m`) higher than your longest apply takes.
 6. Add this to the environment of the server. Then run `docker compose up --detach`, or `helm upgrade` with the arguments of the install:
 
@@ -108,18 +108,18 @@ This needs `v0.3.0` or newer.
    ```
 
 The first start applies nothing. After that, each push to `main` that changes infrastructure files is applied **without asking**. `GRUNTLED_APPLY_SCHEDULE` and
-`GRUNTLED_DRIFT_SCHEDULE` are in [the README](../README.md#server) as well.
+`GRUNTLED_DRIFT_SCHEDULE` are described [there](server.md#server) as well.
 
 ## When applies are blocked
 
-If a state may not have been saved, nothing is applied until you have [recovered it](../README.md#recovering-a-state). With the Compose example, `<container>` is
+If a state may not have been saved, nothing is applied until you have [recovered it](cli.md#recovering-a-state). With the Compose example, `<container>` is
 `gruntled` in all of those commands. On Kubernetes, use this instead of `docker exec -it <container> sh`:
 
 ```sh
 kubectl exec -it deployment/gruntled --container serve -- sh
 ```
 
-Instead of `docker exec <container>`, use `kubectl exec deployment/gruntled --container serve --`, and where the README pipes `git archive` into
+Instead of `docker exec <container>`, use `kubectl exec deployment/gruntled --container serve --`, and where those pages pipe `git archive` into
 `docker exec --interactive <container>`, use `kubectl exec -i deployment/gruntled --container serve --`, without `-t`.
 
 Then push a new commit.

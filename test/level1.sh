@@ -51,7 +51,7 @@ if [[ $output != *random_password* ]]; then
   exit 1
 fi
 
-# in_repo <docker option>... <image and command>: runs gruntled on a repo on a volume, like the README says.
+# in_repo <docker option>... <image and command>: runs gruntled on a repo on a volume, like docs/cli.md says.
 in_repo() {
   docker run --rm --name "${prefix}after" --tmpfs /scratch --volume "${prefix}repo:/repo" "$@" 2>&1
 }

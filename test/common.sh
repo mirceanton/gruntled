@@ -45,29 +45,42 @@ secret_key=gruntled-test-fake-secret
 # shellcheck disable=SC2034 # Used by the scripts that start RustFS.
 s3_credentials=(--env AWS_ACCESS_KEY_ID="$access_key" --env AWS_SECRET_ACCESS_KEY="$secret_key")
 
-# documented <file> <text> <n>: prints the nth block of commands after the line with that text in a page of the docs. The heading after that
-# ends the search.
+# documented <name>: prints the block of commands that follows the line <!-- test: <name> --> in a page of docs/. It fails if there isn't
+# exactly one. Bash ignores that inside a longer string, so assign the result to a variable first.
 documented() {
-  awk -v text="$2" -v n="$3" 'index($0, text) { on = 1; next } !on { next } /^##/ { exit }
-    /^ *```sh$/ { block++; inside = 1; next } /^ *```$/ { inside = 0; next } inside && block == n { sub(/^ {4}/, ""); print }' "$1"
+  local docs
+  docs=$(cd "$(dirname "${BASH_SOURCE[0]}")/../docs" && pwd) || return
+  awk -v marker="<!-- test: $1 -->" '
+    { line = $0; sub(/^ +/, "", line) }
+    line == marker { found++; expected = 1; next }
+    expected { expected = 0; if (line == "```sh") { blocks++; inside = 1; indent = length($0) - length(line) }; next }
+    line == "```" { inside = 0 }
+    inside { print substr($0, indent + 1) }
+    END { exit !(found == 1 && blocks == 1) }' "$docs"/*.md || {
+    echo "FAIL: docs/ must have exactly one block of sh commands right after the line <!-- test: $1 -->" >&2
+    return 1
+  }
 }
 
-# recovery <unit> [<commands>]: prints the README's commands that recover the state of a unit in the container of a server whose apply couldn't
+# recovery <unit> [<commands>]: prints the documented commands that recover the state of a unit in the container of a server whose apply couldn't
 # save it. The storage is back, but the apply couldn't release its lock either. So the first push fails and says how to go on. What stands for a
 # value is all that is replaced. The commands run before the files are deleted and gruntled unblock ends the block.
 # shellcheck disable=SC2016 # The container's shell expands $unsaved.
 recovery() {
-  local readme here="### Recovering a state"
-  readme=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/README.md
+  local secrets recover push finish
+  secrets=$(documented load-secrets) || return
+  recover=$(documented recover-state) || return
+  push=$(documented push-state) || return
+  finish=$(documented finish-recovery) || return
   cat <<EOF
-$(documented "$readme" "$here" 1)
+$secrets
 unsaved=\$(find /data/work/apply -name errored.tfstate)
 cd /data/work/apply/infrastructure/$1
-$(documented "$readme" "$here" 2 | sed 's|^file=.*|file=\$unsaved|')
-if TG_NO_COLOR=true $(documented "$readme" "$here" 3) 2>"\$dir/error"; then echo "FAIL: the state wasn't locked"; exit 1; fi
+$(printf '%s\n' "$recover" | sed 's|^file=.*|file=\$unsaved|')
+if TG_NO_COLOR=true $push 2>"\$dir/error"; then echo "FAIL: the state wasn't locked"; exit 1; fi
 terragrunt force-unlock -force "\$(sed -nE 's/^.* ID: +([0-9a-f-]+)\$/\1/p' "\$dir/error" | head -n 1)"
-$(documented "$readme" "$here" 3)
+$push
 ${2:-}
-$(documented "$readme" "$here" 4)
+$finish
 EOF
 }

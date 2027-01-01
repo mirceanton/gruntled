@@ -1269,7 +1269,7 @@ is exclusive, and nothing waits: if two runs apply the same unit at once, the la
 This leaves some gaps:
 
 - `use_lockfile` relies on the storage to refuse a second write with `If-None-Match`. S3-compatible storage that ignores that gives the
-  lock to everyone, so overlapping applies aren't safe there, and nothing notices it. The README has a check for it.
+  lock to everyone, so overlapping applies aren't safe there, and nothing notices it. [cli.md](cli.md#where-blocks-are-kept) has a check for it.
 - A copy of a checkout has the same `checkout-<random>` file, also one in an image. It can't be told from a checkout that was moved, so
   `gruntled unblock` in a copy can clear the block of the original.
 - A process that a killed apply leaves behind can keep the lock on the unit's file. Applies on backends without a lock are refused until
@@ -1327,7 +1327,7 @@ directory if there is one, because a killed server may not have a record yet, an
 
 - it finds an `errored.tfstate`, or a `.stdout` or `.stderr` with a printed state. The user deletes those after the recovery. OpenTofu
   prints the state before it says why, so any line in `.stderr` that starts with `{` counts, even if the rest is missing.
-  With `TF_LOG=json` that includes the log. The README says how to tell them apart.
+  With `TF_LOG=json` that includes the log. [cli.md](cli.md#recovering-a-state) says how to tell them apart.
 - it can't search a directory, or can't read a record.
 - the checkout of a record isn't there, or is another one at the same path. Each checkout gets a file `checkout-<random>` in `.gruntled/`
   of the working directory, and the record has its name. The checkout can be the one here, because a container sees it under another
@@ -1442,7 +1442,7 @@ run's private log names each lock that was cleared. This leaves some locks behin
 - Any on a backend other than `s3` with `use_lockfile`, or with a `dynamodb_table` too, or if the storage doesn't say within 30 seconds who holds it.
 - One of an apply that may have lost its state, because the operator has to look first.
 
-The operator removes such a lock in a checkout of their own, which the README explains. The server's checkout is gone once an attempt ends, and a later one
+The operator removes such a lock in a checkout of their own, which [cli.md](cli.md#a-checkout-in-the-servers-container) explains. The server's checkout is gone once an attempt ends, and a later one
 is only there while it runs. The clone is only read for that, and the lock's ID keeps the command from removing any other lock.
 
 **What the run and its check say.** `not_planned` in `run.json` holds what is known about an apply that was interrupted. One that was stopped at
@@ -1840,8 +1840,8 @@ They also run in CI, all of them: on pull requests that change code, on Renovate
 - A PR that fills the volume, a hook that applies something and then fills it, so that the state is lost, one that leaves no space for `main`, and one whose log is larger than the volume, while others
   still get their plans.
 - A first start, a push to `main` that is applied, and new plans of the open PRs after it.
-- A failed state save on the server, what the UI, the metrics and the next commit's check say, then the recovery with the README's own commands
-  in the server's container, and `unblock`.
+- A failed state save on the server, what the UI, the metrics and the next commit's check say, then the recovery with the docs' own commands
+  in the server's container, and `unblock`. The script finds each block of commands by the comment above it, such as `<!-- test: push-state -->`.
 - A volume that is full when an apply ends.
 - A server that is killed during an apply, started while GitHub is down, and unblocked before GitHub is back.
 - A credential replaced while the server is running.

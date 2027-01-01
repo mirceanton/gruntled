@@ -146,7 +146,7 @@ Risk: high
 }
 
 // The storage goes away while database is being applied, so OpenTofu can neither save the state nor release its lock. The
-// recovery follows the steps in README.md.
+// recovery follows the steps in docs/cli.md.
 func TestStorageFailsDuringApply(t *testing.T) {
 	t.Parallel()
 	project := appliedProject(t)
