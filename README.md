@@ -9,6 +9,26 @@ Running Terragrunt from a public repo's CI tends to put full plans in public log
 hardware instead. GitHub gets unit names, change counts, a risk level and a link. Full plans and errors stay in a
 private UI.
 
+## Screenshots
+
+### On a pull request
+
+Each pull request gets one comment and one check, with unit names, counts and the risk level.
+
+![The comment that gruntled posts on a pull request](docs/images/pr-comment.png)
+
+![The gruntled plan check of a commit on GitHub](docs/images/pr-check.png)
+
+### In the private UI
+
+The overview shows what has drifted, what needs attention and the open pull requests. These runs are made up.
+
+![The overview page of the private UI](docs/images/overview.png)
+
+A run shows every plan, riskiest first.
+
+![The page of a pull request's plan in the private UI](docs/images/run.png)
+
 ## What it will do
 
 - **CLI:** `gruntled plan`, `apply` and `drift`, on a laptop or in CI.
