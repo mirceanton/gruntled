@@ -439,9 +439,6 @@ wait_for_file stops /data/restart-again
 docker start "${prefix}stopping" >/dev/null
 # The rest takes over 5 minutes, because OpenTofu waits that long for a lock. It goes on during the next tests.
 
-# readme <text> <n>: the same for the README.
-readme() { documented "$root/README.md" "$@"; }
-
 # Applies: a first start, a push, a state that can't be saved, and everything after that until it is recovered.
 docker network create "${prefix}network6" >/dev/null
 docker network connect --alias rustfs "${prefix}network6" "${prefix}rustfs"
@@ -460,7 +457,7 @@ fi
 # The server deletes the checkout as soon as applies aren't blocked any more, so the tests look at it before that.
 commands=$(recovery database 'touch /data/recovered; until [ -e /data/compared ]; do sleep 0.1; done')
 if ! output=$(docker exec --interactive "${prefix}applying" sh -e 2>&1 <<<"$commands") || [[ $output != *"Applies can start again."*"doesn't apply that commit again"* ]]; then
-  echo "FAIL: the README's recovery doesn't work in the server's container: $output" >&2
+  echo "FAIL: the docs' recovery doesn't work in the server's container: $output" >&2
   exit 1
 fi
 wait_for_file applies /data/killable applying
@@ -487,12 +484,14 @@ done
 # value is all that is replaced in the commands, and OpenTofu asks for a yes.
 wait_for_file stops /data/locks-left stopping
 locks=$(docker exec "${prefix}stops" cat /data/locks)
+secrets=$(documented load-secrets)
+unlock=$(documented remove-lock)
+delete=$(documented delete-checkout)
 while read -r unit id commit repo <&3; do
-  own="#### A checkout in the server's container"
-  checkout=$(readme "$own" 1)
+  checkout=$(documented make-checkout)
   if [[ $unit == database ]]; then
     # As if the server had deleted its clone. The operator has one of their own.
-    send=$(readme "$own" 3)
+    send=$(documented send-checkout)
     send=${send//<commit>/$commit}
     clone=$(mktemp -d "${TMPDIR:-/tmp}/${prefix}XXXXXX")
     docker cp --quiet "${prefix}stops:$repo/.git" "$clone/.git"
@@ -500,21 +499,22 @@ while read -r unit id commit repo <&3; do
     (cd "$clone" && eval "${send//<container>/${prefix}stopping}") || sent=$?
     rm -rf "$clone"
     if [[ $sent != 0 ]]; then
-      echo "FAIL: the README's commands don't send a checkout to the server's container" >&2
+      echo "FAIL: the docs' commands don't send a checkout to the server's container" >&2
       exit 1
     fi
-    checkout="$(readme "$own" 4)
+    sent_checkout=$(documented use-sent-checkout)
+    checkout="$sent_checkout
 $(tail -n +5 <<<"$checkout")"
   fi
-  commands="$(readme '### Recovering a state' 1)
+  commands="$secrets
 $checkout
-$(readme 'you often have to remove a lock yourself' 1)
-$(readme "$own" 2)"
+$unlock
+$delete"
   commands=${commands//<unit>/$unit}
   commands=${commands//<commit>/$commit}
   commands=${commands//<ID>/$id}
   if ! output=$(docker exec --interactive "${prefix}stopping" sh -ec "$commands" 2>&1 <<<yes); then
-    echo "FAIL: the README's commands don't remove the lock of $unit: $output" >&2
+    echo "FAIL: the docs' commands don't remove the lock of $unit: $output" >&2
     exit 1
   fi
 done 3<<<"$locks"

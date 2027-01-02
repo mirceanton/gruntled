@@ -297,7 +297,7 @@ resource "terraform_data" "a" {
 	checkBlocked(t, project)
 	unblock(t, project, 1)
 
-	// These are the steps in README.md.
+	// These are the steps in docs/cli.md.
 	shell(t, unit, `
 		grep '^{' "$printed" | grep -v '^{"@' >"$dir/terraform.tfstate"
 		(cd "$dir" && TF_WORKSPACE= tofu state pull >recovered.tfstate)

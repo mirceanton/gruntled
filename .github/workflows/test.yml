@@ -3,7 +3,7 @@ name: Test
 on:
   workflow_dispatch:
   pull_request:
-    # The level 3 tests run the commands in the README.
+    # The level 3 tests run the commands in docs/ that follow a "test:" comment.
     paths:
       - "**.go"
       - go.mod
@@ -15,6 +15,8 @@ on:
       - internal/**
       - test/**
       - README.md
+      - docs/cli.md
+      - docs/server.md
   # Renovate merges most updates without a pull request, once the checks pass on its branch. There is no path filter here, because after a
   # rebase it would only look at what the rebase changed, and Renovate would merge an update whose tests never ran.
   push:

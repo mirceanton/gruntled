@@ -900,7 +900,7 @@ resource "terraform_data" "replica" {`)
 		t.Fatal("the unsaved state is gone")
 	}
 
-	t.Log("the recovery, which test/level3.sh does in the server's container with the commands of the README")
+	t.Log("the recovery, which test/level3.sh does in the server's container with the commands of the docs")
 	signal("unrecovered")
 	waitFor(t, "the recovery", func() bool { return exists("/data/recovered") })
 	before := pullState(t, checkout, "database")
@@ -1298,7 +1298,7 @@ terraform {
 		t.Errorf("got lock %s, %v, want %s", now, err, ours)
 	}
 
-	t.Log("the end of these locks, which test/level3.sh removes in the server's container with the commands of the README")
+	t.Log("the end of these locks, which test/level3.sh removes in the server's container with the commands of the docs")
 	// This is all that an operator has.
 	last = runs(t, "apply")
 	private, err := exec.Command("grep", "-rhE", "(ID|Who):", filepath.Join(last[len(last)-1], "private")).Output()

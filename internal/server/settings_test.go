@@ -139,11 +139,46 @@ func TestDocumentedDefaults(t *testing.T) {
 
 	// Other pages repeat some of them, as `GRUNTLED_NAME` (`default`).
 	repeated := regexp.MustCompile("`(GRUNTLED_[A-Z_]+)`\\s+\\(`([^`]+)`")
-	for _, page := range []string{"README.md", "docs/deployment.md"} {
+	for _, page := range []string{"README.md", "docs/cli.md", "docs/server.md", "docs/deployment.md"} {
 		for _, match := range repeated.FindAllStringSubmatch(readFile(t, page), -1) {
 			if !strings.HasPrefix(settings[match[1]], "`"+match[2]+"`") {
 				t.Errorf("%s says that %s is %s by default, but section 10 of docs/design.md says %s", page, match[1], match[2], settings[match[1]])
 			}
+		}
+	}
+}
+
+// test/level3.sh runs the commands in docs/ that follow a line such as <!-- test: push-state -->. It takes long to get there, so this finds a
+// missing one first.
+func TestDocumentedCommands(t *testing.T) {
+	used := map[string]bool{}
+	for _, script := range []string{"test/common.sh", "test/level3.sh"} {
+		for _, match := range regexp.MustCompile(`\$\(documented ([a-z-]+)\)`).FindAllStringSubmatch(readFile(t, script), -1) {
+			used[match[1]] = true
+		}
+	}
+	if len(used) == 0 {
+		t.Fatal("the tests use no commands of the docs")
+	}
+	pages, err := filepath.Glob(filepath.Join("..", "..", "docs", "*.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	marked := map[string]int{}
+	for _, page := range pages {
+		for _, match := range regexp.MustCompile("(?m)^ *<!-- test: (.*) -->\n( *```sh\n)?").FindAllStringSubmatch(readFile(t, filepath.Join("docs", filepath.Base(page))), -1) {
+			marked[match[1]]++
+			if match[2] == "" {
+				t.Errorf("%s has no block of sh commands right after the comment %q", filepath.Base(page), match[1])
+			}
+			if !used[match[1]] {
+				t.Errorf("%s marks %q, but no test uses it", filepath.Base(page), match[1])
+			}
+		}
+	}
+	for name := range used {
+		if marked[name] != 1 {
+			t.Errorf("docs/ has %d comments <!-- test: %s -->, want 1", marked[name], name)
 		}
 	}
 }
