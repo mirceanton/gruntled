@@ -64,7 +64,7 @@ kubectl port-forward deployment/gruntled 8080
 ## What to keep in mind
 
 - **Ports:** neither the UI (`8080`) nor the port for metrics and health checks (`8081`) has a login, so neither may be reachable from outside.
-  The UI shows every plan in full. The examples open it only to your own machine. To share it,
+  The UI shows every plan in full, and lets everyone plan open pull requests again. The examples open it only to your own machine. To share it,
   put it [behind a proxy with a login](server.md#private-ui). Port `8081` isn't published, but other containers on the same Docker network and other pods can reach it.
   Set `GRUNTLED_METRICS_ADDRESS` to `127.0.0.1:8081` if Prometheus doesn't need it.
 - **One server for each volume and repo:** don't scale it, and keep the strategy `Recreate`. For another repo, make a second deployment with

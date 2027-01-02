@@ -82,7 +82,7 @@ type simulation struct {
 
 func simulate(t *testing.T, test func(t *testing.T, s *simulation)) {
 	t.Helper()
-	config := config{branch: "main", pollInterval: time.Minute, workDir: t.TempDir(), stateDir: t.TempDir(),
+	config := config{branch: "main", pollInterval: time.Minute, workDir: t.TempDir(), stateDir: t.TempDir(), requestsDir: t.TempDir(),
 		retention: store.Retention{Applies: 90 * 24 * time.Hour, Others: 30 * 24 * time.Hour}}
 	config.run.Results = t.TempDir()
 	synctest.Test(t, func(t *testing.T) {
@@ -162,6 +162,14 @@ func (s *simulation) ListPullRequests(context.Context) ([]forge.PullRequest, err
 		}
 	}
 	return slices.Clone(s.open), nil
+}
+
+func (s *simulation) RetryComments(context.Context, time.Time) ([]forge.RetryComment, time.Time, error) {
+	return nil, time.Time{}, nil
+}
+
+func (s *simulation) CanPush(context.Context, string) (bool, error) {
+	return false, errors.New("not in this simulation")
 }
 
 func (s *simulation) BranchHead(context.Context, string) (string, error) {
@@ -370,7 +378,7 @@ func TestListThatFailsDuringPosting(t *testing.T) {
 func TestCommitIsNotPlannedAgain(t *testing.T) {
 	for _, finished := range []bool{true, false} {
 		var log bytes.Buffer
-		c := config{pollInterval: time.Minute, runTimeout: time.Minute, workDir: t.TempDir(), secretsDir: t.TempDir(), stateDir: t.TempDir()}
+		c := config{pollInterval: time.Minute, runTimeout: time.Minute, workDir: t.TempDir(), secretsDir: t.TempDir(), stateDir: t.TempDir(), requestsDir: t.TempDir()}
 		c.run.Results = t.TempDir()
 		s := newServer(c, nil, slog.New(slog.NewTextHandler(&log, nil)))
 		pr := store.PullRequest{Number: 1, Head: strings.Repeat("a", 40)}

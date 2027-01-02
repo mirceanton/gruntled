@@ -1,4 +1,5 @@
-// Package ui serves the private web pages. It only reads the results directory, and nothing in it can change anything.
+// Package ui serves the private web pages. It only reads the results directory. All that it can change is to ask the server for another
+// plan, if it has the directory for that.
 package ui
 
 import (
@@ -38,6 +39,8 @@ const atOnce = 2
 type Config struct {
 	// Results is the results directory.
 	Results string
+	// Requests is the directory for requests to the server. It can be empty. Without write access to it, nothing can be retried.
+	Requests string
 	// PublicURL is where readers open the UI. It can be empty if they use localhost or an IP address. If it has a path, every
 	// page is under that path.
 	PublicURL string
@@ -56,7 +59,7 @@ func Run(ctx context.Context, log io.Writer) error {
 	if err := checkAccess(logger, paths.Results); err != nil {
 		return err
 	}
-	handler, err := New(Config{Results: paths.Results, PublicURL: os.Getenv("GRUNTLED_PUBLIC_URL"), Now: time.Now}, logger)
+	handler, err := New(Config{Results: paths.Results, Requests: cmp.Or(os.Getenv("GRUNTLED_REQUESTS_DIR"), store.ServerRequests), PublicURL: os.Getenv("GRUNTLED_PUBLIC_URL"), Now: time.Now}, logger)
 	if err != nil {
 		return err
 	}
@@ -99,6 +102,9 @@ func address() string {
 // CheckHealth returns an error unless a UI with the same GRUNTLED_UI_ADDRESS is healthy.
 func CheckHealth(ctx context.Context) error { return health.Check(ctx, address()) }
 
+// writable is for syscall.Access.
+const writable = 2
+
 // checkAccess refuses to start next to gruntled's secrets, because only a mistake can put them there. Other access that
 // the UI doesn't need is normal on a laptop, so it only gets a warning.
 func checkAccess(log *slog.Logger, results string) error {
@@ -120,7 +126,6 @@ func checkAccess(log *slog.Logger, results string) error {
 		slices.Sort(credentials)
 		log.Warn("the environment seems to hold credentials, which gruntled ui doesn't need", "variables", strings.Join(credentials, ","))
 	}
-	const writable = 2
 	if syscall.Access(results, writable) == nil {
 		log.Warn("GRUNTLED_RESULTS_DIR is writable, which gruntled ui doesn't need. Mount it read-only in a container")
 	}
@@ -142,6 +147,8 @@ type handler struct {
 	log *slog.Logger
 	// publicHost is the host in PublicURL.
 	publicHost string
+	// base is the path in PublicURL.
+	base string
 	// pages are the templates, whose links start with the path in PublicURL.
 	pages *template.Template
 	// problem is why results can't be read, so that each problem is logged once. It is nil if they can.
@@ -157,6 +164,8 @@ type answer struct {
 	// name is that of the template.
 	name string
 	page page
+	// location is where to go instead of showing a page. It is a path like in a template.
+	location string
 }
 
 // problem is about one run, or about the whole results directory if run is empty.
@@ -165,21 +174,22 @@ type problem struct{ run string }
 // New returns the pages. What it writes to log can be public.
 func New(config Config, log *slog.Logger) (http.Handler, error) {
 	h := &handler{Config: config, log: log, building: make(chan struct{}, atOnce)}
-	base := ""
 	if err := clock.CheckZone(); err != nil {
 		return nil, err
 	}
 	if config.PublicURL != "" {
 		var err error
-		if h.publicHost, base, err = publicurl.Parse(config.PublicURL); err != nil {
+		if h.publicHost, h.base, err = publicurl.Parse(config.PublicURL); err != nil {
 			return nil, err
 		}
 	}
+	base := h.base
 	h.pages = template.Must(pages.Clone()).Funcs(template.FuncMap{"link": func(path string) string { return base + path }})
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET "+base+"/{$}", h.page(h.overview))
 	mux.HandleFunc("GET "+base+"/runs", h.page(h.runs))
 	mux.HandleFunc("GET "+base+"/runs/{id}", h.page(h.run))
+	mux.HandleFunc("POST "+base+"/runs/{id}/retry", h.page(h.retry))
 	mux.HandleFunc("GET "+base+"/assets/{file...}", asset)
 	mux.HandleFunc("GET /", h.page(h.notFound))
 	if base != "" {
@@ -205,13 +215,15 @@ func (h *handler) protect(next http.Handler) http.Handler {
 			"img-src 'self' data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
 		header.Set("X-Content-Type-Options", "nosniff")
 		header.Set("X-Frame-Options", "DENY")
-		header.Set("Referrer-Policy", "no-referrer")
+		// Other sites learn nothing. This one does, because browsers that say nothing else about where a form comes from need it for that.
+		header.Set("Referrer-Policy", "same-origin")
 		header.Set("Cross-Origin-Opener-Policy", "same-origin")
 		header.Set("Cross-Origin-Resource-Policy", "same-origin")
 		header.Set("Cache-Control", "no-store")
-		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		retries := r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/retry") && h.canRequest()
+		if r.Method != http.MethodGet && r.Method != http.MethodHead && !retries {
 			header.Set("Allow", "GET, HEAD")
-			http.Error(w, "The private UI only shows results. It can't change anything.", http.StatusMethodNotAllowed)
+			http.Error(w, "The private UI only shows results. It can't change this.", http.StatusMethodNotAllowed)
 			return
 		}
 		// Health checks use whatever name the container has, and the answer is not private.
@@ -224,8 +236,18 @@ func (h *handler) protect(next http.Handler) http.Handler {
 				"and let the reverse proxy pass on the Host header.", http.StatusMisdirectedRequest)
 			return
 		}
+		// Any website can send a form here through the reader's browser, with the reader's login.
+		if http.NewCrossOriginProtection().Check(r) != nil {
+			http.Error(w, "This request comes from another website.", http.StatusForbidden)
+			return
+		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// canRequest reports whether the server can be asked for anything.
+func (h *handler) canRequest() bool {
+	return h.Requests != "" && syscall.Access(h.Requests, writable) == nil
 }
 
 // knows reports whether the UI is meant to be reached under this name. Otherwise any website could point its own name at
@@ -278,6 +300,9 @@ func (h *handler) report(p problem) {
 // view returns what is known right now.
 func (h *handler) view(runs *store.Runs) *view {
 	v := newView(h.Now(), runs)
+	if h.canRequest() {
+		v.requests = h.Requests
+	}
 	var err error
 	v.server, err = store.ReadServerStatus(h.Results)
 	if v.server != nil && store.InFuture(v.server.PolledAt, v.now) {
@@ -310,7 +335,7 @@ func (h *handler) pageOfRuns(build func(*view) (name string, content page)) answ
 		h.report(problem{run})
 		return h.unreadable()
 	}
-	return answer{http.StatusOK, name, content}
+	return answer{code: http.StatusOK, name: name, page: content}
 }
 
 func (h *handler) run(r *http.Request) answer {
@@ -332,7 +357,40 @@ func (h *handler) run(r *http.Request) answer {
 	if !run.Exists() {
 		return h.notFound(r)
 	}
-	return answer{http.StatusOK, "run", v.page(runTitle(run, v.title(run)), "/runs", body)}
+	return answer{code: http.StatusOK, name: "run", page: v.page(runTitle(run, v.title(run)), "/runs", body)}
+}
+
+// retry asks the server for another plan. Asking twice changes nothing.
+func (h *handler) retry(r *http.Request) answer {
+	runs, err := h.open()
+	if err != nil {
+		return h.unreadable()
+	}
+	run, err := runs.Get(r.PathValue("id"))
+	if errors.Is(err, fs.ErrNotExist) {
+		return h.notFound(r)
+	}
+	if err != nil {
+		h.report(problem{r.PathValue("id")})
+		return h.unreadable()
+	}
+	v := h.view(runs)
+	button := v.retry(run)
+	if button == nil {
+		return answer{code: http.StatusConflict, name: "problem", page: v.page("Can’t be retried", "", statusCard{
+			Tone: "quiet", Icon: "ban", Title: "This run can’t be retried",
+			Text: "Only the last plan of an open pull request’s newest commit can, and there may be a newer one by now.",
+		})}
+	}
+	if !button.Requested {
+		if err := store.RequestRetry(h.Requests, run.ID); err != nil {
+			h.log.Error("GRUNTLED_REQUESTS_DIR can't be written to")
+			return answer{code: http.StatusServiceUnavailable, name: "problem", page: v.page("Can’t be retried", "", statusCard{
+				Tone: "bad", Icon: "circle-x", Title: "The server couldn’t be asked", Text: "GRUNTLED_REQUESTS_DIR can’t be written to. The volume may be full.",
+			})}
+		}
+	}
+	return answer{location: "/runs/" + run.ID}
 }
 
 func (h *handler) notFound(*http.Request) answer {
@@ -340,14 +398,14 @@ func (h *handler) notFound(*http.Request) answer {
 	if err != nil {
 		runs = &store.Runs{}
 	}
-	return answer{http.StatusNotFound, "problem", h.view(runs).page("Not found", "", statusCard{
+	return answer{code: http.StatusNotFound, name: "problem", page: h.view(runs).page("Not found", "", statusCard{
 		Tone: "quiet", Icon: "search-x", Title: "Nothing here", Text: "There is no such page, or the run has been deleted.",
 	})}
 }
 
 func (h *handler) unreadable() answer {
 	v := newView(h.Now(), &store.Runs{})
-	return answer{http.StatusServiceUnavailable, "problem", v.page("Results can’t be read", "", statusCard{
+	return answer{code: http.StatusServiceUnavailable, name: "problem", page: v.page("Results can’t be read", "", statusCard{
 		Tone: "bad", Icon: "circle-x", Title: "The results can’t be read",
 		Text: "So nothing is known about any run. Check that GRUNTLED_RESULTS_DIR is mounted and that gruntled can read it.",
 	})}
@@ -361,23 +419,29 @@ func (h *handler) page(content func(*http.Request) answer) http.HandlerFunc {
 		case <-r.Context().Done():
 			return
 		}
-		code, data := h.build(content, r)
+		a, data := h.build(content, r)
+		if a.location != "" {
+			http.Redirect(w, r, h.base+a.location, http.StatusSeeOther)
+			return
+		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
-		w.WriteHeader(code)
+		w.WriteHeader(a.code)
 		send(w, data)
 	}
 }
 
 // build makes room for the next page when it is done, whatever happens.
-func (h *handler) build(content func(*http.Request) answer, r *http.Request) (code int, data []byte) {
+func (h *handler) build(content func(*http.Request) answer, r *http.Request) (a answer, data []byte) {
 	defer func() { <-h.building }()
-	a := content(r)
+	if a = content(r); a.location != "" {
+		return a, nil
+	}
 	var out bytes.Buffer
 	if err := h.pages.ExecuteTemplate(&out, a.name, a.page); err != nil {
 		panic(err)
 	}
-	return a.code, out.Bytes()
+	return a, out.Bytes()
 }
 
 // send writes a page of any size to a reader of any speed. Only one who has stopped reading is cut off.

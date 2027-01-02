@@ -521,7 +521,7 @@ func TestHeaders(t *testing.T) {
 	for _, target := range []string{"/", "/runs/" + plan, "/nope", "/assets/app.js"} {
 		header := request(handler, http.MethodGet, target).Header()
 		for name, want := range map[string]string{
-			"X-Content-Type-Options": "nosniff", "X-Frame-Options": "DENY", "Referrer-Policy": "no-referrer",
+			"X-Content-Type-Options": "nosniff", "X-Frame-Options": "DENY", "Referrer-Policy": "same-origin",
 			"Cross-Origin-Resource-Policy": "same-origin", "Cross-Origin-Opener-Policy": "same-origin",
 		} {
 			if header.Get(name) != want {

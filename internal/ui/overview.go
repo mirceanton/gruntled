@@ -193,6 +193,9 @@ func (v *view) pullRequest(pr store.OpenPullRequest) row {
 	default:
 		r.Sub, r.Result, r.Changes = "Started "+when, resultBadge(run), runBadges(run)
 	}
+	if pr.Retried == run.ID {
+		r.Sub = "Waiting to be planned again"
+	}
 	return r
 }
 

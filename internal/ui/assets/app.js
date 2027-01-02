@@ -32,11 +32,13 @@ index.forEach(a => a.addEventListener('click', event => {
   index.forEach(x => x === a ? x.setAttribute('aria-current', 'true') : x.removeAttribute('aria-current'));
 }));
 
-document.querySelectorAll('[data-copy]').forEach(box => {
+document.querySelectorAll('[data-copy], [data-copy-text]').forEach(box => {
   // Browsers offer the clipboard only over HTTPS and on localhost.
   if (!navigator.clipboard) return;
-  const b = document.createElement('button');
-  b.type = 'button'; b.className = 'btn max-sm:self-end'; b.dataset.variant = 'ghost'; b.dataset.size = 'sm'; b.textContent = 'Copy';
+  const b = document.createElement('button'), floats = 'copyText' in box.dataset;
+  b.type = 'button'; b.className = floats ? 'btn absolute top-2 right-2' : 'btn max-sm:self-end';
+  b.dataset.variant = floats ? 'outline' : 'ghost'; b.dataset.size = 'sm'; b.textContent = 'Copy';
+  b.title = box.querySelector('pre').ariaLabel;
   b.onclick = () => navigator.clipboard.writeText([...box.querySelectorAll('pre span')].map(s => s.textContent).join('\n'))
     .then(() => { b.textContent = 'Copied'; }, () => { b.textContent = 'Copy failed'; });
   box.append(b);

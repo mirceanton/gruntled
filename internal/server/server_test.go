@@ -139,6 +139,7 @@ func setUp(t *testing.T) *environment {
 		"GRUNTLED_WORK_DIR":        e.work,
 		"GRUNTLED_CACHE_DIR":       filepath.Join(dir, "cache"),
 		"GRUNTLED_STATE_DIR":       filepath.Join(dir, "state"),
+		"GRUNTLED_REQUESTS_DIR":    filepath.Join(dir, "requests"),
 		"GRUNTLED_METRICS_ADDRESS": "127.0.0.1:0",
 		"UNRELATED_SERVER_SETTING": "must-not-reach-terragrunt",
 	} {
@@ -528,7 +529,8 @@ func (e *environment) checkPostsNothing(t *testing.T, stop func()) {
 	e.waitForAnswers(t)
 	posts := func() int {
 		received := e.github.Received()
-		return strings.Count(received, "/check-runs") + strings.Count(received, "/comments")
+		// Each poll also looks for comments that ask for a retry.
+		return strings.Count(received, "/check-runs") + strings.Count(received, "/comments") - strings.Count(received, "/issues/comments?")
 	}
 	before := posts()
 	e.waitForPoll(t)
@@ -555,7 +557,9 @@ func (e *environment) waitForAnswers(t *testing.T) {
 // none.
 func (e *environment) waitForCommentSearch(t *testing.T) {
 	t.Helper()
-	eventually(t, "the search for a comment", func() bool { return strings.Contains(e.github.Received(), "/comments?") })
+	eventually(t, "the search for a comment", func() bool {
+		return regexp.MustCompile(`/issues/\d+/comments\?`).MatchString(e.github.Received())
+	})
 }
 
 // A check belongs to a commit, so a fork's check would hide that of a pull request with the same commit.
@@ -1463,7 +1467,7 @@ func TestProblemsDuringAPlan(t *testing.T) {
 				if check.Conclusion != want || (check.Output.Title == "Gave up") != lasting {
 					t.Errorf("got %s, want %s: %+v", check.Conclusion, want, check)
 				}
-				if lasting && !strings.HasPrefix(check.Output.Summary, "gruntled gave up after 5 attempts, so nothing was planned. Push a new commit to try again.\n\nDetails: ") {
+				if lasting && !strings.HasPrefix(check.Output.Summary, "gruntled gave up after 5 attempts, so nothing was planned. Push a new commit or comment `/gruntled-retry` to try again.\n\nDetails: ") {
 					t.Errorf("the check says something else:\n%s", check.Output.Summary)
 				}
 				if attempts := strings.Count(e.log.String(), "msg=planning"); lasting && attempts != 5 {

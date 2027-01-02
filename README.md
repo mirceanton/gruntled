@@ -57,6 +57,8 @@ show only unit names, statuses, change counts, the risk level and a link to the 
 The check passes on low or medium risk, is neutral on high risk (something is destroyed, replaced or forgotten), and fails
 if not every unit was planned.
 
+To plan the newest commit again, for example after a provider had a timeout, comment `/gruntled-retry` or use the button **Retry** in the private UI.
+
 ### Server
 
 The server can also apply the branch on each push or on a schedule, and check for drift. [Deploying it](docs/deployment.md)
@@ -94,6 +96,7 @@ Periods are a number of days, such as `90d`, or a duration such as `12h`. Some v
 | `GRUNTLED_SCRATCH_DIR` | `/scratch` in the image, else the system's temporary directory | Where plan files are kept during a run |
 | `GRUNTLED_WORK_DIR` | `/data/work` | Where the server keeps its clone and checkouts |
 | `GRUNTLED_CACHE_DIR` | `/data/cache` | Where the server keeps providers |
+| `GRUNTLED_REQUESTS_DIR` | `/data/requests` | Where the UI asks the server to plan a pull request again |
 | `GRUNTLED_STATE_DIR` | `/data/state`, CLI: `infrastructure/.gruntled` | Where blocks are kept, and what the server has applied |
 | `TZ` | `UTC` | Time zone of the schedules and the UI |
 

@@ -63,6 +63,8 @@
   .code span[class] { color: var(--tone); background: color-mix(in oklab, var(--tone) 9%, transparent) }
   [data-copy] .code span { width: auto; white-space: pre-wrap; padding-left: calc(16px + 2ch); text-indent: -2ch }
   [data-copy] .code i { font-style: normal; white-space: nowrap }
+  /* The button must not hide the end of a long line */
+  [data-copy-text] .code span { padding-right: 88px }
   .code .about { color: var(--muted-foreground); background: none }
 
   .plan > summary { list-style: none; cursor: pointer }

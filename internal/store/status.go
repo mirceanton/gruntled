@@ -46,6 +46,8 @@ type OpenPullRequest struct {
 	Head string `json:"head"`
 	// Skipped says why it isn't planned. It is empty if it is.
 	Skipped result.NotPlanned `json:"skipped,omitempty"`
+	// Retried is the ID of the last run that somebody wanted to have again. Once there is a newer one, it means nothing.
+	Retried string `json:"retried,omitempty"`
 }
 
 var repo = regexp.MustCompile(`^[\w.-]+/[\w.-]+$`)

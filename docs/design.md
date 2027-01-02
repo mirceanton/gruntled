@@ -27,7 +27,7 @@ GitHub only ever receives unit names, counts, statuses, a risk level and a link.
 ### Non-goals
 
 - Multiple repos per deployment, an operator, a policy engine, plugins, or Terraform Cloud compatibility.
-- An apply button or approval step.
+- An apply button or approval step. The only thing that the UI can ask for is another plan.
 - Deciding how Renovate merges. That belongs in `renovate-config`.
 - Backing up state.
 - Destroying resources of deleted units (see section 11).
@@ -109,8 +109,8 @@ GitHub  <--- poll, check run, comment, issue --->  runner container
                                                     | scheduler + queue
                                                     | executor -> terragrunt -> tofu
                                                     v
-                                         volume: /data/results
-                                                    | read-only
+                                         volume: /data/results, /data/requests
+                                                    | results read-only, requests read and write
                                                     v
 browser -> reverse proxy (login) ---------->  ui container
 ```
@@ -123,6 +123,7 @@ Both containers use the same image.
 |---|---|---|
 | Credentials | Infrastructure secrets, GitHub App key | None |
 | `/data/results` | Read and write | Read-only |
+| `/data/requests` | Read and write | Read and write, or not mounted. Then nothing can be retried in the UI |
 | `/data/work`, `/data/cache`, `/data/state` | Read and write | Not mounted |
 | `/scratch` (memory-backed) | Read and write | Not mounted |
 | Port | Metrics and health | HTTP UI and health |
@@ -132,6 +133,7 @@ Both containers use the same image.
 ```
 /data/results/runs/<run-id>/       run.json, summary.json, private/
 /data/results/status.json          what the UI can't learn from runs, see section 6
+/data/requests/retry-<run-id>      empty file with which the UI asks for another plan, see "Retries of plans" in section 5
 /data/work/repo.git                bare clone
 /data/work/apply/                  apply checkout, kept until the run is resolved, see "Apply" in section 5
 /data/work/plan/                   checkout of plans and drift checks, deleted before the next one
@@ -167,8 +169,8 @@ of the killed server is still applying. Terragrunt can outlive a killed server o
 writes after the cleanup is deleted with the next one, before or after the next plan, drift check or apply. But on a laptop the plan JSON stays on disk until someone deletes it. Terragrunt's environment has
 credentials, so an apply doesn't write it there, see section 5.
 
-Mount only `/data/results` into the UI container, read-only. Both containers use the same user, because only the owner can read
-the results. If an init container or a volume subpath is used for the mount, `/data/results` must exist before the UI starts.
+Mount only `/data/results` into the UI container, read-only, and `/data/requests` if its button for retries is wanted. Both containers use the same user, because only the owner can read
+the results. If an init container or a volume subpath is used for the mount, the directories must exist before the UI starts.
 
 The server deletes old runs after each poll, once their period in section 10 is over. The period counts from the end of the run, or
 from its start if nobody knows when it ended, and a run is gone for readers all at once. Deleting needs no free space, so it also
@@ -305,6 +307,8 @@ type Forge interface {
     UpsertComment(ctx context.Context, s PublicSummary) (posted bool, err error)
     UpsertDriftIssue(ctx context.Context, s PublicSummary) error
     CloseDriftIssue(ctx context.Context) error
+    RetryComments(ctx context.Context, since time.Time) (found []RetryComment, newest time.Time, err error)
+    CanPush(ctx context.Context, user string) (bool, error)
 }
 ```
 
@@ -318,6 +322,7 @@ type Forge interface {
 | New commit on a same-repo PR, no infrastructure files changed | Post a passing check: "No infrastructure changes" |
 | PR that targets another branch | No plan and no check, because merging it changes nothing that is applied. A comment from when it targeted `main` says so from then on. The PR is planned once it targets `main` |
 | Fork PR | Post a neutral check: "Not planned" |
+| Somebody asks for another plan in the UI or with the comment `/gruntled-retry` | Queue a plan of the same commit, see "Retries of plans" |
 | `main` moved, infrastructure files changed since the last successful apply | Queue an apply |
 | Apply schedule | Queue an apply of `main`, even if nothing has changed |
 | Drift schedule | Queue a drift check |
@@ -341,7 +346,7 @@ Like a plan, "No infrastructure changes" is decided once per commit, against `ma
 After each successful apply, every open PR is planned again, because the real resources have changed. "No infrastructure changes"
 and merge conflicts are worked out again as well. Each answer remembers which apply came before it, so this also happens after a
 restart. The new plan is a run of its own with its own check, and the comment is updated. Commits that gruntled gave up on, and plans
-after which a state may not be saved, aren't planned again. An apply that fails causes no new plans.
+after which a state may not be saved, aren't planned again then. An apply that fails causes no new plans.
 
 A PR can be made to need endless time or memory. So git's output about its files is read piece by piece, and only up to 32 MiB.
 Above that, the PR counts as changing infrastructure, and units that it removes may not be named. Large link targets are never
@@ -376,6 +381,26 @@ interval late.
 - While applies are blocked, a scheduled apply waits and starts after `gruntled unblock`. It posts no check meanwhile, because
   the commit may be applied already.
 - Section 9 says which commits a schedule never applies again.
+
+**Retries of plans.** A plan can fail for a reason that has nothing to do with the commit, such as a provider's API that doesn't answer. So
+somebody can ask for another plan of the same commit, whatever the last one found. It is a run of its own with its own check, and it is merged into
+the current `main`. There are two ways to ask:
+
+- **The button "Retry"** on the page of a run. The UI creates an empty file in `REQUESTS_DIR` that is named after the run, and the server looks
+  there every 2 seconds. So the UI still needs no connection to the server, and the server's port still answers only to GET.
+- **A comment** on the PR whose first line is `/gruntled-retry`. Polls find it. One request per poll lists the new comments of the whole repo, and
+  only while an open PR has a finished plan. Anyone can comment on a public repo, so GitHub is asked whether the author can push to
+  it. Everyone who can may start a plan anyway. Other comments are ignored, and the log says so without a name.
+
+The rules are the same for both:
+
+- Only the plan that is the answer to an open PR's newest commit can be retried. Anything else that is asked for is dropped, because that commit waits for a plan or is
+  being planned already, or needs none. A comment counts only if it was written after that plan ended, and only once. So it isn't lost while the server is
+  down, and an edit of an older comment does nothing.
+- `pull-requests.json` names the run that doesn't count any more, so a restart forgets nothing. Until the new plan has a result, GitHub shows the old one.
+- The commit has all its attempts again, also if gruntled had given up on it or the plan had reached the time limit.
+- A commit that may have left an unsaved state is never planned again, not even then.
+- **Limit:** if the server's clock is ahead of GitHub's, a comment right after the end of a plan can look older than that end. Then it does nothing, and a second one helps.
 
 ### Queue
 
@@ -427,7 +452,7 @@ a restart loses none and tries them right away. The waits between attempts to pl
 
 - If Terragrunt was running, the run is recorded as `failed`, not `interrupted`, because an interrupted plan is repeated and
   this one would only take as long again. The check fails like that of any run without units ("The run failed"), and only the
-  private log and the server's log name the time limit. The commit isn't planned again. A new commit starts another plan.
+  private log and the server's log name the time limit. The commit isn't planned again, unless somebody asks for it. A new commit starts another plan.
 - If the commit was still being fetched, compared or checked out, it counts as one of its 5 attempts, see "Attempts".
 - The attempt starts when the commit is about to be fetched. Before that, the server cleans up and checks itself. Each of the
   two has the same limit for itself, and if it takes longer, no PR is to blame and the next poll tries again.
@@ -474,7 +499,7 @@ a restart loses none and tries them right away. The waits between attempts to pl
 7. Delete `/scratch/<id>` and the download directory, including after a failure.
 8. Write `summary.json`, then update the check and comment.
 
-A commit is planned once. The run records on disk say which commits are done, so a restart repeats nothing except a plan
+A commit is planned once, unless something is applied or somebody asks for a retry. The run records on disk say which commits are done, so a restart repeats nothing except a plan
 that was cancelled or interrupted.
 
 A plan can also fail because of the server. The two are told apart without looking at error texts, because a PR controls
@@ -570,7 +595,7 @@ attempt ends. If that can't be written, the attempt doesn't start, and the serve
 - The waits between attempts start at the poll interval and double, up to 15 minutes. After a crash, the wait starts with
   the next server, and the commit goes behind all other PRs. So those get their plans between two crashes.
 - After the last attempt, a failed run is saved. The check and the comment only say that gruntled gave up after 5 attempts.
-  Saving and posting that needs nothing from the commit, and it is never tried again, also after a restart.
+  Saving and posting that needs nothing from the commit, and it is only tried again if somebody asks for it, also after a restart.
 - After an attempt that left an unsaved state, or may have, Terragrunt never runs for that commit again, because it could create the
   same resources once more. `pull-requests.json` says so before the run is saved. If a volume is full, the server first moves the states and
   deletes the checkout and the clone, and then saves that, the log and the run. If the run still can't be saved, the server only tries again to
@@ -1040,6 +1065,7 @@ couldn't ask for a `main` that the server needs, it updates everything but `poll
 - `pull_requests` is there even if it is empty, because readers must be able to tell none from unknown.
 - `poll_interval` is `GRUNTLED_POLL_INTERVAL` in seconds, rounded up. The UI needs it to tell a slow server from a silent one.
 - `retain_applies` and `retain_runs` are the periods from section 10 in seconds. The UI says how long runs are kept only if it knows both.
+- `retried` is in a PR if somebody asked for another plan. It is the ID of the run that doesn't count any more, and means nothing once there is a newer one.
 - `skipped` says why a PR isn't planned: `fork`, `other_branch` or `no_infrastructure_changes`. The last one is only about `head`.
   A merge conflict isn't one of them, because it has a run.
 - `blocked` is there only while applies are blocked, also if applying is turned off. `units` is `null` if nobody knows the unit, for
@@ -1161,10 +1187,12 @@ posted, and posting is tried again like that of a check. If an apply has started
 | A fork PR runs code with credentials | Forks are never checked out or planned | None from this path |
 | A same-repo PR runs malicious code | Only collaborators and bots can push branches; Renovate's 3-day release age | A bad provider version runs with real credentials during a plan |
 | Terragrunt reads the GitHub App key | The child process gets only the Terragrunt secrets | Same user and container, so malicious code could still read the file |
-| UI is compromised | No credentials, read-only results, no write endpoints | Stored plans can be read |
+| UI is compromised | No credentials, read-only results, and only the directory for requests can be written to. The server looks only at the names in it, and checks each against the open PRs | Stored plans can be read, open PRs can be planned again, and the volume can be filled |
+| A website makes the reader's browser ask for a retry | The UI refuses a POST that a browser sends for another site | None known |
+| Somebody without access to the repo comments `/gruntled-retry` | GitHub is asked whether the author can push | One request to GitHub for each author and poll |
 | Private data reaches the UI's log | It logs only its address and fixed texts about its configuration and the results directory. Never requests, run IDs, unit names, plans or error texts | Names of environment variables that look like credentials |
 | A website points its own name at a UI on localhost, and reads it through the reader's browser | The UI answers only to `localhost`, IP addresses and the host in `GRUNTLED_PUBLIC_URL` | None known |
-| Someone reaches the UI directly | Published only on localhost, or restricted to the proxy by a NetworkPolicy | The UI has no login of its own, so exposing its port exposes every plan |
+| Someone reaches the UI directly | Published only on localhost, or restricted to the proxy by a NetworkPolicy | The UI has no login of its own, so exposing its port exposes every plan, and lets anyone retry them |
 | Plan text contains HTML | All output is escaped and a strict content security policy is set | None known |
 | Plan text hides or reorders something with invisible or right-to-left characters, or with terminal codes | They are shown as codes, such as `<U+202E>`. Only complete colour codes are left out, and never any text | Letters that look alike, and the two variation selectors that follow emoji |
 | A URL or a unit name leads to another file | Run IDs must match a strict pattern, and files are opened only inside the run's own directory | None known |
@@ -1174,7 +1202,7 @@ posted, and posting is tried again like that of a check. If an apply has started
 
 ### Access the UI doesn't need
 
-`gruntled ui` never writes, starts no other program and connects to nothing. It still checks what it was given when it starts:
+`gruntled ui` writes nothing but requests for retries, starts no other program and connects to nothing. It still checks what it was given when it starts:
 
 | It finds | Response |
 |---|---|
@@ -1195,7 +1223,7 @@ posted, and posting is tried again like that of a check. If an apply has started
 
 | Failure | Response |
 |---|---|
-| Plan fails or takes too long | Check fails. No automatic retry; a new commit starts another plan |
+| Plan fails or takes too long | Check fails. No automatic retry; a new commit or a [retry](#triggers) starts another plan |
 | Apply fails | Retry with backoff. The server re-reads the secrets and uses the newest `main`. The CLI uses its own environment and checkout again |
 | All apply attempts fail | Alert once. The next push or schedule tries again |
 | State can't be saved, or may not have been | No retry. Keep the block and the checkout, alert |
@@ -1515,6 +1543,7 @@ All variables use the `GRUNTLED_` prefix.
 | `WORK_DIR` | `/data/work` | Where the server keeps its clone and checkouts |
 | `CACHE_DIR` | `/data/cache` | Where the server keeps providers |
 | `STATE_DIR` | `/data/state`. For the CLI see section 4 | Where the server keeps its lock and what it has applied, and where the blocks are |
+| `REQUESTS_DIR` | `/data/requests` | Where the UI asks the server for retries of plans. Both need the same one |
 | `GITHUB_API_URL` | `https://api.github.com` | Lets tests use a fake GitHub |
 | `GIT_URL` | from `REPO` | Lets tests use a local git remote |
 
@@ -1566,12 +1595,14 @@ private log has the details, and nothing else.
 2. **Run:** summary table, then each unit's plan or error, with destroys and replaces first.
 3. **Runs:** all runs, filtered by kind and result.
 
-Pages are rendered on the server from the result files. There are no actions: anything but GET and HEAD is refused.
+Pages are rendered on the server from the result files. The only action is to retry the last plan of an open PR's newest commit, see "Retries of plans" in
+section 5. It is an ordinary form, and is there only if the UI can write to `REQUESTS_DIR`. Anything else but GET and HEAD is refused.
 `/healthz` answers 200 if the results can be read, and 503 if not.
 
 How the pages behave:
 
 - Colour never stands alone. Every status and count also has a word.
+- Each plan, error and log has a button that copies what is shown of it. It needs JavaScript, and HTTPS or localhost.
 - Plans open and close with `<details>`, and the filters submit as an ordinary form, so both work without JavaScript.
 - Phones show only the units that need attention, and stack each row's badges and time under its title.
 - The top of the overview shows, in this order: blocked applies, a server status that can't be read, a last apply that didn't succeed, "not converged" if only `status.json` says so, the last drift check, or the
@@ -1834,6 +1865,7 @@ They also run in CI, all of them: on pull requests that change code, on Renovate
 - A stop while an apply that has reached the time limit still can't save its state, with and without a hook in the repo.
 - A second container on the same volume, and one that starts after another was killed.
 - A plan that is outdated, and one that never ends.
+- Retries of a plan, by a comment and in the UI, and a comment of someone who may not ask.
 - A PR that crashes the server at each attempt, and one with links that would need more memory than the server has.
 - A commit whose download needs more memory than the server has, and an outage of GitHub's downloads.
 - A hook that leaves unsaved states, a commit that contains one, plans of other PRs while applies are blocked, and `unblock` after that.

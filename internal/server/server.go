@@ -59,6 +59,8 @@ type server struct {
 	// polled holds what the last polls found out about open pull requests, for the cleanup. Only polls use lists.
 	polled chan store.OpenPullRequests
 	lists  recentLists
+	// commentsSeen is when the newest comment that a poll has seen was changed. Only polls use it.
+	commentsSeen time.Time
 	// history remembers the runs on disk, and backlog the commits that wait for one.
 	history *store.History
 	backlog backlog
@@ -176,6 +178,10 @@ func newServer(config config, github forge.Forge, log *slog.Logger) *server {
 	for _, run := range unended {
 		s.unended = append(s.unended, unendedRun{run: run})
 	}
+	// The private UI can only mount it once it exists.
+	if err := os.MkdirAll(config.requestsDir, 0o700); err != nil {
+		s.report("the private UI can't ask for another plan", reason.Wrap("GRUNTLED_REQUESTS_DIR can't be created", err))
+	}
 	s.queue = queue.New(s.do, func(item queue.Item) bool {
 		return item.Kind == queue.Plan && s.answers.crashed(store.PullRequest{Number: item.PR, Head: item.Commit})
 	})
@@ -198,6 +204,7 @@ func (s *server) run(ctx context.Context) {
 	})
 	working.Go(func() { s.postResults(ctx) })
 	working.Go(func() { s.deleteOldRuns(ctx) })
+	working.Go(func() { s.watchRequests(ctx) })
 	if s.beat != nil {
 		working.Go(func() { s.sendHeartbeats(ctx) })
 	}
@@ -302,6 +309,7 @@ func (s *server) poll(ctx context.Context) (available bool) {
 		}
 	}
 	problems = append(loading, problems...)
+	problems = append(problems, s.takeRetries(ctx, open)...)
 	// This comes before the plans are queued, because they take their titles from it.
 	s.saveStatus(open, blocked, asked)
 	toAnswer := s.toAnswer(open)
@@ -448,7 +456,8 @@ func (s *server) saveStatus(open []pullRequest, blocked *store.Blocked, worked b
 	}
 	for _, pr := range open {
 		status.PullRequests = append(status.PullRequests,
-			store.OpenPullRequest{Number: pr.Number, Title: pr.title, Head: pr.Head, Skipped: s.skipped(pr)})
+			store.OpenPullRequest{Number: pr.Number, Title: pr.title, Head: pr.Head, Skipped: s.skipped(pr),
+				Retried: s.answers.about(pr.Number).RetriedRun})
 	}
 	if err := store.SaveServerStatus(s.config.run.Results, status); err != nil {
 		s.report("could not save the status for the private UI", reason.Wrap("GRUNTLED_RESULTS_DIR can't be written to", err))
@@ -623,11 +632,21 @@ func (s *server) findPlan(pr store.PullRequest) (found *answer, due bool, err er
 	return nil, s.answers.due(pr), nil
 }
 
-// outdated reports whether a plan has to be made again, because something was applied since. That isn't so for a commit that may
-// never be planned again.
+// outdated reports whether a plan has to be made again, because something was applied since or somebody asked for it. A commit that
+// gruntled gave up on is only planned again if somebody asks, and one that may have left a state that isn't saved never is.
 func (s *server) outdated(plan *store.Run) bool {
-	why := plan.NotPlanned()
-	return why != result.GaveUp && why != result.UnsavedState && s.applies.outdates(plan.AppliedRun())
+	switch plan.NotPlanned() {
+	case result.UnsavedState:
+		return false
+	case result.GaveUp:
+		return s.retried(plan)
+	}
+	return s.retried(plan) || s.applies.outdates(plan.AppliedRun())
+}
+
+// retried reports whether somebody asked for another plan because of this one.
+func (s *server) retried(plan *store.Run) bool {
+	return s.answers.about(plan.PR()).RetriedRun == plan.ID
 }
 
 // posted reports whether GitHub has a part of an answer, or doesn't need it.

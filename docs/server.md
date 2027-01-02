@@ -5,6 +5,10 @@ lists the environment variables.
 
 ## Server
 
+- **Planning a commit again:** if a plan failed for a reason outside of the pull request, such as a timeout of a provider, comment `/gruntled-retry` on the
+  pull request. That must be the first line, and the author must be able to push to the repo. The server finds the comment at its next poll, and the
+  result gets a check of its own. The [private UI](#private-ui) can have a button for the same. Only the newest commit can be retried, and not while it waits
+  for a plan. One that may have left a state that isn't saved is never planned again.
 - `GRUNTLED_METRICS_ADDRESS` is where it answers `/metrics` for Prometheus and `/healthz` for health checks: `127.0.0.1:8081`, or
   `:8081` in the image. Nothing private is served there, but there is no login either, so don't publish the port. The
   [design](design.md#metrics) lists the metrics.
@@ -88,7 +92,9 @@ docker run --rm --read-only --publish 127.0.0.1:8080:8080 \
 
 Then open <http://localhost:8080>. With the binary, run `gruntled ui`, which listens on `127.0.0.1:8080` only.
 
-- Give the container nothing but the results, read-only. It needs no secrets, and refuses to start if it finds the server's.
+- Give the container nothing but the results, read-only, and the directory below. It needs no secrets, and refuses to start if it finds the server's.
+- For the button **Retry** on the last plan of each open pull request, mount the server's `/data/requests` as well, writable. The [examples](deployment.md) do that.
+  Without it the UI can't change anything. `GRUNTLED_REQUESTS_DIR` changes the path, and must lead to the same directory for both.
 - Behind a reverse proxy, set `GRUNTLED_PUBLIC_URL` to the URL that readers open, such as `https://gruntled.example.com`, and
   let the proxy pass on the `Host` header. Under any other name than that, `localhost` or an IP address, the UI refuses to
   answer, because a website could otherwise read it through your browser.
@@ -97,4 +103,4 @@ Then open <http://localhost:8080>. With the binary, run `gruntled ui`, which lis
 - `GRUNTLED_UI_ADDRESS` changes where it listens, and `TZ`, such as `Europe/Bucharest`, the time zone it shows.
 - `/healthz` is for health checks. In Docker, add `--health-cmd "gruntled health ui"`.
 
-Nothing in the UI can change anything. The pages also work without JavaScript.
+Apart from that button, nothing in the UI can change anything. The pages also work without JavaScript, except for the buttons that copy a plan, an error or a log.

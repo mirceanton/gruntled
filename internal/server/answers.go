@@ -47,6 +47,10 @@ type record struct {
 	Unchanged unchanged `json:"unchanged,omitzero"`
 	// Attempts is about the attempts to plan the newest commit, while that has no result.
 	Attempts attempts `json:"attempts,omitzero"`
+	// RetriedRun is the ID of a finished plan that doesn't count any more, because somebody asked for another one.
+	RetriedRun string `json:"retried_run,omitempty"`
+	// RetryComment is the ID of the last comment that asked for that, whether or not its author may.
+	RetryComment int64 `json:"retry_comment,omitempty"`
 }
 
 // shown is an answer that GitHub has.

@@ -162,7 +162,7 @@ func TestGaveUp(t *testing.T) {
 	r.save(t, savedRun{kind: "plan", status: "running", pr: 4, title: "Heavy", head: "abc", start: at(26, 8, 0)})
 	id := r.save(t, savedRun{kind: "plan", status: "failed", pr: 4, title: "Heavy", head: "abc", start: at(26, 9, 0), notPlanned: "gave_up", log: "gave up\n"})
 	r.serverStatus(t, now, []openPR{{Number: 4, Title: "Heavy", Head: "abc"}})
-	const why = "gruntled gave up after 5 attempts. A new commit is tried again."
+	const why = "gruntled gave up after 5 attempts. A new commit or a retry is tried again."
 	inOrder(t, r.get(t, "/", 200), "Needs attention", "#4 couldn’t be planned", why, "Open pull requests", "#4 Heavy", "Gave up", "Recent runs", "Gave up", "Not finished")
 	inOrder(t, r.get(t, "/runs/"+id, 200), "#4 Heavy", "Gave up:", why)
 }
