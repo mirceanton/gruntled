@@ -93,10 +93,11 @@ if [[ $(docker wait "${prefix}second") != 1 ]]; then
   exit 1
 fi
 
-# It gets the results read-only and nothing else: no secrets, no capabilities and no other directory it could write to.
+# It gets the results read-only, a directory for its requests and nothing else: no secrets, no capabilities and nowhere else to write to.
 docker run --detach --name "${prefix}ui" --network "${prefix}network" --network-alias ui --read-only --cap-drop ALL \
   --health-cmd "gruntled health ui" --health-interval 2s \
   --mount "type=volume,source=${prefix}data,target=/data/results,volume-subpath=results,readonly" \
+  --mount "type=volume,source=${prefix}data,target=/data/requests,volume-subpath=requests" \
   --env GRUNTLED_PUBLIC_URL=https://gruntled.example.invalid "${prefix}image" ui >/dev/null
 wait_until_healthy ui
 
@@ -106,7 +107,7 @@ wait_until_healthy runner || failed=1
 wait_until_healthy ui || failed=1
 # The variables are for the shell in the container.
 # shellcheck disable=SC2016
-if ! docker exec "${prefix}ui" sh -c '[ ! -e /secrets ] && [ "$(ls /data)" = results ] && [ -e /data/results/status.json ] &&
+if ! docker exec "${prefix}ui" sh -c '[ ! -e /secrets ] && [ "$(echo $(ls /data))" = "requests results" ] && [ -e /data/results/status.json ] &&
   ! touch /data/results/new 2>/dev/null && ! env | grep -E "AWS|TF_|SECRET|APP_ID"'; then
   echo "FAIL: the UI can write to the results or see something else" >&2
   failed=1

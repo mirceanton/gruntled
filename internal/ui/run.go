@@ -45,6 +45,7 @@ type runBody struct {
 
 func (v *view) run(run *store.SavedRun) runBody {
 	body := runBody{Status: v.headline(run), IndexTitle: "Units that change", PlansTitle: "Plans, riskiest first"}
+	body.Status.Retry = v.retry(run)
 	if run.Outcome() == store.IsRunning || run.Outcome() == store.NotFinished {
 		// Anything else that was saved is only a part.
 		return body
@@ -120,6 +121,27 @@ func (v *view) run(run *store.SavedRun) runBody {
 		body.Log.Open = len(run.Units) == 0
 	}
 	return body
+}
+
+// retry returns the button for another plan, or nil if the run can't be retried: only the last plan of a pull request's newest commit
+// can, and none that may have left a state that isn't saved. The server decides the same again.
+func (v *view) retry(run *store.SavedRun) *retry {
+	if v.requests == "" || v.server == nil || run.Kind != result.KindPlan || run.NotPlanned == result.UnsavedState ||
+		run.Outcome() != store.Planned && run.Outcome() != store.DidFail {
+		return nil
+	}
+	for _, pr := range v.server.PullRequests {
+		if pr.Number != run.PR || pr.Head != run.Head || pr.Skipped != "" {
+			continue
+		}
+		if newest := v.planOf(pr); newest == nil || newest.ID != run.ID {
+			return nil
+		}
+		// If the directory can't be read, asking again does no harm.
+		requests, _ := store.RetryRequests(v.requests)
+		return &retry{Action: "/runs/" + run.ID + "/retry", Requested: pr.Retried == run.ID || slices.Contains(requests, run.ID)}
+	}
+	return nil
 }
 
 // unitNames lists units, and says which ones are provisional although they have no plan to show.

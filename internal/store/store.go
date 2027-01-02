@@ -186,6 +186,14 @@ func (r *Run) Kind() result.Kind { return r.record.Kind }
 // StartedAt returns when the run started.
 func (r *Run) StartedAt() time.Time { return r.record.StartedAt }
 
+// EndedAt returns when the run ended, or started if nobody knows when it ended.
+func (r *Run) EndedAt() time.Time {
+	if r.record.EndedAt != nil {
+		return *r.record.EndedAt
+	}
+	return r.record.StartedAt
+}
+
 // LockIdentity returns the name in the locks that the run took, or nothing if it didn't get to that. It is private.
 func (r *Run) LockIdentity() string { return r.record.LockIdentity }
 

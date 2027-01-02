@@ -66,8 +66,23 @@ type Comment struct {
 	ID   int    `json:"id"`
 	Body string `json:"body"`
 	// App is nil if a person wrote it.
-	App *app `json:"performed_via_github_app"`
-	pr  int
+	App       *app      `json:"performed_via_github_app"`
+	User      *user     `json:"user"`
+	IssueURL  string    `json:"issue_url"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+	pr        int
+}
+
+type user struct {
+	Login string `json:"login"`
+}
+
+// newComment needs s.mu to be held.
+func (s *Server) newComment(pr int, login, body string, app *app) Comment {
+	now := time.Now().UTC().Truncate(time.Second)
+	return Comment{ID: len(s.comments) + 1, Body: body, App: app, User: &user{login}, pr: pr, CreatedAt: now, UpdatedAt: now,
+		IssueURL: fmt.Sprintf("%s/repos/%s/issues/%d", s.URL, Repo, pr)}
 }
 
 // Issue is an issue, never a pull request.
@@ -97,9 +112,11 @@ type Server struct {
 	onCheck   func(*http.Request) int
 	onComment func(*http.Request) int
 	onBranch  func(*http.Request) int
-	outdated  string
-	onIssue   func(*http.Request) int
-	issues    []Issue
+	// onPermission is for requests about what a user may do.
+	onPermission func(*http.Request) int
+	outdated     string
+	onIssue      func(*http.Request) int
+	issues       []Issue
 	// mayUseIssues means that the App has the Issues permission.
 	mayUseIssues bool
 	packs        int
@@ -107,7 +124,9 @@ type Server struct {
 	pulls        []pull
 	checks       []Check
 	comments     []Comment
-	received     bytes.Buffer
+	// permissions holds those of every collaborator.
+	permissions map[string]string
+	received    bytes.Buffer
 }
 
 type pull struct {
@@ -165,6 +184,8 @@ func Start(t testing.TB, address string) *Server {
 	mux.HandleFunc("GET /repos/"+Repo+"/issues/{pr}/comments", s.asInstallation(s.hooked(&s.onComment, s.listComments)))
 	mux.HandleFunc("POST /repos/"+Repo+"/issues/{pr}/comments", s.asInstallation(s.hooked(&s.onComment, s.createComment)))
 	mux.HandleFunc("PATCH /repos/"+Repo+"/issues/comments/{id}", s.asInstallation(s.hooked(&s.onComment, s.updateComment)))
+	mux.HandleFunc("GET /repos/"+Repo+"/issues/comments", s.asInstallation(s.listAllComments))
+	mux.HandleFunc("GET /repos/"+Repo+"/collaborators/{user}/permission", s.asInstallation(s.hooked(&s.onPermission, s.getPermission)))
 	mux.HandleFunc("GET /repos/"+Repo+"/issues", s.asInstallation(s.hooked(&s.onIssue, s.withIssues(s.listIssues))))
 	mux.HandleFunc("POST /repos/"+Repo+"/issues", s.asInstallation(s.hooked(&s.onIssue, s.withIssues(s.createIssue))))
 	mux.HandleFunc("PATCH /repos/"+Repo+"/issues/{number}", s.asInstallation(s.hooked(&s.onIssue, s.withIssues(s.updateIssue))))
@@ -250,6 +271,13 @@ func (s *Server) OnComment(hook func(*http.Request) (status int)) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.onComment = hook
+}
+
+// OnPermission is OnCheck for requests about what a user may do.
+func (s *Server) OnPermission(hook func(*http.Request) (status int)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onPermission = hook
 }
 
 // OnBranch is OnCheck for requests about the newest commit of a branch.
@@ -339,11 +367,22 @@ func (s *Server) AddCheck(check Check) {
 func (s *Server) AddComment(pr, appID int, body string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	comment := Comment{ID: len(s.comments) + 1, Body: body, pr: pr}
+	comment := s.newComment(pr, "somebody", body, nil)
 	if appID != 0 {
 		comment.App = &app{appID}
 	}
 	s.comments = append(s.comments, comment)
+}
+
+// CommentAs adds a comment of a person. permission is what GitHub says about what they may do in Repo, or empty if it doesn't know them.
+func (s *Server) CommentAs(login, permission string, pr int, body string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.permissions == nil {
+		s.permissions = make(map[string]string)
+	}
+	s.permissions[login] = permission
+	s.comments = append(s.comments, s.newComment(pr, login, body, nil))
 }
 
 // PushFile commits an empty file and pushes it, even if no file system can hold a file with that name.
@@ -721,6 +760,36 @@ func (s *Server) listComments(w http.ResponseWriter, r *http.Request) {
 	reply(w, http.StatusOK, found[from:to])
 }
 
+// listAllComments lists the comments on every issue and pull request.
+func (s *Server) listAllComments(w http.ResponseWriter, r *http.Request) {
+	since, err := time.Parse(time.RFC3339, r.URL.Query().Get("since"))
+	if err != nil {
+		reply(w, http.StatusUnprocessableEntity, map[string]string{"message": "Validation Failed"})
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	found := []Comment{}
+	for _, comment := range s.comments {
+		if !comment.UpdatedAt.Before(since) {
+			found = append(found, comment)
+		}
+	}
+	from, to := pageOf(r, len(found))
+	reply(w, http.StatusOK, found[from:to])
+}
+
+func (s *Server) getPermission(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	permission := s.permissions[r.PathValue("user")]
+	s.mu.Unlock()
+	if permission == "" {
+		reply(w, http.StatusNotFound, map[string]string{"message": "Not Found"})
+		return
+	}
+	reply(w, http.StatusOK, map[string]string{"permission": permission})
+}
+
 func (s *Server) createComment(w http.ResponseWriter, r *http.Request) {
 	body, ok := readComment(w, r)
 	if !ok {
@@ -734,7 +803,7 @@ func (s *Server) createComment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id, _ := strconv.Atoi(AppID)
-	comment := Comment{ID: len(s.comments) + 1, Body: body, App: &app{id}, pr: number}
+	comment := s.newComment(number, "gruntled[bot]", body, &app{id})
 	s.comments = append(s.comments, comment)
 	if s.loseNext {
 		s.loseNext = false
@@ -758,7 +827,7 @@ func (s *Server) updateComment(w http.ResponseWriter, r *http.Request) {
 			reply(w, http.StatusForbidden, map[string]string{"message": "Resource not accessible by integration"})
 			return
 		}
-		s.comments[i].Body = body
+		s.comments[i].Body, s.comments[i].UpdatedAt = body, time.Now().UTC().Truncate(time.Second)
 		if s.loseNext {
 			s.loseNext = false
 			panic(http.ErrAbortHandler)

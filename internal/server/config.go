@@ -41,7 +41,9 @@ type config struct {
 	heartbeatURL string
 	// secretsDir holds one directory of secrets for Terragrunt and one for the server itself.
 	secretsDir, workDir, cacheDir, stateDir string
-	run                                     run.Config
+	// requestsDir is where the private UI leaves its requests. Nothing in it can be trusted.
+	requestsDir string
+	run         run.Config
 	// applyOnPush means that new commits on the branch are applied, and retry says how often.
 	applyOnPush bool
 	retry       run.Retry
@@ -65,6 +67,7 @@ func configFromEnv(ctx context.Context) (config, error) {
 		workDir:        setting("WORK_DIR", run.ServerWork),
 		cacheDir:       setting("CACHE_DIR", "/data/cache"),
 		stateDir:       setting("STATE_DIR", run.ServerState),
+		requestsDir:    setting("REQUESTS_DIR", store.ServerRequests),
 	}
 	repo := setting("REPO", "")
 	c.github = forge.GitHubConfig{
@@ -106,7 +109,7 @@ func configFromEnv(ctx context.Context) (config, error) {
 	if c.retention.Others, err = period("RETAIN_RUNS", "30d"); err != nil {
 		return c, err
 	}
-	for _, dir := range []*string{&c.workDir, &c.cacheDir, &c.stateDir} {
+	for _, dir := range []*string{&c.workDir, &c.cacheDir, &c.stateDir, &c.requestsDir} {
 		if *dir, err = filepath.Abs(*dir); err != nil {
 			return c, err
 		}

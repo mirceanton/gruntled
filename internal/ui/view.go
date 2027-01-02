@@ -65,6 +65,14 @@ type statusCard struct {
 	Map             *unitMap
 	Meta            []meta
 	GitHub          string
+	// Retry is set if the run can be retried.
+	Retry *retry
+}
+
+// retry is the button that asks for another plan, or says that somebody did.
+type retry struct {
+	Action    string
+	Requested bool
 }
 
 type meta struct{ Icon, Code, Text, CodeAfter string }
@@ -78,6 +86,8 @@ type view struct {
 	// unreadable means that the server saved something about itself, but nobody knows what.
 	unreadable bool
 	runs       *store.Runs
+	// requests is the directory for requests to the server. It is empty if this UI can't make any.
+	requests string
 	// textLeft is how much more HTML the texts on this page may become.
 	textLeft int
 }
@@ -199,7 +209,7 @@ var notPlanned = map[result.NotPlanned]struct{ title, attention, text string }{
 	result.UnsavedState: {"State may not be saved", "may have left an unsaved state",
 		"A hook in this plan may have applied something without saving its state. Applies are blocked, and this commit isn’t planned again. The log says more."},
 	result.GaveUp: {"Gave up", "couldn’t be planned", fmt.Sprintf(
-		"gruntled gave up after %d attempts. A new commit is tried again. The log and the earlier runs may say why.", result.MaxAttempts)},
+		"gruntled gave up after %d attempts. A new commit or a retry is tried again. The log and the earlier runs may say why.", result.MaxAttempts)},
 	result.KilledEarly: {"Interrupted", "was interrupted", "gruntled was stopped before it started to apply any unit."},
 	result.KilledSafely: {"Interrupted", "was interrupted",
 		"gruntled was killed during the apply, so some units may not be applied. Every state is saved."},

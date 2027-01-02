@@ -318,6 +318,62 @@ func (g *GitHub) findComment(ctx context.Context, pr int, marker string) (int64,
 	}
 }
 
+// RetryComments implements Forge.
+func (g *GitHub) RetryComments(ctx context.Context, since time.Time) (retries []RetryComment, newest time.Time, err error) {
+	const perPage = 100
+	for page := 1; ; page++ {
+		var found []struct {
+			ID        int64
+			Body      string
+			IssueURL  string `json:"issue_url"`
+			User      *struct{ Login string }
+			CreatedAt time.Time `json:"created_at"`
+			UpdatedAt time.Time `json:"updated_at"`
+		}
+		// One list for the whole repo takes one request, however many pull requests are open. In this order, a comment that is changed
+		// meanwhile can't make another one disappear between two pages.
+		path := fmt.Sprintf("/repos/%s/issues/comments?sort=created&direction=asc&since=%s&per_page=%d&page=%d",
+			g.config.Repo, since.UTC().Format(time.RFC3339), perPage, page)
+		if err := g.call(ctx, http.MethodGet, path, nil, &found); err != nil {
+			return nil, time.Time{}, err
+		}
+		for _, comment := range found {
+			if comment.UpdatedAt.After(newest) {
+				newest = comment.UpdatedAt
+			}
+			first, _, _ := strings.Cut(strings.TrimSpace(comment.Body), "\n")
+			number, err := strconv.Atoi(comment.IssueURL[strings.LastIndex(comment.IssueURL, "/")+1:])
+			if strings.TrimSpace(first) != RetryCommand || err != nil {
+				continue
+			}
+			retry := RetryComment{ID: comment.ID, PR: number, CreatedAt: comment.CreatedAt}
+			if comment.User != nil {
+				retry.User = comment.User.Login
+			}
+			retries = append(retries, retry)
+		}
+		if len(found) < perPage {
+			return retries, newest, nil
+		}
+	}
+}
+
+// CanPush implements Forge. What a comment says about its author isn't enough, because GitHub hides private members of an organization
+// from an App.
+func (g *GitHub) CanPush(ctx context.Context, user string) (bool, error) {
+	if user == "" {
+		return false, nil
+	}
+	// GitHub calls maintain "write" here.
+	var found struct{ Permission string }
+	path := fmt.Sprintf("/repos/%s/collaborators/%s/permission", g.config.Repo, url.PathEscape(user))
+	err := g.call(ctx, http.MethodGet, path, nil, &found)
+	if errors.Is(err, errNotFound) {
+		return false, nil
+	}
+	return found.Permission == "admin" || found.Permission == "write", err
+}
+
 // findCheck returns the ID of the check that this App posted for a run or another answer, or 0. others reports whether the
 // App posted any other check with this name on the commit, apart from those about forks. GitHub may have created it although no
 // answer arrived, or the server may have stopped before it could record that.
@@ -369,6 +425,9 @@ func (g *GitHub) call(ctx context.Context, method, path string, body, out any) e
 // errUnauthorized means that GitHub doesn't accept the token of a request.
 var errUnauthorized = errors.New("unauthorized")
 
+// errNotFound means that GitHub doesn't have what a request is about.
+var errNotFound = errors.New("not found")
+
 func (g *GitHub) send(ctx context.Context, method, path, token string, body, out any) error {
 	var content io.Reader
 	if body != nil {
@@ -398,8 +457,11 @@ func (g *GitHub) send(ctx context.Context, method, path, token string, body, out
 		if response.StatusCode >= 500 || rateLimited(response) {
 			return unavailable(err)
 		}
-		if response.StatusCode == http.StatusUnauthorized {
+		switch response.StatusCode {
+		case http.StatusUnauthorized:
 			err = fmt.Errorf("%w: %w", errUnauthorized, err)
+		case http.StatusNotFound:
+			err = fmt.Errorf("%w: %w", errNotFound, err)
 		}
 		return reason.Wrap(fmt.Sprintf("GitHub refused a request with status %d", response.StatusCode), err)
 	}

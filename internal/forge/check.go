@@ -43,7 +43,7 @@ var whyUnplanned = map[result.NotPlanned]unplanned{
 	},
 	result.GaveUp: {
 		conclusion: "failure", title: "Gave up", hasRun: true,
-		text: fmt.Sprintf("gruntled gave up after %d attempts, so nothing was planned. Push a new commit to try again.", result.MaxAttempts),
+		text: fmt.Sprintf("gruntled gave up after %d attempts, so nothing was planned. Push a new commit or comment `"+RetryCommand+"` to try again.", result.MaxAttempts),
 	},
 	result.AppliesBlocked: {
 		conclusion: "failure", title: "Applies are blocked", hasRun: true,

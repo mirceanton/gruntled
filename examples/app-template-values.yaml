@@ -21,12 +21,12 @@ controllers:
     strategy: Recreate
 
     initContainers:
-      # The UI can only mount this directory once it exists.
+      # The UI can only mount these directories once they exist.
       results:
         image: &image
           repository: ghcr.io/mirceanton/gruntled
           tag: v0.3.1
-        command: ["mkdir", "-p", "/data/results"]
+        command: ["mkdir", "-p", "/data/results", "/data/requests"]
         securityContext: &securityContext
           allowPrivilegeEscalation: false
           readOnlyRootFilesystem: true
@@ -96,6 +96,9 @@ persistence:
           - path: /data/results
             subPath: results
             readOnly: true
+          # For the button that plans a pull request again.
+          - path: /data/requests
+            subPath: requests
   # Plan files hold secrets in plain text, so they stay in memory. With less than 256Mi free, each apply downloads the repo again.
   scratch:
     type: emptyDir

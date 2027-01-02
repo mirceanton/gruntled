@@ -4,6 +4,7 @@ package forge
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/mirceanton/gruntled/internal/result"
 )
@@ -37,6 +38,25 @@ type Forge interface {
 	UpsertDriftIssue(ctx context.Context, summary result.PublicSummary) error
 	// CloseDriftIssue closes that issue, if there is one. Only a clean drift check may do that.
 	CloseDriftIssue(ctx context.Context) error
+	// RetryComments returns the comments changed since then that ask for another plan, oldest first, and when the newest comment of any
+	// kind was changed. Anyone can write them, so ask CanPush about their authors.
+	RetryComments(ctx context.Context, since time.Time) (found []RetryComment, newest time.Time, err error)
+	// CanPush reports whether a user may push to the repo.
+	CanPush(ctx context.Context, user string) (bool, error)
+}
+
+// RetryCommand is the first line of a comment that asks for another plan.
+const RetryCommand = "/gruntled-retry"
+
+// RetryComment is a comment that asks for another plan. What else it says doesn't matter.
+type RetryComment struct {
+	// ID is higher than that of every older comment.
+	ID int64
+	// PR can also be the number of an issue.
+	PR int
+	// User is empty if the account is gone.
+	User      string
+	CreatedAt time.Time
 }
 
 // PullRequest is an open pull request.

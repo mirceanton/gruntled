@@ -193,6 +193,33 @@ func TestServe(t *testing.T) {
 	checkMetrics(t)
 	checkOldRuns(t, hub)
 
+	t.Log("another plan for a commit whose plan failed")
+	retried := hub.Checks(failed)[0].DetailsURL
+	expectUI(t, retried, ">Retry</button>")
+	before := len(runs(t, "pr2"))
+	hub.CommentAs("stranger", "read", 2, "/gruntled-retry")
+	time.Sleep(3 * time.Second)
+	if n := len(runs(t, "pr2")); n != before {
+		t.Errorf("a stranger's comment caused %d plans", n-before)
+	}
+	hub.CommentAs("maintainer", "write", 2, "/gruntled-retry")
+	waitFor(t, "the check after a comment", func() bool { return len(hub.Checks(failed)) == 2 })
+	if code, _ := openUI(t, http.MethodPost, retried+"/retry"); code != http.StatusConflict {
+		t.Errorf("got %d for a run that isn't the last one", code)
+	}
+	waitFor(t, "the button", func() bool {
+		_, page := openUI(t, http.MethodGet, hub.Checks(failed)[1].DetailsURL)
+		return strings.Contains(page, ">Retry</button>")
+	})
+	if code, page := openUI(t, http.MethodPost, hub.Checks(failed)[1].DetailsURL+"/retry"); code != http.StatusOK {
+		t.Errorf("got %d for a retry:\n%s", code, page)
+	}
+	waitFor(t, "the check after a click", func() bool { return len(hub.Checks(failed)) == 3 })
+	time.Sleep(3 * time.Second)
+	if n := len(runs(t, "pr2")); n != before+2 {
+		t.Errorf("a comment and a click caused %d plans", n-before)
+	}
+
 	t.Log("a new commit while the last one is planned, and a pull request that is closed")
 	hub.Checkout(t, "outdated")
 	applyScenario(t, "slow-plan", hub.Work)

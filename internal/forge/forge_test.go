@@ -5,16 +5,18 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/mirceanton/gruntled/internal/result"
 )
 
-// A new method must not be able to send anything private. string is allowed for branches, commits and directories.
+// A new method must not be able to send anything private. string is allowed for branches, commits, directories and users.
 func TestForgeAcceptsOnlyThePublicSummary(t *testing.T) {
 	allowed := map[reflect.Type]bool{
 		reflect.TypeFor[context.Context]():      true,
 		reflect.TypeFor[string]():               true,
 		reflect.TypeFor[result.PublicSummary](): true,
+		reflect.TypeFor[time.Time]():            true,
 	}
 	forge := reflect.TypeFor[Forge]()
 	for method := range forge.Methods() {

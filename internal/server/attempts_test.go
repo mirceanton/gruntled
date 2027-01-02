@@ -114,7 +114,7 @@ func TestGivesUpAfterTheLastCrash(t *testing.T) {
 	commit := e.open(t, 1)
 	e.crash(t, 1, commit, 5)
 	stop := e.start(t)
-	const text = "gruntled gave up after 5 attempts, so nothing was planned. Push a new commit to try again."
+	const text = "gruntled gave up after 5 attempts, so nothing was planned. Push a new commit or comment `/gruntled-retry` to try again."
 	if check := e.check(t, commit); check.Conclusion != "failure" || check.Output.Title != "Gave up" || !strings.HasPrefix(check.Output.Summary, text) {
 		t.Errorf("got check %+v", check)
 	}

@@ -7,10 +7,10 @@ x-image: &image ghcr.io/mirceanton/gruntled:v0.3.1
 x-public-url: &public-url http://localhost:8080
 
 services:
-  # The UI can only mount this directory once it exists.
+  # The UI can only mount these directories once they exist.
   prepare:
     image: *image
-    entrypoint: ["mkdir", "-p", "/data/results"]
+    entrypoint: ["mkdir", "-p", "/data/results", "/data/requests"]
     network_mode: none
     volumes:
       - data:/data
@@ -40,7 +40,8 @@ services:
     # One minute more than GRUNTLED_SHUTDOWN_TIMEOUT, which is 15m by default.
     stop_grace_period: 16m
 
-  # It has no login, so only this machine can reach it. It gets the results, and neither secrets nor the rest of the volume.
+  # It has no login, so only this machine can reach it. It gets the results, a directory for
+  # its requests to plan a pull request again, and neither secrets nor the rest of the volume.
   ui:
     image: *image
     command: ui
@@ -58,6 +59,11 @@ services:
         read_only: true
         volume:
           subpath: results
+      - type: volume
+        source: data
+        target: /data/requests
+        volume:
+          subpath: requests
     healthcheck:
       test: ["CMD", "gruntled", "health", "ui"]
     read_only: true
